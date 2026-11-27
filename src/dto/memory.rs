@@ -45,19 +45,25 @@ pub struct EncodeBody {
     // NOT IMPLEMENTED ON THIS ROUTE: `wait` / `WaitMode::Derived`.
     //
     // A Brain write has two halves. The synchronous half is durable the moment
-    // it acks — that is what `POST /v1/memories` returns. The asynchronous
-    // half is where the embedding, the HyPE questions and the knowledge-graph
-    // extraction happen, and it runs afterwards, taking seconds because it
-    // involves provider round trips.
+    // it acks — that is what `POST /v1/memories` returns. It covers the
+    // embedding and the HNSW insert, so the memory is in the vector index
+    // before the ack. The asynchronous half is where the lexical index entry,
+    // the HyPE questions and the knowledge-graph extraction happen, and it
+    // runs afterwards, taking seconds because it involves provider round
+    // trips.
     //
     // The wire protocol lets a caller wait for the second half
     // (`WaitMode::Derived`), which is what makes read-your-writes possible and
     // what populates `EncodeResponse.trace`. This route does not expose it, so
     // over HTTP every write is ack-only. Two consequences a caller will meet:
     //
-    //   * RECALL right after an encode may not find the memory yet. It is
-    //     durable, but the semantic index becomes searchable a beat later.
-    //     Poll, rather than assuming the write was lost.
+    //   * RECALL right after an encode may not return the memory yet, though
+    //     the semantic retriever already holds it: the vector index is
+    //     populated before the ack, but the lexical index entry is
+    //     group-committed about a second later. RECALL fuses the two lanes, so
+    //     until the lexical entry lands a fresh memory scores on one lane
+    //     only and can rank below a small `max_results` window. Poll, rather
+    //     than assuming the write was lost.
     //   * The write trace is never returned here, because it only exists on a
     //     derived write.
     //
@@ -1242,9 +1248,18 @@ pub struct EncodeVectorBody {
     /// A salience hint in `[0,1]`; Brain decides the final value.
     #[serde(default)]
     pub salience_hint: Option<f32>,
-    /// Skip the write when an identical memory already exists.
-    #[serde(default)]
+    /// Skip the write when an identical memory already exists — identical
+    /// meaning the same text in the same session and space. Defaults to
+    /// skipping it: this route carries a fresh request id per call, so the
+    /// engine's idempotency cache cannot absorb a transport retry and content
+    /// dedup is the only thing that keeps a retried write from storing a
+    /// second copy. Send `false` to store the duplicate anyway.
+    #[serde(default = "default_deduplicate")]
     pub deduplicate: bool,
+}
+
+const fn default_deduplicate() -> bool {
+    true
 }
 
 impl EncodeVectorBody {
@@ -1424,6 +1439,34 @@ mod memory_extras_tests {
             .to_request()
             .is_err()
         );
+    }
+
+    const VECTOR_FINGERPRINT: &str = "000102030405060708090a0b0c0d0e0f";
+
+    #[test]
+    fn a_vector_encode_that_omits_deduplicate_still_deduplicates() {
+        // This route mints a fresh request id per call, so the engine's
+        // idempotency cache cannot absorb a transport retry. An omitted
+        // `deduplicate` must therefore still dedup, or a retried write stores
+        // a second copy of the same memory.
+        let omitted: EncodeVectorBody = serde_json::from_str(&format!(
+            r#"{{"text":"x","vector":[0.1],"model_fingerprint":"{VECTOR_FINGERPRINT}"}}"#
+        ))
+        .unwrap();
+        assert!(omitted.deduplicate);
+        assert!(omitted.to_request().unwrap().deduplicate);
+    }
+
+    #[test]
+    fn a_vector_encode_can_ask_for_the_duplicate_to_be_stored() {
+        // An explicit `false` wins over the default: a caller that wants the
+        // second copy gets it.
+        let opted_out: EncodeVectorBody = serde_json::from_str(&format!(
+            r#"{{"text":"x","vector":[0.1],"model_fingerprint":"{VECTOR_FINGERPRINT}","deduplicate":false}}"#
+        ))
+        .unwrap();
+        assert!(!opted_out.deduplicate);
+        assert!(!opted_out.to_request().unwrap().deduplicate);
     }
 
     #[test]
