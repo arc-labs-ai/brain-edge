@@ -171,8 +171,20 @@ pub struct EntityDetailDto {
     pub entity_id: String,
     /// Registered type id (`0` = none/unknown).
     pub entity_type_id: u32,
-    /// Canonical display name.
-    pub canonical_name: String,
+    /// Canonical display name, or `null` when no readable spelling is left.
+    ///
+    /// An entity row holds no name of its own: the spelling lives on the
+    /// mentions that supplied it, sealed under each contributing subject's
+    /// key. Erase every one of those subjects and the name is unrecoverable
+    /// while the entity itself remains — it keeps its type, its aliases, its
+    /// edges and this id.
+    ///
+    /// **Always present, `null` when absent.** The key is never omitted: the
+    /// name is a slot this entity has and cannot fill, not a concept the
+    /// response does not carry. Do not substitute `""` — an empty name and an
+    /// erased one are different facts, and only one of them is recoverable by
+    /// renaming.
+    pub canonical_name: Option<String>,
     /// Known aliases.
     pub aliases: Vec<String>,
     /// The opaque attribute blob, lowercase hex, or `null` when empty.
@@ -186,10 +198,17 @@ pub struct EntityDetailDto {
     pub attributes: Option<String>,
     /// How many memories mention this entity.
     pub mention_count: u32,
-    /// Creation time (unix nanos).
-    pub created_at_unix_nanos: u64,
-    /// Last-update time (unix nanos).
-    pub updated_at_unix_nanos: u64,
+    /// First-mention time (unix nanos), or `null` when none is readable.
+    ///
+    /// An entity row carries no time of its own; this is read from a readable
+    /// mention, so it is gone for the same reason the name is. **Never render
+    /// `null` as `0`** — the entity was not first mentioned at the epoch, and
+    /// a client that substitutes one will sort it to the beginning of every
+    /// list it appears in.
+    pub created_at_unix_nanos: Option<u64>,
+    /// Last-mention time (unix nanos), or `null` when none is readable. Same
+    /// rule as `created_at_unix_nanos`.
+    pub updated_at_unix_nanos: Option<u64>,
     /// Survivor id (UUID) if merged away; `null` otherwise.
     pub merged_into: Option<String>,
     /// Merge-redirect chain walked by `ENTITY_GET` to reach this (surviving)
@@ -512,13 +531,13 @@ mod entity_tests {
         let view = EntityView {
             entity_id: survivor,
             entity_type_id: 1,
-            canonical_name: "Ada Lovelace".into(),
-            normalized_name: "ada lovelace".into(),
+            canonical_name: Some("Ada Lovelace".into()),
+            normalized_name: Some("ada lovelace".into()),
             aliases: vec![],
             attributes_blob: vec![],
             mention_count: 4,
-            created_at_unix_nanos: 1,
-            updated_at_unix_nanos: 2,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
             merged_into: [0u8; 16],
             embedding_version: 1,
             flags: 0,
@@ -658,13 +677,13 @@ mod entity_tests {
                 entity: EntityView {
                     entity_id: [tag; 16],
                     entity_type_id: 1,
-                    canonical_name: "Ada".into(),
-                    normalized_name: "ada".into(),
+                    canonical_name: Some("Ada".into()),
+                    normalized_name: Some("ada".into()),
                     aliases: vec![],
                     attributes_blob: vec![],
                     mention_count: 1,
-                    created_at_unix_nanos: 1,
-                    updated_at_unix_nanos: 2,
+                    created_at_unix_nanos: Some(1),
+                    updated_at_unix_nanos: Some(2),
                     merged_into: [0u8; 16],
                     embedding_version: 1,
                     flags: 0,
@@ -1029,13 +1048,13 @@ mod entity_authoring_tests {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
-            canonical_name: "Ada".into(),
-            normalized_name: "ada".into(),
+            canonical_name: Some("Ada".into()),
+            normalized_name: Some("ada".into()),
             aliases: vec![],
             attributes_blob: vec![0xde, 0xad],
             mention_count: 0,
-            created_at_unix_nanos: 0,
-            updated_at_unix_nanos: 0,
+            created_at_unix_nanos: Some(0),
+            updated_at_unix_nanos: Some(0),
             merged_into: [0u8; 16],
             embedding_version: 0,
             flags: 0,
@@ -1045,18 +1064,56 @@ mod entity_authoring_tests {
         assert_eq!(dto.attributes.as_deref(), Some("dead"));
     }
 
+    /// An erased name is a present field with no value. Omitting the key
+    /// would say the response does not carry the concept, and the CBOR tier
+    /// keeps the key too — spelling absence two ways would make every client
+    /// handle it twice.
+    #[test]
+    fn an_erased_name_is_an_explicit_null_and_not_a_missing_key() {
+        let view = brain_db_sdk::wire::types::EntityView {
+            entity_id: [1u8; 16],
+            entity_type_id: 1,
+            canonical_name: None,
+            normalized_name: None,
+            aliases: vec!["Lovelace".into()],
+            attributes_blob: vec![],
+            mention_count: 3,
+            created_at_unix_nanos: None,
+            updated_at_unix_nanos: None,
+            merged_into: [0u8; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let v = serde_json::to_value(EntityDetailDto::from(view)).unwrap();
+        for key in [
+            "canonical_name",
+            "created_at_unix_nanos",
+            "updated_at_unix_nanos",
+        ] {
+            assert_eq!(v[key], serde_json::Value::Null, "{key} must be null");
+            assert!(
+                v.as_object().unwrap().contains_key(key),
+                "{key} must still be a key in the map"
+            );
+        }
+        // The entity is still real: the id, the type and the aliases survive
+        // the erasure of every subject that spelled its name.
+        assert_eq!(v["aliases"][0], "Lovelace");
+        assert_eq!(v["mention_count"], 3);
+    }
+
     #[test]
     fn an_empty_blob_is_absent_rather_than_an_empty_string() {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
-            canonical_name: "Ada".into(),
-            normalized_name: "ada".into(),
+            canonical_name: Some("Ada".into()),
+            normalized_name: Some("ada".into()),
             aliases: vec![],
             attributes_blob: vec![],
             mention_count: 0,
-            created_at_unix_nanos: 0,
-            updated_at_unix_nanos: 0,
+            created_at_unix_nanos: Some(0),
+            updated_at_unix_nanos: Some(0),
             merged_into: [0u8; 16],
             embedding_version: 0,
             flags: 0,

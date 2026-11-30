@@ -8,9 +8,8 @@
 // one written below.
 #![allow(missing_docs)]
 
-use brain_db_sdk::RecallAnswer;
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, EdgeDirectionWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse,
+    AnswerShapeWire, EdgeDirectionWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse,
     EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord,
     EncodeVectorDirectRequest, ForgetResponse, MaterializeProceduralRequest,
     MaterializeProceduralResponse, MemoryEdgeWire, MemoryInspectResponse, MemoryKindWire,
@@ -208,7 +207,11 @@ impl From<WireGraphEnrichment> for RecallGraphDto {
 pub struct RecallEntityDto {
     /// Lowercase hex, like every other 16-byte id this API returns.
     pub id: String,
-    pub name: String,
+    /// The entity's display name, or `null` when no readable spelling is
+    /// left — every subject who named it has been erased. The hit is still a
+    /// hit and the entity is still identified, by `id` and `type_qname`.
+    /// Always present as a key; never `""`.
+    pub name: Option<String>,
     /// `"<namespace>:<Name>"` — `brain:Person` for a built-in, the tenant's
     /// own namespace for a type it declared.
     pub type_qname: String,
@@ -228,9 +231,16 @@ impl From<WireEnrichedEntity> for RecallEntityDto {
 #[derive(Debug, Serialize)]
 pub struct RecallStatementDto {
     pub id: String,
-    pub subject_name: String,
+    /// The subject's display name, or `null` when every subject who named
+    /// that entity has been erased. The claim still holds; only the label is
+    /// gone.
+    pub subject_name: Option<String>,
     pub predicate: String,
-    pub object_label: String,
+    /// The object rendered for display, or `null`. A literal always carries
+    /// its text, so `null` here means the object IS an entity whose every
+    /// naming subject has been erased — pair it with `object_entity_id` to
+    /// tell that case from a literal.
+    pub object_label: Option<String>,
     /// The object's entity id when the object is an entity; absent for a
     /// literal. `object_label` stringifies both, so a consumer guessing by
     /// name is wrong whenever a literal's text equals an entity's name.
@@ -258,9 +268,12 @@ impl From<WireEnrichedStatement> for RecallStatementDto {
 /// A typed edge between two entities around this memory.
 #[derive(Debug, Serialize)]
 pub struct RecallRelationDto {
-    pub from_name: String,
+    /// The source endpoint's display name, or `null` when every subject who
+    /// named that entity has been erased. The edge is still real.
+    pub from_name: Option<String>,
     pub predicate: String,
-    pub to_name: String,
+    /// The target endpoint's display name, or `null`, for the same reason.
+    pub to_name: Option<String>,
 }
 
 impl From<WireEnrichedRelation> for RecallRelationDto {
@@ -276,8 +289,31 @@ impl From<WireEnrichedRelation> for RecallRelationDto {
 /// `POST /v1/recall` response.
 #[derive(Debug, Serialize)]
 pub struct RecallResponseDto {
-    /// `single` / `many` / `none`.
-    pub answer_kind: &'static str,
+    /// The shape of the answer: `singular`, `set`, `contested`, `scalar`,
+    /// `empty`, `passages`, or `unknown` from a server this build cannot
+    /// name.
+    ///
+    /// **On this route it is always `passages`**, and that is a property of
+    /// the request, not of the data. A claim shape is reachable only when the
+    /// caller declares the `(subject, predicate)` cell the question is about;
+    /// this body has no way to declare one, so the engine reports the only
+    /// honest shape for a question it could not locate. `empty` in
+    /// particular can never appear here: it means a cell was read and held no
+    /// claim in force, which is a different answer from `passages` with no
+    /// memories — that one is a question the engine could not place.
+    ///
+    /// Replaces `answer_kind`, which reported `single`/`many`/`none`. That
+    /// distinction was the size of the returned set, and nothing on the wire
+    /// carries it any more.
+    pub shape: &'static str,
+    /// Whether every memory the answer rests on is in `memories`.
+    ///
+    /// False means *this is the answer and I could not show you all of it*:
+    /// a filter, the result bound, the token budget or a declining retriever
+    /// lane removed evidence. For a `passages` answer the returned set IS
+    /// the evidence, so any drop makes it false — most often because
+    /// `max_results` cut a longer list. It never changes the shape.
+    pub evidence_complete: bool,
     pub memories: Vec<MemoryHit>,
     /// The read-pipeline trace, as a JSON **string**, when `include_trace`
     /// asked for one. Omitted entirely otherwise, so a caller that did not ask
@@ -326,35 +362,48 @@ impl RecallResponseDto {
         frames: Vec<RecallResponseFrameWire>,
         trace: Option<String>,
     ) -> Self {
-        let mut answer_kind = AnswerKindWire::None;
-        let mut memories = Vec::new();
-        for frame in frames {
-            answer_kind = frame.answer_kind;
-            memories.extend(frame.memories);
-        }
-        Self::build(answer_kind, memories, trace)
+        // The shape and the evidence verdict are decided by a cell-index
+        // lookup before retrieval runs, so every frame of one recall carries
+        // them identically and the last one speaks for all of them. A recall
+        // that streamed no frame at all answered nothing, which is a
+        // `passages` answer with no memories — never `empty`, which would
+        // claim a cell was read.
+        let shape = frames.last().map_or(AnswerShapeWire::Passages, |f| f.shape);
+        let evidence_complete = frames.last().is_some_and(|f| f.evidence_complete);
+        let memories = frames.into_iter().flat_map(|f| f.memories).collect();
+        Self::build(shape, evidence_complete, memories, trace)
     }
 
     fn build(
-        answer_kind: AnswerKindWire,
+        shape: AnswerShapeWire,
+        evidence_complete: bool,
         memories: Vec<MemoryResult>,
         trace: Option<String>,
     ) -> Self {
         Self {
-            answer_kind: match answer_kind {
-                AnswerKindWire::Single => "single",
-                AnswerKindWire::Many => "many",
-                AnswerKindWire::None => "none",
-            },
+            shape: answer_shape_str(shape),
+            evidence_complete,
             memories: memories.into_iter().map(MemoryHit::from).collect(),
             trace,
         }
     }
 }
 
-impl From<RecallAnswer> for RecallResponseDto {
-    fn from(a: RecallAnswer) -> Self {
-        Self::build(a.answer_kind, a.memories, None)
+/// The JSON spelling of an answer shape.
+///
+/// A name rather than the wire's integer: the number is a protocol detail and
+/// a reader of this API should not have to hold the table. `unknown` is a
+/// shape a newer server named and this build cannot — it is not evidence of
+/// any known shape, and in particular must not be read as `passages`.
+fn answer_shape_str(shape: AnswerShapeWire) -> &'static str {
+    match shape {
+        AnswerShapeWire::Singular => "singular",
+        AnswerShapeWire::Set => "set",
+        AnswerShapeWire::Contested => "contested",
+        AnswerShapeWire::Scalar => "scalar",
+        AnswerShapeWire::Empty => "empty",
+        AnswerShapeWire::Passages => "passages",
+        AnswerShapeWire::Unknown => "unknown",
     }
 }
 
@@ -717,7 +766,10 @@ impl From<EncodeStageGraph> for StageGraphDto {
 pub struct StageGraphNodeDto {
     /// Hex of the 16-byte node id.
     pub id: String,
-    pub name: String,
+    /// The node's display name, or `null` when every subject who named it
+    /// has been erased. The node is still addressable by `id` and still
+    /// carries its edges.
+    pub name: Option<String>,
     pub kind: String,
     pub type_qname: String,
 }
@@ -765,13 +817,34 @@ impl From<EncodeGraphEdge> for StageGraphEdgeDto {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
-    use brain_db_sdk::RecallAnswer;
     use brain_db_sdk::wire::types::{
-        EdgeKindWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse, EncodeStageArtifact,
-        EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord, ForgetResponse,
-        MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame,
-        MemoryResult,
+        AnswerShapeWire, EdgeKindWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse,
+        EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord,
+        ForgetResponse, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
+        MemoryListResponseFrame, MemoryResult,
     };
+
+    fn recall_frame(
+        shape: AnswerShapeWire,
+        evidence_complete: bool,
+        memories: Vec<MemoryResult>,
+    ) -> brain_db_sdk::wire::types::RecallResponseFrame {
+        brain_db_sdk::wire::types::RecallResponseFrame {
+            shape,
+            shape_disposition: brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared,
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete,
+            cumulative_count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
+            memories,
+            is_final: true,
+            estimated_remaining: Some(0),
+            trace: None,
+        }
+    }
 
     fn sample_result(tag: u8, text: &str) -> MemoryResult {
         MemoryResult {
@@ -908,25 +981,68 @@ mod memory_tests {
         assert_eq!(dto.auto_edges_added, 3);
     }
 
+    /// Every shape gets a name of its own. `unknown` is the one that matters:
+    /// a shape a newer server named must not collapse into `passages`, which
+    /// would report a question the engine could not place when in fact it
+    /// answered one this build cannot read.
     #[test]
-    fn recall_answer_kind_maps_single_many_none() {
+    fn every_answer_shape_has_its_own_json_name() {
         let cases = [
-            (AnswerKindWire::Single, "single"),
-            (AnswerKindWire::Many, "many"),
-            (AnswerKindWire::None, "none"),
+            (AnswerShapeWire::Singular, "singular"),
+            (AnswerShapeWire::Set, "set"),
+            (AnswerShapeWire::Contested, "contested"),
+            (AnswerShapeWire::Scalar, "scalar"),
+            (AnswerShapeWire::Empty, "empty"),
+            (AnswerShapeWire::Passages, "passages"),
+            (AnswerShapeWire::Unknown, "unknown"),
         ];
-        for (kind, expected) in cases {
-            let answer = RecallAnswer {
-                answer_kind: kind,
-                memories: vec![sample_result(0xAA, "hit")],
-            };
-            let dto = RecallResponseDto::from(answer);
-            assert_eq!(dto.answer_kind, expected);
+        for (shape, expected) in cases {
+            let dto = RecallResponseDto::from_frames_with_trace(
+                vec![recall_frame(shape, true, vec![sample_result(0xAA, "hit")])],
+                None,
+            );
+            assert_eq!(dto.shape, expected);
             assert_eq!(dto.memories.len(), 1);
             assert_eq!(dto.memories[0].memory_id, "170"); // 0xAA decimal
             assert_eq!(dto.memories[0].text, "hit");
             assert_eq!(dto.memories[0].kind, 1); // Semantic
         }
+    }
+
+    /// The answer header is decided before retrieval runs, so every frame
+    /// carries it identically and the final one speaks for the recall. An
+    /// incomplete verdict must survive the fold: it is the engine saying
+    /// *this is the answer and I could not show you all of it*.
+    #[test]
+    fn the_evidence_verdict_survives_the_fold_across_frames() {
+        let dto = RecallResponseDto::from_frames_with_trace(
+            vec![
+                recall_frame(
+                    AnswerShapeWire::Passages,
+                    false,
+                    vec![sample_result(0xAA, "first")],
+                ),
+                recall_frame(
+                    AnswerShapeWire::Passages,
+                    false,
+                    vec![sample_result(0xBB, "second")],
+                ),
+            ],
+            None,
+        );
+        assert!(!dto.evidence_complete);
+        assert_eq!(dto.memories.len(), 2, "frames are flattened");
+    }
+
+    /// A recall that streamed nothing answered nothing. That is `passages`
+    /// with no memories — never `empty`, which would claim a cell was read
+    /// and found to hold no claim in force.
+    #[test]
+    fn a_recall_that_streamed_no_frame_is_passages_and_not_empty() {
+        let dto = RecallResponseDto::from_frames_with_trace(Vec::new(), None);
+        assert_eq!(dto.shape, "passages");
+        assert!(!dto.evidence_complete);
+        assert!(dto.memories.is_empty());
     }
 
     #[test]
@@ -1024,22 +1140,22 @@ mod memory_tests {
         let g = WireGraphEnrichment {
             entities: vec![WireEnrichedEntity {
                 id: [0x11; 16],
-                name: "Lina".to_string(),
+                name: Some("Lina".to_string()),
                 type_qname: "brain:Person".to_string(),
             }],
             statements: vec![WireEnrichedStatement {
                 id: [0x22; 16],
-                subject_name: "Lina".to_string(),
+                subject_name: Some("Lina".to_string()),
                 predicate: "acme:owns".to_string(),
-                object_label: "the cart".to_string(),
+                object_label: Some("the cart".to_string()),
                 object_entity_id: Some([0x33; 16]),
                 confidence: 0.82,
                 event_at_unix_nanos: Some(99),
             }],
             relations: vec![WireEnrichedRelation {
-                from_name: "Lina".to_string(),
+                from_name: Some("Lina".to_string()),
                 predicate: "brain:reports_to".to_string(),
-                to_name: "Mira".to_string(),
+                to_name: Some("Mira".to_string()),
             }],
         };
         let dto = RecallGraphDto::from(g);
@@ -1053,7 +1169,7 @@ mod memory_tests {
             dto.statements[0].object_entity_id.as_deref(),
             Some("33".repeat(16).as_str())
         );
-        assert_eq!(dto.relations[0].to_name, "Mira");
+        assert_eq!(dto.relations[0].to_name.as_deref(), Some("Mira"));
     }
 
     /// A literal object carries no entity id, and the key is absent rather
@@ -1064,9 +1180,9 @@ mod memory_tests {
             entities: Vec::new(),
             statements: vec![WireEnrichedStatement {
                 id: [0x44; 16],
-                subject_name: "Lina".to_string(),
+                subject_name: Some("Lina".to_string()),
                 predicate: "acme:status".to_string(),
-                object_label: "Lina".to_string(),
+                object_label: Some("Lina".to_string()),
                 object_entity_id: None,
                 confidence: 0.4,
                 event_at_unix_nanos: None,
@@ -1104,7 +1220,7 @@ mod memory_tests {
                 graph: Some(EncodeStageGraph {
                     nodes: vec![EncodeGraphNode {
                         id: [0x11; 16],
-                        name: "Ada".into(),
+                        name: Some("Ada".into()),
                         kind: "entity".into(),
                         type_qname: "brain:Person".into(),
                     }],
@@ -1584,17 +1700,26 @@ mod memory_extras_tests {
 mod recall_trace_tests {
     use super::RecallResponseDto;
     use brain_db_sdk::wire::types::{
-        AnswerKindWire, RecallResponseFrame, RecallTrace, RecallTraceFilterChain,
+        AnswerShapeWire, RankedItemKindWire, RecallResponseFrame, RecallTrace, RecallTraceAssembly,
+        RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain,
+        RecallTraceGap, RecallTraceResolution, RecallTraceResolutionOutcome, ShapeDispositionWire,
     };
 
     fn frame_with_trace() -> RecallResponseFrame {
         RecallResponseFrame {
-            answer_kind: AnswerKindWire::None,
+            shape: AnswerShapeWire::Passages,
+            shape_disposition: ShapeDispositionWire::NotDeclared,
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete: true,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,
             estimated_remaining: Some(0),
-            trace: Some(RecallTrace {
+            trace: Some(Box::new(RecallTrace {
                 retrievers: Vec::new(),
                 filter_chain: RecallTraceFilterChain {
                     before: 9,
@@ -1616,7 +1741,28 @@ mod recall_trace_tests {
                 rerank: None,
                 total_latency_ms: 1.5,
                 fusion: None,
-            }),
+                assembly: RecallTraceAssembly {
+                    graph_only_demoted: Vec::new(),
+                    statement_sourced: Vec::new(),
+                    projector_dropped: Vec::new(),
+                    order_into_resolution: vec![7, 9],
+                },
+                resolution: RecallTraceResolution {
+                    outcome: RecallTraceResolutionOutcome::NotDeclared,
+                    gaps: vec![RecallTraceGap {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Memory,
+                            id: 9,
+                        },
+                        reason: Some(RecallTraceDropReason::Budget),
+                    }],
+                },
+                embed: RecallTraceEmbed {
+                    cue_latency_ms: 1.25,
+                    query_latency_ms: 0.0,
+                    query_reused_cue: true,
+                },
+            })),
         }
     }
 

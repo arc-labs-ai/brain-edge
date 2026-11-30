@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
 
-use crate::app::extract::ApiQuery;
+use crate::app::extract::{ApiQuery, BodylessRoute, NoBody};
 use crate::dto::space::{
     CreateSpaceBody, ListSpacesQuery, ListSpacesResponseDto, SpaceErasedDto, SpaceProvisionDto,
     delete_space_request,
@@ -75,11 +75,24 @@ pub async fn list(
     Ok(Json(ListSpacesResponseDto::from(resp)))
 }
 
+/// The erasure route, for the refusal of a body it cannot act on.
+#[derive(Debug)]
+pub struct EraseOwnSpace;
+
+impl BodylessRoute for EraseOwnSpace {
+    const EFFECT: &'static str = "it erases the space your own credential is bound to, \
+         and cannot be pointed at another space";
+}
+
 /// `DELETE /v1/spaces` — erase the caller's space and every row under it
 /// (`SPACE_DELETE`). Hard, immediate erasure, not a soft delete.
+///
+/// Refuses a request carrying a body: the space erased is the caller's own,
+/// so a body naming a space would be acted on as if it named this one.
 pub async fn delete(
     State(state): State<EdgeState>,
     headers: HeaderMap,
+    _: NoBody<EraseOwnSpace>,
 ) -> Result<Json<SpaceErasedDto>, ApiError> {
     let mut req = delete_space_request();
     let ident = state.resolve(&headers).await?;

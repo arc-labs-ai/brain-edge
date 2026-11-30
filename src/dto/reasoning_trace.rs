@@ -82,12 +82,29 @@ fn reason_trace_candidate_json(c: &ReasonTraceCandidate) -> Value {
     })
 }
 
+/// The base candidate set, plus the two buckets that separate the ways a
+/// REASON reaches confidence `0.0` with no evidence: `undetermined` is the
+/// topic covered with no agreement readable, `unrelated` is the space holding
+/// nothing on the topic at all. A reader must not take `undetermined` for
+/// agreement, nor for the topic being unknown.
+///
+/// Ids only — every one also appears in `candidates` with its text and score.
 fn reason_trace_base_json(b: &ReasonTraceBase) -> Value {
     json!({
         "candidates": b
             .candidates
             .iter()
             .map(reason_trace_candidate_json)
+            .collect::<Vec<_>>(),
+        "undetermined": b
+            .undetermined
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "unrelated": b
+            .unrelated
+            .iter()
+            .map(ToString::to_string)
             .collect::<Vec<_>>(),
     })
 }
@@ -237,6 +254,8 @@ mod reasoning_trace_tests {
                     text: "base".into(),
                     score: 0.8,
                 }],
+                undetermined: vec![id],
+                unrelated: vec![],
             },
             walk: ReasonTraceWalk {
                 considered: vec![ReasonTraceEdgeCandidate {
@@ -286,6 +305,11 @@ mod reasoning_trace_tests {
         ] {
             assert!(v["walk"][bucket].is_array(), "{bucket} must be reported");
         }
+        // The two buckets that tell "covered, no agreement readable" from
+        // "nothing on this topic at all". Both are always reported, so an
+        // empty one says the base set held none of that sort.
+        assert_eq!(v["base"]["undetermined"], json!([id.to_string()]));
+        assert_eq!(v["base"]["unrelated"], json!([]));
         assert_eq!(v["centroid"]["computed"], json!(false));
         assert_eq!(v["centroid"]["skipped_reason"], json!("no topic"));
     }

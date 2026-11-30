@@ -15,8 +15,8 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EvidenceRefWire, StatementCreateRequest, StatementCreateResponse, StatementGetRequest,
-    StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
+    ClaimStateWire, EvidenceRefWire, StatementCreateRequest, StatementCreateResponse,
+    StatementGetRequest, StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
     StatementListRequest, StatementListResponseFrame, StatementObjectWire, StatementRetractRequest,
     StatementRetractResponse, StatementSupersedeRequest, StatementSupersedeResponse,
     StatementTombstoneRequest, StatementTombstoneResponse, StatementValueWire, StatementView,
@@ -48,6 +48,25 @@ fn statement_kind_str(kind: StatementKindWire) -> String {
         StatementKindWire::Relation => "relation".to_owned(),
         StatementKindWire::Directive => "directive".to_owned(),
         StatementKindWire::Custom(_) => "custom".to_owned(),
+    }
+}
+
+/// The snake_case label for a claim's stored state.
+///
+/// `unspecified` is what a server that carried no state decodes to, and a
+/// state this build cannot name reads the same way. **It is not
+/// `current`**: a response that says nothing about a claim's currency must
+/// not be read as asserting the claim is believed.
+fn claim_state_str(state: ClaimStateWire) -> &'static str {
+    match state {
+        ClaimStateWire::Current => "current",
+        ClaimStateWire::Superseded => "superseded",
+        ClaimStateWire::Contested => "contested",
+        ClaimStateWire::Stale => "stale",
+        ClaimStateWire::Unsupported => "unsupported",
+        ClaimStateWire::Retracted => "retracted",
+        ClaimStateWire::Voided => "voided",
+        ClaimStateWire::Unspecified => "unspecified",
     }
 }
 
@@ -166,6 +185,18 @@ pub struct StatementDetailDto {
     pub object: StatementObjectDto,
     /// Confidence in `[0,1]`.
     pub confidence: f32,
+    /// The claim's stored state: `current`, `superseded`, `contested`,
+    /// `stale`, `unsupported`, `retracted`, `voided`, or `unspecified`.
+    ///
+    /// `contested` is the one that asks something of a caller: the cell's
+    /// value is disputed, no claim in it is current, and every contesting
+    /// claim carries it. Closing a contest means naming one of them as the
+    /// survivor — never a choice the engine makes for you.
+    ///
+    /// Distinct from `tombstoned`, which is whether the row is deleted, and
+    /// from `superseded_by`, which is one claim's link to its replacement.
+    /// Read `unspecified` as "this server said nothing", never as `current`.
+    pub state: &'static str,
     /// When the content happened (unix nanos; `0` = unset).
     pub event_at_unix_nanos: u64,
     /// Bi-temporal validity start (unix nanos).
@@ -256,6 +287,7 @@ impl From<StatementView> for StatementDetailDto {
             predicate: v.predicate,
             object: StatementObjectDto::from(v.object),
             confidence: v.confidence,
+            state: claim_state_str(v.state),
             event_at_unix_nanos: v.event_at_unix_nanos,
             valid_from_unix_nanos: v.valid_from_unix_nanos,
             valid_to_unix_nanos: v.valid_to_unix_nanos,
@@ -1047,9 +1079,8 @@ mod statement_authoring_tests {
         .to_request()
         .unwrap();
         assert_eq!(req.kind, StatementKindWire::Preference);
-        let EvidenceRefWire::Inline(ids) = req.evidence else {
-            panic!("inline evidence");
-        };
+        // One variant on the wire, so this binding is total.
+        let EvidenceRefWire::Inline(ids) = req.evidence;
         assert_eq!(ids.len(), 2);
         assert_eq!(u128::from_be_bytes(ids[0]), 7);
         assert!(req.act_as.is_none());
@@ -1165,6 +1196,7 @@ mod statement_authoring_tests {
                     tombstone_reason: 0,
                     flags: 0,
                     is_stateful: false,
+                    state: ClaimStateWire::Current,
                 })
                 .collect(),
             chain_root: [9u8; 16],
@@ -1215,6 +1247,7 @@ mod statement_authoring_tests {
             tombstone_reason: 0,
             flags: 0,
             is_stateful: false,
+            state: ClaimStateWire::Current,
         };
         let frame = |cursor: Vec<u8>, is_final: bool| StatementListResponseFrame {
             items: vec![view.clone()],

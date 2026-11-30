@@ -35,7 +35,7 @@ use brain_db_sdk::wire::types::{
     LlmCredentialVerifyRequest, VerifyOutcome,
 };
 
-use crate::app::extract::ApiJson;
+use crate::app::extract::{ApiJson, BodylessRoute, NoBody};
 use crate::dto::llm_credential::{
     DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, PutLlmCredentialRequest,
     TestLlmCredentialRequest,
@@ -89,7 +89,15 @@ pub async fn put(
     }
 
     let mut req = LlmCredentialPutRequest {
+        // `kind` is the wire dialect and `provider` is the tenant's own label
+        // for the credential. This surface offers one field, because it only
+        // accepts endpoints it can probe a key against, so the two agree.
+        kind: provider.to_string(),
         provider: provider.to_string(),
+        // The host the key was just verified against. Registering any other
+        // one would store a credential proved good somewhere it will not be
+        // used.
+        base_url: upstream.base().to_string(),
         model: body.model.trim().to_string(),
         api_key: body.api_key.clone(),
         request_id: brain_db_sdk::new_id(),
@@ -148,17 +156,31 @@ pub async fn get(
     Ok(Json(LlmCredentialDto::from(view)))
 }
 
+/// The removal route, for the refusal of a body it cannot act on.
+#[derive(Debug)]
+pub struct RemoveOwnCredential;
+
+impl BodylessRoute for RemoveOwnCredential {
+    const EFFECT: &'static str = "it removes the provider key registered for your own \
+         namespace, and cannot be pointed at another namespace or another key";
+}
+
 /// `DELETE /v1/llm-credential` — remove this tenant's key.
 ///
 /// Reports whether anything was removed rather than always `204`, so a caller
 /// can distinguish "revoked" from "there was nothing there" — which matters
 /// when the call is part of an incident response.
 ///
+/// Refuses a request carrying a body: the key removed is the one registered
+/// for the caller's own namespace, so a body naming a key would be acted on
+/// as if it named that one.
+///
 /// # Errors
 /// Whatever Brain answers for the removal.
 pub async fn delete(
     State(state): State<EdgeState>,
     headers: HeaderMap,
+    _: NoBody<RemoveOwnCredential>,
 ) -> Result<Json<DeleteLlmCredentialDto>, ApiError> {
     let mut req = LlmCredentialDeleteRequest {
         request_id: brain_db_sdk::new_id(),

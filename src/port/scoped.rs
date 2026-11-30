@@ -20,9 +20,15 @@
 //! resolver returned, discarding whatever the body carried. The self-host
 //! default resolves to `None`, so a deployment that plugs in nothing is
 //! unreachable by this path at all.
+//!
+//! The overwrite covers the whole selector, the `subject` field included. A
+//! subject reaches Brain only by riding on the identity the resolver built
+//! from [`SUBJECT_HEADER`](super::SUBJECT_HEADER); one that arrives in a
+//! request body is discarded exactly as a forged namespace is.
 
 use brain_db_sdk::wire::types::{
-    ActAs, EncodeRequest, EncodeVectorDirectRequest, EntityCreateRequest, EntityGetRequest,
+    ActAs, EmbedCredentialDeleteRequest, EmbedCredentialGetRequest, EmbedCredentialPutRequest,
+    EncodeRequest, EncodeVectorDirectRequest, EntityCreateRequest, EntityGetRequest,
     EntityListRequest, EntityMergeRequest, EntityRenameRequest, EntityResolveRequest,
     EntityTombstoneRequest, EntityTypeListRequest, EntityUnmergeRequest, EntityUpdateRequest,
     ExtractorListRequest, ForgetRequest, GetCapabilitiesRequest, GraphFetchRequest, LinkRequest,
@@ -35,8 +41,9 @@ use brain_db_sdk::wire::types::{
     SchemaReplaceRequest, SchemaUploadRequest, SchemaValidateRequest, SessionCreateRequest,
     SessionDeleteRequest, SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest,
     SpaceListRequest, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest, StatementRetractRequest, StatementSupersedeRequest,
-    StatementTombstoneRequest, SubscribeRequest, TxnBeginRequest, UnlinkRequest,
+    StatementListRequest, StatementResolveConflictRequest, StatementRetierRequest,
+    StatementRetractRequest, StatementSupersedeRequest, StatementTombstoneRequest,
+    StatementVoidRequest, SubscribeRequest, TxnBeginRequest, UnlinkRequest,
 };
 
 /// A wire request that can be run on behalf of a tenant other than the one the
@@ -65,19 +72,17 @@ macro_rules! impl_scoped {
     };
 }
 
-// Every `*Request` in the wire protocol that has an `act_as` field — all 53
-// of them. The protocol used to leave sixteen of the typed-graph and
-// introspection verbs without one, so this list was once a subset and those
-// verbs had to be refused outright for a hosted tenant.
+// Every `*Request` in the wire protocol that has an `act_as` field — all 59
+// of them. A type absent from this list runs as the connection identity,
+// which under the hosted gateway is the service principal rather than the
+// tenant, so absence is a cross-tenant scope failure and not a missing
+// feature.
 //
-// The two directions of drift are not equally protected, so it is worth being
-// precise about which is which. Naming a type here that has no `act_as` field
-// fails to compile, so that direction is safe. The reverse — a new request
-// type that grows an `act_as` and is not added here — compiles fine and makes
-// the verb silently run as the connection identity, which under the hosted
-// gateway means running as the service principal instead of the tenant.
-// Nothing catches that automatically today; adding a request type to the
-// protocol means revisiting this list.
+// Both directions of drift are caught. Naming a type here that has no
+// `act_as` field fails to compile. A type that grows an `act_as` and is not
+// named here fails `every_request_carrying_act_as_is_scoped` in
+// `tests/ports.rs`, which reads the SDK's wire types and this list and
+// refuses any request type present in the first and absent from the second.
 impl_scoped!(
     EncodeRequest,
     EntityCreateRequest,
@@ -138,4 +143,12 @@ impl_scoped!(
     LlmCredentialGetRequest,
     LlmCredentialDeleteRequest,
     LlmCredentialVerifyRequest,
+    // Currency-moving statement verbs and the embedder-credential registry,
+    // each carrying a selector from the moment it entered the protocol.
+    StatementResolveConflictRequest,
+    StatementVoidRequest,
+    StatementRetierRequest,
+    EmbedCredentialPutRequest,
+    EmbedCredentialGetRequest,
+    EmbedCredentialDeleteRequest,
 );

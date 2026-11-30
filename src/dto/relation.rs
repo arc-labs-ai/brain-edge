@@ -741,9 +741,8 @@ mod relation_authoring_tests {
         assert_eq!(req.from_entity[15], 0x27);
         assert_eq!(req.to_entity[15], 0x28);
         assert_eq!(req.properties_blob, vec![0x0a, 0x0b]);
-        let EvidenceRefWire::Inline(ids) = req.evidence else {
-            panic!("inline evidence");
-        };
+        // One variant on the wire, so this binding is total.
+        let EvidenceRefWire::Inline(ids) = req.evidence;
         assert_eq!(u128::from_be_bytes(ids[0]), 11);
         assert!(req.act_as.is_none());
     }

@@ -149,6 +149,15 @@ impl PutLlmCredentialRequest {
 pub struct LlmCredentialDto {
     pub provider: String,
     pub model: String,
+    /// The endpoint this key is sent to, as registered. Carries the version
+    /// segment, because a provider client appends the bare request path —
+    /// `/chat/completions` for OpenAI, `/messages` for Anthropic.
+    ///
+    /// Reported because a credential names its host and this surface does
+    /// not let a caller choose one: registration uses the provider's public
+    /// endpoint, which is also the one the key was probed against. Reading it
+    /// back is how a caller confirms which host a write will bill.
+    pub base_url: String,
     /// Display-safe tail (e.g. `…4f2a`) so an operator can tell which key is
     /// installed. Not reversible into the key.
     pub fingerprint: String,
@@ -165,6 +174,7 @@ impl From<LlmCredentialPutResponse> for LlmCredentialDto {
         Self {
             provider: r.provider,
             model: r.model,
+            base_url: r.base_url,
             fingerprint: r.fingerprint,
             created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
         }
@@ -176,6 +186,7 @@ impl From<LlmCredentialView> for LlmCredentialDto {
         Self {
             provider: r.provider,
             model: r.model,
+            base_url: r.base_url,
             fingerprint: r.fingerprint,
             created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
         }
@@ -284,6 +295,7 @@ mod tests {
         let dto = LlmCredentialDto {
             provider: "openai".into(),
             model: "gpt-4o-mini".into(),
+            base_url: "https://api.openai.com".into(),
             fingerprint: "…4f2a".into(),
             created_at_unix_secs: 7,
         };
