@@ -32,7 +32,7 @@ pub use error::ApiError;
 pub use pool::{BrainPool, BrainPoolConfig};
 pub use port::{
     BearerResolver, CredentialResolver, MeterEvent, MeteringSink, NoopMeter, Op, Outcome,
-    ResolvedCredential, bearer_token,
+    ResolvedCredential, SUBJECT_HEADER, SUBJECT_MAX_BYTES, bearer_token, subject_from_headers,
 };
 pub use state::EdgeState;
 pub use wire_proxy::{RateLimitConfig, WireProxyConfig};
@@ -42,6 +42,10 @@ pub use wire_proxy::{RateLimitConfig, WireProxyConfig};
 /// space_id }` (or the SDK request builders' `.act_as(..)`) to run each op as a
 /// resolved tenant on behalf of the trusted service principal. Re-exported so a
 /// gateway consuming `brain_edge` need not also name `brain_db_sdk` directly.
+///
+/// Its namespace, space and grant come from the credential; its `subject`
+/// comes from the request's [`SUBJECT_HEADER`], read with
+/// [`subject_from_headers`].
 pub use brain_db_sdk::wire::types::ActAs;
 
 use std::time::Duration;

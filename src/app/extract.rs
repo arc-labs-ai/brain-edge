@@ -20,9 +20,12 @@
 //! extraction behaviour is unchanged and only the refusal is rewritten. They
 //! are the extractors handlers use; plain `Json` and `Query` are not.
 
+use std::marker::PhantomData;
+
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
+use axum::http::header;
 use axum::http::request::Parts;
 use serde::de::DeserializeOwned;
 
@@ -67,6 +70,75 @@ where
             .map_err(|e: QueryRejection| {
                 ApiError::invalid_input(e.status(), format!("invalid query string: {}", cause(&e)))
             })
+    }
+}
+
+/// How much of an unclaimed body is read before it is called non-empty.
+///
+/// Only the emptiness of the body matters, so nothing beyond this is read; a
+/// body larger than this is non-empty by the only measure this applies.
+const EMPTINESS_PROBE_BYTES: usize = 64;
+
+/// A route that takes no request body.
+///
+/// The route acts on what the caller's credential already names, so a body
+/// could only name something else. `EFFECT` says what the route does instead,
+/// and completes the sentence the refusal builds.
+pub trait BodylessRoute {
+    /// What the route does, in the caller's terms.
+    const EFFECT: &'static str;
+}
+
+/// Refuses a request that carries a body on a route that takes none.
+///
+/// A body no extractor claims is discarded, so a request that names a target
+/// in its body succeeds having acted on a different one and reports success.
+/// Here that request is refused with `400` and told what the route does.
+///
+/// An absent body, an empty body and `Content-Length: 0` all pass unchanged.
+/// This reads the body, so it is written last in a handler's argument list.
+pub struct NoBody<R>(PhantomData<R>);
+
+impl<R> std::fmt::Debug for NoBody<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoBody")
+    }
+}
+
+impl<S, R> FromRequest<S> for NoBody<R>
+where
+    S: Send + Sync,
+    R: BodylessRoute,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+
+        // A declared length settles it without reading. Without one the body
+        // may still be chunked, so it is read — nothing else claims it.
+        let empty = match declared {
+            Some(len) => len == 0,
+            None => matches!(
+                axum::body::to_bytes(req.into_body(), EMPTINESS_PROBE_BYTES).await,
+                Ok(bytes) if bytes.is_empty()
+            ),
+        };
+
+        if empty {
+            return Ok(Self(PhantomData));
+        }
+        Err(ApiError::bad_request(format!(
+            "{method} {path} takes no request body: {}. The body was refused \
+             rather than ignored; remove it and retry.",
+            R::EFFECT
+        )))
     }
 }
 
@@ -181,6 +253,61 @@ mod extract_tests {
                 .contains("application/json"),
             "{body}"
         );
+    }
+
+    #[derive(Debug)]
+    struct Erasure;
+
+    impl BodylessRoute for Erasure {
+        const EFFECT: &'static str = "it erases your own thing";
+    }
+
+    async fn no_body(body: Body, content_length: Option<&str>) -> Result<(), String> {
+        let mut req = HttpRequest::builder().method("DELETE").uri("/v1/things");
+        if let Some(len) = content_length {
+            req = req.header(header::CONTENT_LENGTH, len);
+        }
+        let req = req.body(body).unwrap();
+        match NoBody::<Erasure>::from_request(req, &()).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let resp = e.into_response();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                Err(v["error"]["message"].as_str().unwrap().to_owned())
+            }
+        }
+    }
+
+    /// Nothing sent, in each of the three ways a client sends nothing.
+    #[tokio::test]
+    async fn an_empty_body_passes_however_it_is_sent() {
+        assert!(no_body(Body::empty(), None).await.is_ok());
+        assert!(no_body(Body::empty(), Some("0")).await.is_ok());
+        assert!(no_body(Body::from(""), None).await.is_ok());
+    }
+
+    /// The refusal names the route and what it does, so the caller learns
+    /// what their body would have been read as.
+    #[tokio::test]
+    async fn a_body_is_refused_and_the_route_explained() {
+        let message = no_body(Body::from(r#"{"thing":"other"}"#), None)
+            .await
+            .unwrap_err();
+        assert!(message.contains("DELETE /v1/things"), "{message}");
+        assert!(message.contains("takes no request body"), "{message}");
+        assert!(message.contains("it erases your own thing"), "{message}");
+    }
+
+    /// A body past the emptiness probe is non-empty by the only measure this
+    /// applies, and is refused rather than read to the end.
+    #[tokio::test]
+    async fn a_body_larger_than_the_probe_is_refused() {
+        let big = "x".repeat(EMPTINESS_PROBE_BYTES * 4);
+        assert!(no_body(Body::from(big), None).await.is_err());
     }
 
     /// A body that IS the right shape still extracts, unchanged.

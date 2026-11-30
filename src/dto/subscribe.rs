@@ -194,13 +194,22 @@ pub enum GraphEventDto {
     EntityUpdated {
         entity_id: String,
         entity_type_id: u32,
-        canonical_name: String,
+        /// The entity's canonical name, or `null` when every subject who
+        /// named it has been erased. A subscriber keying a display cache on
+        /// this must key on `entity_id` and treat `null` as "the name is
+        /// gone", not as a rename to the empty string.
+        canonical_name: Option<String>,
         embedding_version_changed: bool,
     },
     EntityRenamed {
         entity_id: String,
-        old_canonical_name: String,
-        new_canonical_name: String,
+        /// The name the entity carried before the rename, or `null` when
+        /// that spelling is no longer readable.
+        old_canonical_name: Option<String>,
+        /// The name it carries after, or `null` when no readable spelling is
+        /// left. **Do not fall back to the old name on `null`**: the entity
+        /// is unnamed, not unchanged.
+        new_canonical_name: Option<String>,
         old_moved_to_alias: bool,
     },
     EntityMerged {

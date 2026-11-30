@@ -16,11 +16,87 @@ pub use scoped::Scoped;
 
 use std::time::Duration;
 
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, HeaderName, header};
 use brain_db_sdk::wire::types::ActAs;
 use brain_db_sdk::{ConnectionInfo, derive_space_id};
 
 use crate::error::ApiError;
+
+/// The header naming the end user a request acts for.
+///
+/// The tenant's own application sets it; it is the only way a subject enters
+/// the edge, because every other route into `act_as` is overwritten by the
+/// resolver (see [`scoped`]).
+///
+/// A subject is a **data-partitioning claim, not an authority claim**. It says
+/// whose rows the op reads and writes inside the `(namespace, space)` the
+/// credential already names, and widens no capability — the `act_as` grant
+/// still bounds what the op may do. Brain seals each subject's rows under that
+/// subject's own data key, so erasing a subject destroys the key and with it
+/// every row sealed under it.
+///
+/// Because a subject is interpreted only inside the credential's own namespace
+/// and space, one tenant's subject string can never name another tenant's.
+///
+/// Distinct from the `subject` field of a `POST /v1/recall` body, which names
+/// an entity in the graph and anchors a fact-shaped lookup. A request may
+/// carry both and neither affects the other.
+pub const SUBJECT_HEADER: HeaderName = HeaderName::from_static("x-brain-subject");
+
+/// The longest subject a caller may name, in bytes.
+///
+/// Brain derives a fixed-width id from the string, so length past an
+/// identifier's buys nothing. A longer value is refused, never truncated: a
+/// truncated subject names a different end user, and the rows it seals would
+/// be unreachable under the name the caller used and unerasable by it.
+pub const SUBJECT_MAX_BYTES: usize = 256;
+
+/// Read the end user this request acts for from [`SUBJECT_HEADER`].
+///
+/// An absent header yields the empty string, which files the request under the
+/// credential's own identity and leaves nothing per-subject to erase.
+///
+/// The value is returned exactly as sent — never trimmed, truncated or
+/// case-folded. A subject that does not survive unchanged is a different
+/// subject.
+///
+/// # Errors
+/// `400` when the header is present and empty, longer than
+/// [`SUBJECT_MAX_BYTES`], or carries any byte outside visible ASCII.
+pub fn subject_from_headers(headers: &HeaderMap) -> Result<String, ApiError> {
+    let header = SUBJECT_HEADER;
+    let name = header.as_str();
+    let Some(raw) = headers.get(&header) else {
+        return Ok(String::new());
+    };
+    let bytes = raw.as_bytes();
+
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` was sent empty: it must name the end user this request \
+             acts for. Omit the header entirely to file the request under the \
+             credential's own identity."
+        )));
+    }
+    if bytes.len() > SUBJECT_MAX_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` is {} bytes: a subject may be at most {SUBJECT_MAX_BYTES}. \
+             It is refused rather than truncated, because a truncated subject \
+             names a different end user.",
+            bytes.len()
+        )));
+    }
+    if let Some(offset) = bytes.iter().position(|b| !b.is_ascii_graphic()) {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` carries a byte that is not visible ASCII at offset \
+             {offset}: a subject must be printable ASCII (0x21..=0x7E), with no \
+             spaces and no control characters. Encode anything else — a \
+             subject is matched byte for byte, so it is not reshaped to fit."
+        )));
+    }
+
+    Ok(bytes.iter().copied().map(char::from).collect())
+}
 
 /// The Brain wire credential the edge authenticates with, plus optional resolved
 /// metadata for metering and logging.
@@ -42,6 +118,12 @@ pub struct ResolvedCredential {
     /// the API key's scope and Brain resolves the effective namespace and
     /// space from it instead. See [`scoped`] for why only the resolver may set
     /// this.
+    ///
+    /// Namespace, space and grant come from the credential; the `subject`
+    /// comes from [`SUBJECT_HEADER`] on the request, read with
+    /// [`subject_from_headers`]. A resolver that leaves this `None` has no
+    /// place to carry a subject, so the end user it names is Brain's view of
+    /// the connection itself.
     pub act_as: Option<ActAs>,
 }
 
@@ -222,6 +304,10 @@ pub trait MeteringSink: Send + Sync + 'static {
 
 /// The self-host default resolver: forward `Authorization: Bearer <key>` (or
 /// `X-API-Key`) to Brain, which resolves the identity itself.
+///
+/// The caller's own credential is the subject here, so [`SUBJECT_HEADER`] has
+/// nothing to add and is not read: a self-host deployment partitions by key,
+/// and erasing a subject means destroying that key's data set.
 #[derive(Debug)]
 pub struct BearerResolver;
 

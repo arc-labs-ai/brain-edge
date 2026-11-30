@@ -33,6 +33,14 @@ pub struct PermissionsDto {
     pub can_reason: bool,
     pub can_forget: bool,
     pub can_admin: bool,
+    /// Authorizes the operations that move a claim's currency — on this
+    /// surface, `POST /v1/statements/{id}/retract`.
+    ///
+    /// Necessary and not sufficient: each such operation also requires the
+    /// acting identity's trust tier to be at least the highest tier present
+    /// in the contest, which a connection-level flag cannot express. A caller
+    /// holding it can still be refused a particular statement.
+    pub can_resolve: bool,
 }
 
 impl WhoamiDto {
@@ -62,6 +70,7 @@ impl WhoamiDto {
                 can_reason: p.can_reason,
                 can_forget: p.can_forget,
                 can_admin: p.can_admin,
+                can_resolve: p.can_resolve,
             },
         }
     }
@@ -80,6 +89,7 @@ impl From<&ConnectionInfo> for WhoamiDto {
                 can_reason: p.can_reason,
                 can_forget: p.can_forget,
                 can_admin: p.can_admin,
+                can_resolve: p.can_resolve,
             },
         }
     }
@@ -130,6 +140,7 @@ mod identity_tests {
                 can_forget: true,
                 can_admin: false,
                 can_act_as: false,
+                can_resolve: false,
             },
             namespace: "acme".into(),
             server_features: ServerFeatures {
@@ -160,6 +171,9 @@ mod identity_tests {
         assert!(!dto.permissions.can_reason);
         assert!(dto.permissions.can_forget);
         assert!(!dto.permissions.can_admin);
+        // RESOLVE is in no permission bundle, so an ordinary writing key does
+        // not carry it and `POST /v1/statements/{id}/retract` is refused.
+        assert!(!dto.permissions.can_resolve);
     }
 
     #[test]

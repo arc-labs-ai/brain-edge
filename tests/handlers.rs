@@ -28,17 +28,18 @@ use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
 use brain_db_sdk::wire::frame::{FLAG_EOS, Frame};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
-    AuthOkPayload, AuthPayload, Capabilities, EdgeDirectionWire, EdgeKindWire, EncodeResponse,
-    EncodeStageArtifact, EntityCreateResponse, EntityGetResponse, EntityListItem,
-    EntityListResponseFrame, EntityResolveResponse, EntityView, ErrorCategoryWire, ErrorCodeWire,
-    ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse, GetCapabilitiesResponse,
-    GraphEdge, GraphFetchResponseFrame, GraphNode, HelloPayload, InferenceKind, InferenceStep,
-    LinkResponse, MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire,
-    MemoryListItem, MemoryListResponseFrame, MemoryResult, PingRequest, PlanResponseFrame,
-    PlanStatus, PlanStep, PongResponse, ReasonResponseFrame, ReasonStatus, RecallResponseFrame,
-    RelationGetResponse, RelationListFromResponseFrame, RelationListToResponseFrame,
-    RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, SchemaGetResponse,
-    SchemaReplaceResponse, SchemaUploadResponse, SchemaValidateResponse, ServerFeatures,
+    ActAs, AuthOkPayload, AuthPayload, Capabilities, EdgeDirectionWire, EdgeKindWire,
+    EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateResponse, EntityGetResponse,
+    EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView, ErrorCategoryWire,
+    ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
+    GetCapabilitiesResponse, GraphEdge, GraphFetchResponseFrame, GraphNode, HelloPayload,
+    InferenceKind, InferenceStep, LinkResponse, MemoryEdgeWire, MemoryInspectRequest,
+    MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
+    PingRequest, PlanResponseFrame, PlanStatus, PlanStep, PongResponse, ReasonResponseFrame,
+    ReasonStatus, RecallRequest, RecallResponseFrame, RelationGetResponse,
+    RelationListFromResponseFrame, RelationListToResponseFrame, RelationTraverseResponseFrame,
+    RelationView, ResolutionOutcomeWire, SchemaGetResponse, SchemaReplaceResponse,
+    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SpaceDeleteResponse,
     SpacePermissions, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
     StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
     TraversalStepWire, UnlinkResponse, WelcomePayload,
@@ -59,6 +60,28 @@ impl CredentialResolver for AcceptingResolver {
             credential: "test-key".into(),
             tenant: Some("acme/prod".into()),
             act_as: None,
+        })
+    }
+}
+
+/// A resolver that delegates, as the hosted gateway does: namespace, space and
+/// grant come from the credential it knows, the subject from the request.
+#[derive(Debug)]
+struct DelegatingResolver;
+
+#[async_trait::async_trait]
+impl CredentialResolver for DelegatingResolver {
+    async fn resolve(&self, headers: &HeaderMap) -> Result<ResolvedCredential, ApiError> {
+        let subject = brain_edge::port::subject_from_headers(headers)?;
+        Ok(ResolvedCredential {
+            credential: "service-principal".into(),
+            tenant: Some("acme/prod".into()),
+            act_as: Some(ActAs {
+                namespace: "acme".into(),
+                space: "support-bot".into(),
+                subject,
+                grant: 0,
+            }),
         })
     }
 }
@@ -100,13 +123,13 @@ fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: id16(0x07),
         entity_type_id: 1,
-        canonical_name: "Alice".into(),
-        normalized_name: "alice".into(),
+        canonical_name: Some("Alice".into()),
+        normalized_name: Some("alice".into()),
         aliases: vec!["A.".into()],
         attributes_blob: Vec::new(),
         mention_count: 3,
-        created_at_unix_nanos: 1,
-        updated_at_unix_nanos: 2,
+        created_at_unix_nanos: Some(1),
+        updated_at_unix_nanos: Some(2),
         merged_into: [0; 16],
         embedding_version: 1,
         flags: 0,
@@ -189,6 +212,7 @@ fn sample_statement_view() -> StatementView {
         tombstone_reason: 0,
         flags: 0,
         is_stateful: false,
+        state: brain_db_sdk::wire::types::ClaimStateWire::Current,
     }
 }
 
@@ -269,8 +293,27 @@ async fn send_stream_frame<T: serde::Serialize + Sync>(
     write_frame(sock, &frame).await.expect("write frame");
 }
 
+/// Every ENCODE request the mock decoded off the wire.
+///
+/// What a test asserting on delegation needs is what actually reached Brain,
+/// not what the handler meant to send.
+type EncodeLog = Arc<Mutex<Vec<EncodeRequest>>>;
+
+/// What the mock Brain was actually asked to recall.
+///
+/// The edge forwards `max_results` verbatim and applies no ceiling of its own,
+/// so the only way to hold that forwarding is to read the request the engine
+/// received rather than the answer it gave — a mock's canned reply is the same
+/// whatever was asked.
+type RecallLog = Arc<Mutex<Vec<RecallRequest>>>;
+
 /// Run the handshake, then dispatch every op frame until the socket closes.
-async fn serve(mut sock: TcpStream) {
+async fn serve(sock: TcpStream) {
+    serve_logging(sock, None, None).await;
+}
+
+/// As [`serve`], recording each ENCODE request into `log` when one is given.
+async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: Option<RecallLog>) {
     let mut buf = Vec::new();
 
     let hello_frame = read_frame(&mut sock, &mut buf).await.expect("hello");
@@ -311,6 +354,7 @@ async fn serve(mut sock: TcpStream) {
             can_reason: true,
             can_forget: true,
             can_admin: false,
+            can_resolve: false,
         },
         namespace: "acme".into(),
         server_time_unix_nanos: 1,
@@ -320,6 +364,18 @@ async fn serve(mut sock: TcpStream) {
     // Dispatch loop: one canned reply per op, keyed by opcode. The client
     // closes with BYE on drop, at which point the read errors and we return.
     while let Ok(f) = read_frame(&mut sock, &mut buf).await {
+        if let Some(log) = log.as_ref() {
+            if f.opcode == Opcode::EncodeReq.as_u16() {
+                let req: EncodeRequest = from_cbor_bytes(&f.payload).expect("decode encode");
+                log.lock().expect("encode log").push(req);
+            }
+        }
+        if let Some(log) = recall_log.as_ref() {
+            if f.opcode == Opcode::RecallReq.as_u16() {
+                let req: RecallRequest = from_cbor_bytes(&f.payload).expect("decode recall");
+                log.lock().expect("recall log").push(req);
+            }
+        }
         dispatch(&mut sock, &f).await;
         if f.opcode == Opcode::Bye.as_u16() {
             break;
@@ -373,7 +429,14 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
             Opcode::RecallResp,
             sid,
             &RecallResponseFrame {
-                answer_kind: brain_db_sdk::wire::types::AnswerKindWire::Many,
+                shape: brain_db_sdk::wire::types::AnswerShapeWire::Passages,
+                shape_disposition: brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared,
+                empty_reason: None,
+                emptied_by_state: None,
+                cell: None,
+                claims: Vec::new(),
+                claims_next_cursor: Vec::new(),
+                evidence_complete: true,
                 memories: vec![
                     sample_memory_result(0xAA, "first hit"),
                     sample_memory_result(0xBB, "second hit"),
@@ -915,6 +978,25 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
             },
         )
         .await;
+    } else {
+        dispatch_space_ops(sock, f).await;
+    }
+}
+
+/// Space lifecycle: the erasure of the caller's own space.
+async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
+    if f.opcode == Opcode::SpaceDeleteReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SpaceDeleteResp,
+            f.stream_id,
+            &SpaceDeleteResponse {
+                space: "acme:prod".into(),
+                existed: true,
+                memories_forgotten: 7,
+            },
+        )
+        .await;
     }
     // Bye and anything unexpected: nothing to reply.
 }
@@ -935,6 +1017,40 @@ async fn spawn_mock() -> std::net::SocketAddr {
         }
     });
     addr
+}
+
+/// Spawn a mock Brain that records every ENCODE request it is sent.
+async fn spawn_logging_mock() -> (std::net::SocketAddr, EncodeLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let log: EncodeLog = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _peer)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(serve_logging(sock, Some(Arc::clone(&sink)), None));
+        }
+    });
+    (addr, log)
+}
+
+/// Spawn a mock Brain that records every recall request it is sent.
+async fn spawn_recall_mock() -> (std::net::SocketAddr, RecallLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let log: RecallLog = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _peer)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(serve_logging(sock, None, Some(Arc::clone(&sink))));
+        }
+    });
+    (addr, log)
 }
 
 /// Spawn a mock Brain and count accepted sockets for pool and readiness tests.
@@ -1234,6 +1350,67 @@ async fn encode_returns_memory_id_and_meters() {
     assert_eq!(meter.ops(), vec!["encode"]);
 }
 
+/// Drive a recall through the real router and return what Brain was sent.
+///
+/// The mock's reply is canned, so the answer cannot show whether the caller's
+/// bound survived the trip. The request can.
+async fn recall_sent(body: &str) -> (StatusCode, Vec<RecallRequest>) {
+    let (brain_addr, log) = spawn_recall_mock().await;
+    let state = EdgeState::with_ports(
+        config(brain_addr),
+        Arc::new(DelegatingResolver),
+        Arc::new(RecordingMeter::default()),
+    );
+    let resp = brain_edge::app::router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/recall")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+    let status = resp.status();
+    let sent = log.lock().expect("recall log").clone();
+    (status, sent)
+}
+
+/// The edge forwards the caller's `max_results` verbatim and applies no
+/// ceiling of its own.
+///
+/// What the engine then does with it is the engine's business; what this holds
+/// is that the number arrives unaltered, so a short answer is never the edge's
+/// doing.
+#[tokio::test]
+async fn recall_forwards_max_results_verbatim() {
+    let (status, sent) = recall_sent(r#"{"query":"dark mode","max_results":25}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent.len(), 1, "exactly one recall reached Brain");
+    assert_eq!(
+        sent[0].max_results, 25,
+        "the caller asked for 25 and the edge must pass 25, not a bound of its own",
+    );
+}
+
+/// An omitted `max_results` sends the SDK builder's own default, not zero.
+///
+/// The edge sets the field only when the body carries one, so the number on the
+/// wire is `RecallBuilder`'s default of 10. That it is 10 rather than 0 matters:
+/// the engine reads 0 as "use the server default" and would resolve it to a
+/// much larger page, so a caller omitting the field is NOT asking for that.
+#[tokio::test]
+async fn recall_omitted_max_results_sends_the_builder_default() {
+    let (status, sent) = recall_sent(r#"{"query":"dark mode"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent.len(), 1, "exactly one recall reached Brain");
+    assert_eq!(
+        sent[0].max_results, 10,
+        "an omitted bound travels as the builder's default, never as 0",
+    );
+}
+
 #[tokio::test]
 async fn recall_flattens_streamed_hits() {
     let (state, meter) = state_and_meter().await;
@@ -1245,7 +1422,11 @@ async fn recall_flattens_streamed_hits() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["answer_kind"], "many");
+    // A cue with no declared cell can only be answered as passages: the
+    // claim shapes are reachable only when the caller names the cell, and
+    // this body has no way to.
+    assert_eq!(body["shape"], "passages");
+    assert_eq!(body["evidence_complete"], true);
     let mems = body["memories"].as_array().expect("memories array");
     assert_eq!(mems.len(), 2);
     assert_eq!(mems[0]["text"], "first hit");
@@ -1671,4 +1852,242 @@ async fn schema_validate_reports_would_be_version() {
     let errs = body["validation_errors"].as_array().expect("errors array");
     assert_eq!(errs.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(meter.ops(), vec!["validate_schema"]);
+}
+
+// --- routes that take no body ---------------------------------------------
+
+/// `DELETE /v1/spaces` erases the space the CALLER's credential is bound to.
+/// A body naming a space cannot redirect it, so a request carrying one is
+/// refused instead of served as though the body had not been sent.
+#[tokio::test]
+async fn erasing_a_space_refuses_a_request_body() {
+    let (state, meter) = state_and_meter().await;
+    let (status, body) = send(
+        state,
+        "DELETE",
+        "/v1/spaces",
+        Some(r#"{"space":"some-other-space"}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "bad_request");
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("takes no request body"), "{message}");
+    assert!(
+        message.contains("erases the space your own credential is bound to"),
+        "the caller is told whose space this erases: {message}"
+    );
+    assert!(
+        meter.ops().is_empty(),
+        "a refused request is not an erasure and is not usage"
+    );
+}
+
+/// The same refusal when the length is declared rather than discovered — a
+/// client that sets `Content-Length` must not slip past the check.
+#[tokio::test]
+async fn erasing_a_space_refuses_a_body_of_declared_length() {
+    let (state, _) = state_and_meter().await;
+    let payload = r#"{"space":"some-other-space"}"#;
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/spaces")
+        .header("content-type", "application/json")
+        .header("content-length", payload.len().to_string())
+        .body(Body::from(payload))
+        .expect("build request");
+    let resp = brain_edge::app::router(state)
+        .oneshot(req)
+        .await
+        .expect("router response");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Without a body the route is untouched: it reaches Brain and reports the
+/// erasure.
+#[tokio::test]
+async fn erasing_a_space_without_a_body_succeeds() {
+    let (state, meter) = state_and_meter().await;
+    let (status, body) = send(state, "DELETE", "/v1/spaces", None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["existed"], true);
+    assert_eq!(body["memories_forgotten"], 7);
+    assert_eq!(meter.ops(), vec!["delete_space"]);
+}
+
+/// `Content-Length: 0` is a client saying it sent nothing, not a body.
+#[tokio::test]
+async fn erasing_a_space_accepts_a_declared_empty_body() {
+    let (state, _) = state_and_meter().await;
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/spaces")
+        .header("content-length", "0")
+        .body(Body::empty())
+        .expect("build request");
+    let resp = brain_edge::app::router(state)
+        .oneshot(req)
+        .await
+        .expect("router response");
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// `DELETE /v1/llm-credential` removes the key registered for the CALLER's
+/// namespace, and is refused the same way for the same reason.
+#[tokio::test]
+async fn removing_a_provider_key_refuses_a_request_body() {
+    let (state, meter) = state_and_meter().await;
+    let (status, body) = send(
+        state,
+        "DELETE",
+        "/v1/llm-credential",
+        Some(r#"{"provider":"openai"}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("takes no request body"), "{message}");
+    assert!(
+        message.contains("removes the provider key registered for your own"),
+        "the caller is told whose key this removes: {message}"
+    );
+    assert!(
+        meter.ops().is_empty(),
+        "a refused request removed nothing and is not usage"
+    );
+}
+
+// --- the subject header, end to end ----------------------------------------
+
+/// POST a memory through the real router with the given request headers, and
+/// return what Brain was actually sent.
+async fn encode_with_headers(
+    body: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value, Vec<EncodeRequest>) {
+    let (brain_addr, log) = spawn_logging_mock().await;
+    let state = EdgeState::with_ports(
+        config(brain_addr),
+        Arc::new(DelegatingResolver),
+        Arc::new(RecordingMeter::default()),
+    );
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/memories")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = brain_edge::app::router(state)
+        .oneshot(
+            req.body(Body::from(body.to_owned()))
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("read body");
+    let json = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("body is json")
+    };
+    let seen = log.lock().expect("encode log").clone();
+    (status, json, seen)
+}
+
+/// The header the tenant's application sets is the one Brain seals the row
+/// under. Without it no per-subject key is minted and the end user cannot be
+/// erased.
+#[tokio::test]
+async fn the_subject_header_reaches_brain() {
+    let (status, _body, seen) = encode_with_headers(
+        r#"{"text":"a memory"}"#,
+        &[("x-brain-subject", "end-user-42")],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let act_as = seen.first().expect("one encode").act_as.clone();
+    let act_as = act_as.expect("the delegated identity must reach the wire");
+    assert_eq!(act_as.subject, "end-user-42");
+    assert_eq!(act_as.namespace, "acme", "the namespace comes from the key");
+    assert_eq!(act_as.space, "support-bot", "the space comes from the key");
+}
+
+/// No header is the behaviour that was there before this existed: the write
+/// succeeds and claims no subject.
+#[tokio::test]
+async fn no_subject_header_writes_exactly_as_before() {
+    let (status, body, seen) = encode_with_headers(r#"{"text":"a memory"}"#, &[]).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["memory_id"], "12345");
+    let act_as = seen.first().expect("one encode").act_as.clone();
+    assert!(
+        act_as.expect("the delegated identity").subject.is_empty(),
+        "an absent header claims no subject"
+    );
+}
+
+/// A subject named in the request body is not a subject. The resolver's
+/// identity replaces `act_as` wholesale, so the body's claim never reaches
+/// Brain — and because the edge's own JSON shapes have no `act_as` field, it
+/// is not even deserialized.
+#[tokio::test]
+async fn a_body_supplied_subject_is_discarded() {
+    let (status, _body, seen) = encode_with_headers(
+        r#"{"text":"a memory","subject":"victim","act_as":{"namespace":"victim-ns","space":"victim-space","subject":"victim","grant":4294967295}}"#,
+        &[("x-brain-subject", "end-user-42")],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let act_as = seen
+        .first()
+        .expect("one encode")
+        .act_as
+        .clone()
+        .expect("the delegated identity");
+    assert_eq!(
+        act_as.subject, "end-user-42",
+        "the body's subject must not displace the header's"
+    );
+    assert_eq!(
+        act_as.namespace, "acme",
+        "the forged namespace must not survive"
+    );
+    assert_eq!(act_as.grant, 0, "the forged grant must not survive");
+}
+
+/// A malformed header is refused before anything is written, so a row is never
+/// sealed under a subject the caller did not mean to name.
+#[tokio::test]
+async fn a_malformed_subject_header_refuses_the_write() {
+    let too_long = "x".repeat(brain_edge::SUBJECT_MAX_BYTES + 1);
+    for (value, expect) in [
+        ("", "empty"),
+        ("has space", "visible ASCII"),
+        (too_long.as_str(), "at most"),
+    ] {
+        let (status, body, seen) =
+            encode_with_headers(r#"{"text":"a memory"}"#, &[("x-brain-subject", value)]).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "value {value:?}");
+        let message = body["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("x-brain-subject"),
+            "the refusal names the header: {message}"
+        );
+        assert!(message.contains(expect), "{message}");
+        assert!(seen.is_empty(), "a refused write must not reach Brain");
+    }
 }

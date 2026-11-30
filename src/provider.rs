@@ -8,10 +8,10 @@
 //! and a cheap probe that rejects a mistyped key at registration rather than
 //! on every later write.
 
-/// Where each provider lives. Probing reaches these; nothing is proxied
-/// through them any more.
-const OPENAI_BASE: &str = "https://api.openai.com";
-const ANTHROPIC_BASE: &str = "https://api.anthropic.com";
+/// Where each provider lives, up to and including the version segment that
+/// every request path is appended to.
+const OPENAI_BASE: &str = "https://api.openai.com/v1";
+const ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 
 /// Canonical wire name for OpenAI, as a credential names it.
 pub const PROVIDER_OPENAI: &str = "openai";
@@ -48,7 +48,14 @@ impl Upstream {
         Self::ALL.into_iter().find(|u| u.provider() == name)
     }
 
-    const fn base(self) -> &'static str {
+    /// The endpoint a request path is appended to.
+    ///
+    /// Registered with the credential, so Brain reaches the provider at the
+    /// same prefix this edge probed the key against. Carries the version
+    /// segment, because a provider client appends the bare request path —
+    /// `/chat/completions` for OpenAI, `/messages` for Anthropic.
+    #[must_use]
+    pub const fn base(self) -> &'static str {
         match self {
             Self::OpenAi => OPENAI_BASE,
             Self::Anthropic => ANTHROPIC_BASE,
@@ -85,16 +92,24 @@ fn classify_probe(status: u16) -> KeyCheck {
     }
 }
 
+/// The read-only endpoint a key is probed against.
+///
+/// Built from the base registered with the credential, so a key is proved
+/// good against the same prefix Brain later appends a request path to.
+fn probe_url(upstream: Upstream) -> String {
+    format!("{}/models", upstream.base())
+}
+
 /// Probe a provider key with a cheap read-only call before storing it.
 ///
 /// Without this a typo'd key is accepted happily and then fails on every write
 /// with an opaque upstream `401` that looks like a Brain bug. Catching it at
 /// registration puts the error where the mistake was made.
 ///
-/// `GET /v1/models` on both providers: read-only, no tokens billed, and it
+/// `GET /models` on both providers: read-only, no tokens billed, and it
 /// exercises exactly the credential path a real call would.
 pub async fn validate_key(upstream: Upstream, key: &str) -> KeyCheck {
-    let url = format!("{}/v1/models", upstream.base());
+    let url = probe_url(upstream);
     let client = reqwest::Client::new();
     let req = match upstream {
         Upstream::OpenAi => client.get(&url).bearer_auth(key),
@@ -124,10 +139,37 @@ pub async fn validate_key(upstream: Upstream, key: &str) -> KeyCheck {
 mod tests {
     use super::*;
 
+    /// A registered base is the prefix a consumer appends a request path to,
+    /// and carries the version segment. The URLs below are the provider
+    /// endpoints a tenant's extraction and this edge's probe actually reach.
     #[test]
-    fn upstream_bases_are_fixed() {
-        assert_eq!(Upstream::OpenAi.base(), "https://api.openai.com");
-        assert_eq!(Upstream::Anthropic.base(), "https://api.anthropic.com");
+    fn a_base_plus_a_consumer_path_reaches_the_provider() {
+        assert_eq!(
+            format!("{}/chat/completions", Upstream::OpenAi.base()),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            format!("{}/messages", Upstream::Anthropic.base()),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            probe_url(Upstream::OpenAi),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            probe_url(Upstream::Anthropic),
+            "https://api.anthropic.com/v1/models"
+        );
+    }
+
+    /// The version segment lives in the base alone: a client or a probe that
+    /// added one of its own would address `/v1/v1/...`.
+    #[test]
+    fn every_base_carries_exactly_one_version_segment() {
+        for u in Upstream::ALL {
+            assert_eq!(u.base().matches("/v1").count(), 1, "{}", u.base());
+            assert_eq!(probe_url(u).matches("/v1").count(), 1, "{}", probe_url(u));
+        }
     }
 
     /// `ALL` is the single source of truth the accepted-provider list and the

@@ -37,7 +37,12 @@ const NAME_RESOLVE_CAP: usize = 128;
 /// handle, not something to show a person.
 pub const SELF_ENTITY_LABEL: &str = "This space (self)";
 
-/// The name to show for an entity, given its canonical name.
+/// The name to show for an entity, given a canonical name it still has.
+///
+/// Takes a name rather than an entity, because an entity may have none: when
+/// every subject who spelled it has been erased there is no readable name
+/// left, and the caller handles that before reaching here — an unnamed entity
+/// is left unnamed, never relabelled.
 #[must_use]
 pub fn display_entity_name(name: String) -> String {
     match name.strip_prefix("space:") {
@@ -58,6 +63,13 @@ pub fn display_entity_name(name: String) -> String {
 /// An id that does not resolve — tombstoned, merged away, or simply not
 /// readable by this caller — is absent from the map, and the field it would
 /// have filled stays `null`.
+///
+/// An entity that resolves but has no readable name is absent for the same
+/// reason. Its name lived on the mentions that supplied it and every
+/// contributing subject has been erased, so there is nothing to show; the
+/// entity is still real and still addressable by the id the field sits
+/// beside. The alternative — an empty string, or the id typed out as a label
+/// — would read as a name the entity does not have.
 pub async fn entity_names(
     client: &Arc<BrainClient>,
     ids: impl IntoIterator<Item = WireUuid>,
@@ -81,7 +93,8 @@ pub async fn entity_names(
                 })
                 .await
                 .ok()
-                .map(|r| display_entity_name(r.entity.canonical_name));
+                .and_then(|r| r.entity.canonical_name)
+                .map(display_entity_name);
             (entity_id, name)
         });
     }

@@ -25,6 +25,49 @@ Auth: `Authorization: Bearer <key>` (or `X-API-Key`). The key is forwarded to
 Brain as its wire credential — Brain resolves `(namespace, agent, permissions)`
 from it, so your key's scoping is honored end to end.
 
+### `X-Brain-Subject` — naming the end user a request acts for
+
+Brain seals each end user's rows under that user's own data key, and erasure is
+crypto-shredding: destroy the key and the rows are unreadable forever. The
+**subject** is the name of that user, and it is set by your application on each
+request:
+
+```
+X-Brain-Subject: end-user-42
+```
+
+It is a **data-partitioning claim, not an authority claim**. It says whose rows
+the operation reads and writes inside the `(namespace, space)` your credential
+already names; it widens no permission, and the credential still bounds what the
+operation may do. Because it is interpreted only inside your own namespace and
+space, your subject strings can never name another tenant's.
+
+| | |
+| --- | --- |
+| Header absent | Valid, and the default: the operation is filed under the credential's own identity, with no subject to erase |
+| Value | Visible ASCII, `0x21`–`0x7E` — no spaces, no tabs, no control characters, nothing above ASCII. Encode anything else |
+| Length | 1–256 bytes |
+| Matching | Byte for byte. The value is never trimmed, truncated or case-folded — `Alice` and `alice` are two different end users |
+
+A header that is present and empty, over 256 bytes, or carrying anything
+outside visible ASCII is a **`400`**, naming the header and what is wrong. It is
+refused rather than reshaped: a subject that does not survive intact names a
+different end user, whose rows would then be sealed under the wrong key and
+unreachable by erasure.
+
+**The subject cannot be supplied any other way.** The identity a request runs
+as is replaced wholesale by the one this edge resolved, so an `act_as` in a
+request body is discarded exactly as a caller-supplied namespace is.
+
+**Not to be confused with `subject` in a `POST /v1/recall` body.** That one
+names an *entity in the graph* and anchors a fact-shaped lookup — "what is
+known about Lina". This header names the *end user whose rows are being read or
+written*. They are independent: a request may send both, and neither affects
+the other.
+
+Self-hosted, the header is not read: the key you authenticate with *is* the
+subject there, and erasing a subject means destroying that key's data set.
+
 ### Memory, reasoning, identity
 
 | Method   | Path              | Body / query                               | Returns |
@@ -33,7 +76,7 @@ from it, so your key's scoping is honored end to end.
 | `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — `next_cursor` is omitted on the last page |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed }` |
 | `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, extraction, HyPE questions, extracted graph) |
-| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject? }` | `{ answer_kind, memories: [{ memory_id, text, similarity_score, confidence, salience, kind, created_at_unix_nanos }] }` — `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is" |
+| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, similarity_score, confidence, salience, kind, created_at_unix_nanos }] }` — `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is" |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -57,7 +100,7 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` |
 | `GET`  | `/v1/entities`                   | `type_id?`, `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100) | `{ entities: [...], count }` |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
-| `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` |
+| `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
 | `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, max_depth? (≤5, default 3), max_nodes? (≤1000, default 100), include_superseded? }` | `{ paths: [{ steps: [...] }], total_paths, truncated }` |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
@@ -136,6 +179,12 @@ credential, never named in the request.
 ⚠️ **`DELETE /v1/spaces` erases the caller's whole workspace.** There is no id
 to get wrong and no id to get right — it acts on whichever space the credential
 resolves to. `whoami` is the way to check which one that is first.
+
+A request carrying a body is refused with `400` rather than served. A body
+naming a space would otherwise be dropped and the caller's own space erased
+instead, reported as a success. `DELETE /v1/llm-credential` is refused the
+same way, for the same reason. A request with no body, or with
+`Content-Length: 0`, is unaffected.
 
 ### Query introspection
 

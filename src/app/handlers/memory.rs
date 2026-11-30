@@ -6,8 +6,8 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Json;
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, MemoryInspectRequest, RecallResponseFrame as RecallResponseFrameWire,
-    RecallScopeWire, RetrieverNameWire,
+    MemoryInspectRequest, RecallResponseFrame as RecallResponseFrameWire, RecallScopeWire,
+    RetrieverNameWire,
 };
 use brain_db_sdk::{EncodeBuilder, ForgetBuilder, RecallBuilder};
 
@@ -93,12 +93,13 @@ pub async fn recall(
         };
         builder = builder.scope(scope);
     }
-    // `recall_frames`, not `recall`, when a trace was asked for: the server
-    // puts the trace on the FINAL frame, and the aggregating `recall()` keeps
-    // the memories and drops the frames it read them from. Without the trace
-    // the aggregate is the cheaper call and stays the default path.
+    // `recall_frames`, not `recall`, on every path: the server puts the trace
+    // and the answer header on the FINAL frame, and the aggregating `recall()`
+    // keeps the memories and drops the frames it read them from — including
+    // `evidence_complete`, which this response reports. It costs nothing,
+    // being the same call with a fold on top.
     //
-    // Two independent reasons to ask for one, and they are not the same
+    // Two independent reasons to ask for a trace, and they are not the same
     // question. The caller wants it in the response; the deployment's metering
     // sink wants the counts derived from it on every recall. Only the first
     // puts the blob in the body.
@@ -136,10 +137,12 @@ pub async fn recall(
         )));
     }
     let started = Instant::now();
-    let out = client.recall(&req).await;
+    let out = client.recall_frames(&req).await;
     state.record(Op::Recall, &ident, Outcome::of(&out), started.elapsed());
-    let answer = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(RecallResponseDto::from(answer)))
+    let frames = out.map_err(|e| ApiError::from_brain(&e))?;
+    Ok(Json(RecallResponseDto::from_frames_with_trace(
+        frames, None,
+    )))
 }
 
 /// `GET /v1/memories` — paginated enumeration of the caller's memories.
@@ -288,14 +291,19 @@ fn recall_signals(frames: &[RecallResponseFrameWire]) -> RecallSignals {
         .flat_map(|f| f.memories.iter())
         .map(|m| m.confidence)
         .fold(0.0_f32, f32::max);
-    let answer_kind = frames
+    // Grounded means the answer rests on something the space holds. An
+    // explicitly empty answer is the engine reporting that it read a cell and
+    // found no claim in force, which is an answer but not a grounded one; a
+    // recall that returned no memory has nothing under it either way.
+    let grounded = !frames
         .last()
-        .map_or(AnswerKindWire::None, |f| f.answer_kind);
+        .is_some_and(RecallResponseFrameWire::is_explicitly_empty)
+        && returned_n > 0;
     let Some(trace) = frames.iter().rev().find_map(|f| f.trace.as_ref()) else {
         return RecallSignals {
             returned_n: u32::try_from(returned_n).unwrap_or(u32::MAX),
             confidence,
-            grounded: answer_kind != AnswerKindWire::None && returned_n > 0,
+            grounded,
             ..RecallSignals::default()
         };
     };
@@ -309,7 +317,7 @@ fn recall_signals(frames: &[RecallResponseFrameWire]) -> RecallSignals {
     RecallSignals {
         returned_n: u32::try_from(returned_n).unwrap_or(u32::MAX),
         confidence,
-        grounded: answer_kind != AnswerKindWire::None && returned_n > 0,
+        grounded,
         semantic_candidates: lane(RetrieverNameWire::Semantic),
         lexical_candidates: lane(RetrieverNameWire::Lexical),
         graph_candidates: lane(RetrieverNameWire::Graph),
