@@ -211,3 +211,10 @@ tempfile = "3"
 # exercise the real routing + extractor stack without binding a socket.
 # Already in the lock graph via axum/tower-http, so this adds no download.
 tower = { version = "0.5", features = ["util"] }
+
+# LOCAL ONLY — DO NOT COMMIT.
+# Resolves brain-db-sdk from the sibling checkout so an unpublished wire change
+# can be exercised end to end before it reaches crates.io. The sibling version
+# must satisfy the requirement above or the patch is ignored without a warning.
+[patch.crates-io]
+brain-db-sdk = { path = "../brain-sdk/rust" }
