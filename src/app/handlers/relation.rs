@@ -105,6 +105,9 @@ pub async fn list(
 }
 
 /// `POST /v1/relations` — assert a typed edge (`RELATION_CREATE`).
+///
+/// In a space created with `SPACE_CREATE`, the edge must rest on 1–8 active
+/// evidence memories and carry no properties.
 pub async fn create(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -137,6 +140,9 @@ pub async fn create(
 /// The replacement is a whole edge, and it REPLACES the property blob — which
 /// is why `GET /v1/relations/{id}` returns `properties`, so a revision that
 /// only meant to change validity can carry the old ones back.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn supersede(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -165,6 +171,9 @@ pub async fn supersede(
 }
 
 /// `DELETE /v1/relations/{id}` — retire an edge (`RELATION_TOMBSTONE`).
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn tombstone(
     State(state): State<EdgeState>,
     headers: HeaderMap,

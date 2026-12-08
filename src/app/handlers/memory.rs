@@ -36,8 +36,8 @@ pub async fn encode(
     let client = state.client_for(&ident.credential).await?;
 
     // Ack-only: no `.wait(WaitMode::Derived)`. The HTTP surface has no `wait`
-    // field, so the async half of the write (embedding, HyPE, extraction) runs
-    // after this returns. See the note on `EncodeBody` for why, and for what a
+    // field, so the async half of the write (extraction, and HyPE outside a
+    // space created with `SPACE_CREATE`) runs after this returns. See the note on `EncodeBody` for why, and for what a
     // caller has to do about read-your-writes.
     let mut builder = EncodeBuilder::new(body.text);
     if let Some(sess) = body.session {

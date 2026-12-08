@@ -75,8 +75,8 @@ subject there, and erasing a subject means destroying that key's data set.
 | `POST`   | `/v1/memories`    | `{ text, context?, occurred_at? }`         | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` |
 | `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — `next_cursor` is omitted on the last page |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed }` |
-| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, extraction, HyPE questions, extracted graph) |
-| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, similarity_score, confidence, salience, kind, created_at_unix_nanos }] }` — `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is" |
+| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, extraction, HyPE questions, extracted graph). A stage that did not run leaves its field empty: in a space created with `POST /v1/spaces`, `hype_questions` is empty because HyPE does not run on space writes |
+| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, similarity_score, fused_score, rerank_score, confidence, salience, kind, created_at_unix_nanos }] }` — hits keep Brain's ranking order, led by `fused_score` descending (reciprocal-rank fusion of the lanes that found the hit); `rerank_score` is the reranker's raw score, `null` when it did not score the hit, and when present the order blends both; `similarity_score` is only the semantic lane's cosine, `0` for a hit found only by the lexical or graph lane, and never decides the order; `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is" |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -97,7 +97,7 @@ relation and statement ids are **UUID strings**.
 
 | Method | Path                             | Body / query                                                                 | Returns |
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
-| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` |
+| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name |
 | `GET`  | `/v1/entities`                   | `type_id?`, `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100) | `{ entities: [...], count }` |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
@@ -106,29 +106,45 @@ relation and statement ids are **UUID strings**.
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
 | `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain |
-| `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them |
-| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name, move_to_alias? }`                                     | the updated entity — keeps the old name as an alias by default, which is how a mention in older text still resolves |
-| `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric |
-| `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's |
-| `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` |
-| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` |
-| `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them |
-| `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive |
-| `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit |
+| `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them. Refused in a created space ¹ |
+| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name, move_to_alias? }`                                     | the updated entity — keeps the old name as an alias by default, which is how a mention in older text still resolves. Refused in a created space ¹ |
+| `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
+| `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's. Refused in a created space ¹ |
+| `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }`. Refused in a created space ¹ |
+| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — an `evidence` memory id that is not active in the space is `400` `bad_request` on field `evidence`, not `404` |
+| `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them. Refused in a created space ¹ |
+| `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
+| `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
-| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` |
-| `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged |
-| `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it |
+| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `bad_request` (`engine_code` `invalid_argument`, `errors[]` field `evidence`, message `evidence memory not found: memory N is not active in this space`), not `404` |
+| `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
+| `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export |
 
 `include_memory_edges` requires `include_memories`; asking for it alone returns
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be
 in the page.
 
+¹ **In a space created with `POST /v1/spaces`**, the graph is written only by
+extraction, `POST /v1/entities` and `POST /v1/relations`, and a claim is changed
+only by writing a new memory or creating a new statement. Entity update, rename, merge, unmerge and delete, relation
+supersede and delete, and statement supersede, delete and retract are refused with `400`
+`bad_request` (`engine_code` `invalid_argument`) and a message beginning
+`<OP> is not supported on an exact space`. `POST /v1/statements/{id}/retract`
+is refused the same way, as are the engine's `STATEMENT_VOID`,
+`STATEMENT_RESOLVE_CONFLICT` and `STATEMENT_RETIER` (the edge exposes no route for
+them). A created space's claims are read through `STATEMENT_GET`,
+`STATEMENT_LIST`, `STATEMENT_HISTORY` and `RECALL`. In that space, `POST /v1/entities` returns the id of the existing
+entity when one already has the same name, so creating the same name twice
+yields one entity.
+
 Predicates and relation types are always `namespace:name` — `acme:prefers`,
-never `prefers`. A bare name is rejected. Supersede rather than delete when
-something changed: `DELETE` keeps the row for audit but loses the history of
-having believed it, and `retract` destroys the content outright.
+never `prefers`. A bare name is rejected. Where supersede is served, supersede
+rather than delete when something changed: `DELETE` keeps the row for audit but
+loses the history of having believed it, and `retract` destroys the content
+outright. In a created space none of supersede, `DELETE` or `retract` is served; a claim is
+corrected by writing a new memory (`remember` / encode) or creating a new
+statement with `POST /v1/statements`.
 
 ### Schema
 
@@ -140,7 +156,7 @@ having believed it, and `retract` destroys the content outright.
 | `PUT`  | `/v1/schema`          | `{ schema_document, force_drop_existing }`     | `{ namespace, schema_version, dropped_count, validation_errors }` |
 | `GET`  | `/v1/schemas`         | `limit?`, `cursor?`                            | `{ namespace, items, total, next_cursor }` — the version history, as opposed to `/v1/schema`'s one active document |
 | `DELETE` | `/v1/schema/{kind}/{name}` | `force?`                                  | `{ namespace, schema_version, target_kind, target_name, dropped, live_rows, validation_errors }` |
-| `GET`  | `/v1/entity-types`    | —                                              | `{ items, total }` — every entity type this caller can use, each with the `entity_type_id` that `POST /v1/entities` and `GET /v1/entities` take, its `<namespace>:<Name>` qname, and whether a schema declared it or extraction coined it. |
+| `GET`  | `/v1/entity-types`    | —                                              | `{ items, total }` — every entity type this caller can use, each with the `entity_type_id` that `POST /v1/entities` takes in its body and `GET /v1/entities` takes as the `type_id` query parameter, its `<namespace>:<Name>` qname, and whether a schema declared it or extraction coined it. |
 | `GET`  | `/v1/extractors`      | —                                              | `{ items, total }` — what reads a new memory and what it may produce |
 
 `POST` **merges** into the active schema — additive and versioned. A
@@ -172,9 +188,13 @@ credential, never named in the request.
 | `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — idempotent on the id you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
 | `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, sessions }` |
 | `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, session_id, existed, memories_forgotten }` — soft unless `hard`, which also forgets the session's memories |
-| `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` |
+| `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
+
+Memory, statement, entity, relation and graph reads, including
+`POST /v1/entities/resolve`, against a space that was never created return
+`400` with a message beginning `space not found`. `POST /v1/spaces` creates it.
 
 ⚠️ **`DELETE /v1/spaces` erases the caller's whole workspace.** There is no id
 to get wrong and no id to get right — it acts on whichever space the credential
@@ -207,7 +227,8 @@ a mismatch is a `400`.
 
 ### BYOK LLM credential
 
-The provider key Brain uses for extraction and HyPE on write. Per namespace,
+The provider key Brain uses for write-time extraction, and for HyPE where it
+runs (not on writes to a space created with `POST /v1/spaces`). Per namespace,
 and write-only: nothing here returns the key itself.
 
 | Method   | Path                          | Body / query                        | Returns |
@@ -221,7 +242,7 @@ and write-only: nothing here returns the key itself.
 ⚠️ `PUT` and `/test` carry a **raw provider key in the request body**. The edge
 keeps none of it: the key is forwarded to Brain, which seals it and is the only
 holder. Deleting the credential stops every write in the namespace, because
-extraction and HyPE are mandatory rather than optional enrichment.
+the provider-backed write stages are mandatory rather than optional enrichment.
 
 ## Configuration (env)
 
@@ -285,8 +306,10 @@ These status/code pairs are worth knowing before the first write:
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
 | `429` | `quota.exceeded` | A caller or transaction ceiling was reached; retrying does not move it |
-| `409` | `llm_credential.missing` | The namespace has no provider key. Extraction and HyPE are mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
+| `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
 | `403` | `forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
+| `400` | `bad_request` | Message begins `<OP> is not supported on an exact space`: the operation edits the graph or a claim in a space created with `POST /v1/spaces`, where it is refused (see the typed-graph notes). `engine_code` is `invalid_argument`; retrying does not change it |
+| `400` | `bad_request` | Message begins `space not found`: a read named a space that was never created. `POST /v1/spaces` creates it |
 
 **The wire proxy** is opt-in and separate from the HTTP surface. With
 `BRAIN_EDGE_WIRE_LISTEN` set, the edge also accepts raw Brain **wire/CBOR**

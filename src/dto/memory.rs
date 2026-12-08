@@ -49,7 +49,8 @@ pub struct EncodeBody {
     // before the ack. The asynchronous half is where the lexical index entry,
     // the HyPE questions and the knowledge-graph extraction happen, and it
     // runs afterwards, taking seconds because it involves provider round
-    // trips.
+    // trips. A write to a space created with `SPACE_CREATE` runs extraction
+    // only: HyPE is not part of it, and only the extractor is pending.
     //
     // The wire protocol lets a caller wait for the second half
     // (`WaitMode::Derived`), which is what makes read-your-writes possible and
@@ -139,11 +140,31 @@ pub struct RecallBody {
 }
 
 /// One recalled memory in the response.
+///
+/// Hits keep the order Brain ranked them in. That order follows `fused_score`
+/// descending, with three exceptions Brain applies after fusion: when the
+/// reranker ran, a hit's place is a blend of its normalized `fused_score` and
+/// `rerank_score`; a list-intent query's diversity pass moves near-duplicates
+/// down; and graph-only hits off the query's topic go behind every other hit.
+/// `similarity_score` never decides the order.
 #[derive(Debug, Serialize)]
 pub struct MemoryHit {
     pub memory_id: String,
     pub text: String,
+    /// Cosine similarity between the query and this memory from the semantic
+    /// retriever lane only. `0` when the hit was found only by another lane
+    /// (lexical or graph), so it is not the ranking score and does not
+    /// descend down the list.
     pub similarity_score: f32,
+    /// Reciprocal-rank fusion of every retriever lane that found this hit:
+    /// the primary ranking score, higher first. An unbounded sum, not a
+    /// probability: it grows with the number of lanes that agree. Always
+    /// present.
+    pub fused_score: f32,
+    /// The cross-encoder reranker's raw score for this hit. `null` when the
+    /// reranker did not score it: the reranker did not run for this recall,
+    /// the hit was outside its window, or it is a write not yet committed.
+    pub rerank_score: Option<f32>,
     pub confidence: f32,
     pub salience: f32,
     pub kind: u8,
@@ -161,6 +182,8 @@ impl From<MemoryResult> for MemoryHit {
             memory_id: m.memory_id.to_string(),
             text: m.text,
             similarity_score: m.similarity_score,
+            fused_score: m.fused_score,
+            rerank_score: m.rerank_score,
             confidence: m.confidence,
             salience: m.salience,
             kind: m.kind as u8,
@@ -575,6 +598,8 @@ impl MemoryListPageDto {
 /// write-artifact bundle in a friendly, per-stage shape: what each write
 /// stage produced (embedding vector, stored record, analyzed keyword terms,
 /// write-time HyPE questions, extracted knowledge graph) plus the memory text.
+/// A stage that did not run leaves its field empty; a memory in a space
+/// created with `SPACE_CREATE` has no HyPE questions.
 ///
 /// An absent memory is a `404`, the same as every other single-resource read
 /// on this edge (`/v1/entities/{id}`, `/v1/statements/{id}`,
@@ -678,7 +703,8 @@ pub struct StageArtifactDto {
     pub vector: Vec<f32>,
     /// The metadata row the `persist` stage committed.
     pub record: Option<StageRecordDto>,
-    /// Hypothetical questions the write-time HyPE step generated.
+    /// Hypothetical questions the write-time HyPE step generated. Empty when
+    /// HyPE did not run, which is always the case in a created space.
     pub hype_questions: Vec<String>,
     /// Analyzed keyword terms per text-index field.
     pub keyword_fields: Vec<StageKeywordFieldDto>,
@@ -1119,6 +1145,8 @@ mod memory_tests {
             memory_id: "7".to_string(),
             text: "t".to_string(),
             similarity_score: 0.5,
+            fused_score: 0.03,
+            rerank_score: None,
             confidence: 0.5,
             salience: 0.5,
             kind: 0,
@@ -1129,6 +1157,42 @@ mod memory_tests {
         assert!(
             json.get("graph").is_none(),
             "an unasked-for graph must be absent, not null: {json}"
+        );
+    }
+
+    /// The hit as a client parses it off the wire: `to_value` keeps an `f32`
+    /// widened to `f64`, while the serialized text carries its shortest
+    /// decimal.
+    fn wire_json(hit: &MemoryHit) -> serde_json::Value {
+        let text = serde_json::to_string(hit).expect("serialize");
+        serde_json::from_str(&text).expect("parse")
+    }
+
+    /// Both ranking scores travel from the Brain frame unchanged; a hit the
+    /// reranker scored carries the number, one it did not carries `null`.
+    #[test]
+    fn a_hit_carries_fused_and_rerank_scores() {
+        let reranked = MemoryHit::from(MemoryResult {
+            similarity_score: 0.0,
+            fused_score: 0.0635,
+            rerank_score: Some(4.25),
+            ..sample_result(1, "lexical only")
+        });
+        let json = wire_json(&reranked);
+        assert_eq!(json["similarity_score"].as_f64(), Some(0.0));
+        assert_eq!(json["fused_score"].as_f64(), Some(0.0635));
+        assert_eq!(json["rerank_score"].as_f64(), Some(4.25));
+
+        let unreranked = MemoryHit::from(MemoryResult {
+            rerank_score: None,
+            ..sample_result(2, "not reranked")
+        });
+        let json = wire_json(&unreranked);
+        assert_eq!(json["fused_score"].as_f64(), Some(0.7));
+        assert!(
+            json.get("rerank_score")
+                .is_some_and(serde_json::Value::is_null),
+            "an unreranked hit carries rerank_score: null, not an absent key: {json}"
         );
     }
 
@@ -1721,6 +1785,7 @@ mod recall_trace_tests {
             estimated_remaining: Some(0),
             trace: Some(Box::new(RecallTrace {
                 retrievers: Vec::new(),
+                space_reads: Vec::new(),
                 filter_chain: RecallTraceFilterChain {
                     before: 9,
                     after_type: 9,

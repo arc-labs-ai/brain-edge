@@ -8,6 +8,10 @@
 //! scope. So none of these carry a target — the credential is the target, and
 //! there is nothing for a path parameter to name.
 //!
+//! `SPACE_CREATE` also creates the caller's namespace when it does not exist
+//! yet. A space that was never created answers its memory, statement, entity,
+//! relation and graph reads with `space not found`.
+//!
 //! Timestamps cross the wire as `*_unix_nanos`, exactly as Brain reports them:
 //! a caller comparing an edge answer against a native-wire one should see the
 //! same numbers rather than a reformatting of them.
@@ -99,7 +103,8 @@ pub struct SpaceProvisionDto {
     pub space: String,
     /// Whether THIS call created it. The op is idempotent, so a create for an
     /// existing space succeeds with `false` rather than failing — and a caller
-    /// cannot tell the two apart from the rest of the body.
+    /// cannot tell the two apart from the rest of the body. A create that makes
+    /// the space also makes its namespace when that is new.
     pub created: bool,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,

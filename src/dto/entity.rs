@@ -113,6 +113,9 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
 // --- Create ----------------------------------------------------------------
 
 /// `POST /v1/entities` body — create a typed entity.
+///
+/// In a space created with `SPACE_CREATE`, a name that already belongs to an
+/// entity resolves to that entity instead of creating a second one.
 #[derive(Debug, Deserialize)]
 pub struct CreateEntityBody {
     /// The registered entity type id (built-in Person=1, …, or a
@@ -150,7 +153,8 @@ impl CreateEntityBody {
 /// `POST /v1/entities` response.
 #[derive(Debug, Serialize)]
 pub struct CreateEntityResponseDto {
-    /// The new entity's id (UUID).
+    /// The entity's id (UUID): the new entity's, or in a created space an
+    /// existing one when a same-name entity exists.
     pub entity_id: String,
 }
 
@@ -1217,7 +1221,8 @@ mod entity_authoring_tests {
 /// One entity type in `GET /v1/entity-types`.
 #[derive(Debug, Serialize)]
 pub struct EntityTypeDto {
-    /// What `entity_type_id` means on every other entity route.
+    /// The type's registry id: `entity_type_id` in the `POST /v1/entities`
+    /// body, `type_id` in the `GET /v1/entities` query.
     pub entity_type_id: u32,
     /// `"<namespace>:<Name>"` — `brain:Person` for a built-in, the caller's
     /// own namespace for a type they declared or the extractor coined.

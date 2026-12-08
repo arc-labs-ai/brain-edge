@@ -22,6 +22,9 @@ use crate::port::{Op, Outcome};
 use crate::state::EdgeState;
 
 /// `POST /v1/entities` — create a typed entity.
+///
+/// In a space created with `SPACE_CREATE`, a name that already belongs to an
+/// entity returns that entity's id rather than creating a second entity.
 pub async fn create(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -142,6 +145,9 @@ pub async fn traverse(
 /// PUT because the wire op is a wholesale replace: an omitted `aliases` or
 /// `attributes` clears it. `GET /v1/entities/{id}` returns both, so a
 /// read-modify-write round-trips.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn update(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -168,6 +174,9 @@ pub async fn update(
 
 /// `POST /v1/entities/{id}/rename` — change the canonical name
 /// (`ENTITY_RENAME`), keeping the old one as an alias unless told otherwise.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn rename(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -198,6 +207,9 @@ pub async fn rename(
 /// Reversible for `grace_period_seconds`, which the response carries so a
 /// caller knows how long it has rather than having to know the deployment's
 /// configuration.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn merge(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -224,6 +236,9 @@ pub async fn merge(
 
 /// `POST /v1/entities/{id}/unmerge` — undo a merge (`ENTITY_UNMERGE`). The
 /// path id is the entity that was merged away.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn unmerge(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -251,6 +266,9 @@ pub async fn unmerge(
 ///
 /// A tombstone, not an erasure: the row stays and reads stop resolving to it,
 /// which is what keeps statements that referenced it interpretable.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
+/// `RELATION_CREATE`.
 pub async fn tombstone(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -278,11 +296,12 @@ pub async fn tombstone(
 /// `GET /v1/entity-types` — the entity types this caller can use, with the
 /// ids every other entity route takes (`ENTITY_TYPE_LIST`).
 ///
-/// Read-only. It exists because `entity_type_id` is a number the registry
-/// assigns and nothing else reported it: a schema document names its types
-/// without ids, and a type the extractor coined appears in no document, so a
-/// caller holding `acme:Device` from a recalled memory had no way to reach
-/// the id `POST /v1/entities` and `GET /v1/entities` require.
+/// Read-only. `entity_type_id` is a number the registry assigns and nothing
+/// else reports it: a schema document names its types without ids, and a type
+/// the extractor coined appears in no document. A caller holding
+/// `acme:Device` from a recalled memory reads the id here, then passes it as
+/// `entity_type_id` in the `POST /v1/entities` body or as the `type_id` query
+/// parameter of `GET /v1/entities`.
 pub async fn entity_types(
     State(state): State<EdgeState>,
     headers: HeaderMap,

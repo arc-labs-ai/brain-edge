@@ -831,6 +831,8 @@ mod tests {
             ErrorCategoryWire::ResourceExhausted,
             ErrorCategoryWire::Internal,
             ErrorCategoryWire::Unavailable,
+            ErrorCategoryWire::OperatorIntervention,
+            ErrorCategoryWire::Unknown,
         ];
         for category in categories {
             let err = ApiError::from_brain(&server(category, "engine detail"));
@@ -862,6 +864,128 @@ mod tests {
         assert_eq!(capacity.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(capacity.code, "engine.unavailable");
         assert!(capacity.internal.is_some());
+    }
+
+    /// Brain's refusals of the graph and statement edits an exact space does
+    /// not record, verbatim.
+    const EXACT_SPACE_REFUSALS: [&str; 10] = [
+        "ENTITY_UPDATE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "ENTITY_RENAME is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "ENTITY_MERGE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "ENTITY_UNMERGE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "ENTITY_TOMBSTONE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "RELATION_SUPERSEDE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "RELATION_TOMBSTONE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
+        "STATEMENT_SUPERSEDE is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL",
+        "STATEMENT_TOMBSTONE is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL",
+        "RELATION_CREATE properties are not supported on an exact space",
+    ];
+
+    #[test]
+    fn an_exact_space_refusal_is_a_400_carrying_the_engine_message() {
+        // The refusal is about the operation the caller chose, so the caller
+        // is told which operation and why, with the exact engine code.
+        for message in EXACT_SPACE_REFUSALS {
+            let err = ApiError::from_brain(&server_with_code(
+                ErrorCodeWire::InvalidArgument,
+                ErrorCategoryWire::Validation,
+                message,
+            ));
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(err.code, "bad_request", "{message}");
+            assert_eq!(err.message(), message);
+            assert_eq!(err.engine_code, Some("invalid_argument"), "{message}");
+            assert!(err.internal.is_none(), "{message}: nothing is withheld");
+            assert!(err.field_errors.is_empty(), "{message}: no field named");
+        }
+    }
+
+    #[test]
+    fn a_never_created_space_is_a_400_and_a_missing_resource_is_a_404() {
+        // A read or write against a space that was never created is a
+        // request the caller must change (create the space first), not a
+        // resource that is absent, so it is a 400 and keeps the message.
+        let message =
+            "space not found: this space was never created; create it with SPACE_CREATE first";
+        let missing_space = ApiError::from_brain(&server_with_code(
+            ErrorCodeWire::InvalidArgument,
+            ErrorCategoryWire::Validation,
+            message,
+        ));
+        assert_eq!(missing_space.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(missing_space.code, "bad_request");
+        assert_eq!(missing_space.message(), message);
+        assert_eq!(missing_space.engine_code, Some("invalid_argument"));
+
+        let missing_row = ApiError::from_brain(&server_with_code(
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            "memory 99 does not exist",
+        ));
+        assert_eq!(missing_row.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing_row.code, "not_found");
+        assert_eq!(missing_row.message(), "memory 99 does not exist");
+        assert_eq!(missing_row.engine_code, Some("memory_not_found"));
+    }
+
+    #[test]
+    fn an_unknown_category_is_a_502_that_withholds_the_message() {
+        // A category from a newer Brain is not classifiable here, so the
+        // caller gets a non-retryable upstream fault and the engine's text
+        // goes to the log only.
+        let category = ErrorCategoryWire::from_raw(42);
+        assert_eq!(category, ErrorCategoryWire::Unknown);
+        let err = ApiError::from_brain(&server_with_code(
+            ErrorCodeWire::InvalidArgument,
+            category,
+            "a condition this edge cannot name",
+        ));
+        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "engine.error");
+        assert_eq!(err.message(), "the memory engine returned an error");
+        assert_eq!(err.engine_code, None);
+        assert!(
+            err.internal
+                .as_deref()
+                .unwrap_or_default()
+                .contains("a condition this edge cannot name"),
+            "the detail must still be available to the log"
+        );
+    }
+
+    #[test]
+    fn an_unknown_code_in_a_known_category_keeps_the_category_status() {
+        // The category decides the status; a code this build cannot name
+        // only loses the `engine_code` slug.
+        let err = ApiError::from_brain(&server_with_code(
+            ErrorCodeWire::Unknown,
+            ErrorCategoryWire::Validation,
+            "refused for a reason this edge cannot name",
+        ));
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "bad_request");
+        assert_eq!(err.message(), "refused for a reason this edge cannot name");
+        assert_eq!(err.engine_code, None);
+    }
+
+    #[tokio::test]
+    async fn a_4xx_body_carries_the_engine_code_and_no_request_id() {
+        let err = ApiError::from_brain(&server_with_code(
+            ErrorCodeWire::InvalidArgument,
+            ErrorCategoryWire::Validation,
+            EXACT_SPACE_REFUSALS[0],
+        ));
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(body["error"]["message"], EXACT_SPACE_REFUSALS[0]);
+        assert_eq!(body["error"]["engine_code"], "invalid_argument");
+        assert!(body["error"].get("request_id").is_none(), "{body}");
+        assert!(body["error"].get("errors").is_none(), "{body}");
     }
 
     #[test]

@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -36,13 +36,13 @@ use brain_db_sdk::wire::types::{
     InferenceKind, InferenceStep, LinkResponse, MemoryEdgeWire, MemoryInspectRequest,
     MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
     PingRequest, PlanResponseFrame, PlanStatus, PlanStep, PongResponse, ReasonResponseFrame,
-    ReasonStatus, RecallRequest, RecallResponseFrame, RelationGetResponse,
+    ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
     RelationListFromResponseFrame, RelationListToResponseFrame, RelationTraverseResponseFrame,
     RelationView, ResolutionOutcomeWire, SchemaGetResponse, SchemaReplaceResponse,
-    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SpaceDeleteResponse,
-    SpacePermissions, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
-    StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
-    TraversalStepWire, UnlinkResponse, WelcomePayload,
+    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SpaceCreateResponse,
+    SpaceDeleteResponse, SpacePermissions, StatementGetResponse, StatementKindWire,
+    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
+    TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
 };
 use brain_edge::port::{CredentialResolver, MeterEvent, MeteringSink, Outcome, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
@@ -315,8 +315,36 @@ async fn serve(sock: TcpStream) {
 /// As [`serve`], recording each ENCODE request into `log` when one is given.
 async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: Option<RecallLog>) {
     let mut buf = Vec::new();
+    if !handshake(&mut sock, &mut buf).await {
+        return;
+    }
 
-    let hello_frame = read_frame(&mut sock, &mut buf).await.expect("hello");
+    // Dispatch loop: one canned reply per op, keyed by opcode. The client
+    // closes with BYE on drop, at which point the read errors and we return.
+    while let Ok(f) = read_frame(&mut sock, &mut buf).await {
+        if let Some(log) = log.as_ref() {
+            if f.opcode == Opcode::EncodeReq.as_u16() {
+                let req: EncodeRequest = from_cbor_bytes(&f.payload).expect("decode encode");
+                log.lock().expect("encode log").push(req);
+            }
+        }
+        if let Some(log) = recall_log.as_ref() {
+            if f.opcode == Opcode::RecallReq.as_u16() {
+                let req: RecallRequest = from_cbor_bytes(&f.payload).expect("decode recall");
+                log.lock().expect("recall log").push(req);
+            }
+        }
+        dispatch(&mut sock, &f).await;
+        if f.opcode == Opcode::Bye.as_u16() {
+            break;
+        }
+    }
+}
+
+/// The HELLO/WELCOME/AUTH/AUTH_OK exchange. `false` when the client said BYE
+/// instead of authenticating.
+async fn handshake(sock: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
+    let hello_frame = read_frame(sock, buf).await.expect("hello");
     let hello: HelloPayload = from_cbor_bytes(&hello_frame.payload).expect("decode hello");
     let welcome = WelcomePayload {
         server_id: "mock-brain".into(),
@@ -330,11 +358,11 @@ async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: 
             auth_methods: vec![],
         },
     };
-    send_frame(&mut sock, Opcode::Welcome, 0, &welcome).await;
+    send_frame(sock, Opcode::Welcome, 0, &welcome).await;
 
-    let auth_frame = read_frame(&mut sock, &mut buf).await.expect("auth");
+    let auth_frame = read_frame(sock, buf).await.expect("auth");
     if auth_frame.opcode == Opcode::Bye.as_u16() {
-        return;
+        return false;
     }
     let _auth: AuthPayload = from_cbor_bytes(&auth_frame.payload).expect("decode auth");
     let auth_ok = AuthOkPayload {
@@ -359,26 +387,78 @@ async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: 
         namespace: "acme".into(),
         server_time_unix_nanos: 1,
     };
-    send_frame(&mut sock, Opcode::AuthOk, 0, &auth_ok).await;
+    send_frame(sock, Opcode::AuthOk, 0, &auth_ok).await;
+    true
+}
 
-    // Dispatch loop: one canned reply per op, keyed by opcode. The client
-    // closes with BYE on drop, at which point the read errors and we return.
+/// What a scripted mock Brain does with the op frames it is sent.
+#[derive(Clone, Default)]
+struct Script {
+    /// The CBOR ERROR payload that answers every op, in place of its canned
+    /// reply. Held encoded so a test can send a category no build knows.
+    refusal: Option<Vec<u8>>,
+    /// Every op frame received, in arrival order.
+    frames: Arc<Mutex<Vec<Frame>>>,
+    /// Whether this Brain already holds the caller's space: the first
+    /// SPACE_CREATE creates it, every later one is an idempotent replay.
+    provisioned: Arc<AtomicBool>,
+}
+
+impl Script {
+    fn refusing(payload: &impl serde::Serialize) -> Self {
+        Self {
+            refusal: Some(to_cbor_bytes(payload)),
+            ..Self::default()
+        }
+    }
+
+    /// The opcodes of every op frame received, BYE excluded.
+    fn opcodes(&self) -> Vec<u16> {
+        self.frames
+            .lock()
+            .expect("frame log")
+            .iter()
+            .map(|f| f.opcode)
+            .filter(|op| *op != Opcode::Bye.as_u16())
+            .collect()
+    }
+
+    fn frames(&self) -> Vec<Frame> {
+        self.frames.lock().expect("frame log").clone()
+    }
+}
+
+/// As [`serve`], answering per `script`; ops the script does not decide get
+/// the canned dispatcher's reply.
+async fn serve_scripted(mut sock: TcpStream, script: Script) {
+    let mut buf = Vec::new();
+    if !handshake(&mut sock, &mut buf).await {
+        return;
+    }
     while let Ok(f) = read_frame(&mut sock, &mut buf).await {
-        if let Some(log) = log.as_ref() {
-            if f.opcode == Opcode::EncodeReq.as_u16() {
-                let req: EncodeRequest = from_cbor_bytes(&f.payload).expect("decode encode");
-                log.lock().expect("encode log").push(req);
-            }
-        }
-        if let Some(log) = recall_log.as_ref() {
-            if f.opcode == Opcode::RecallReq.as_u16() {
-                let req: RecallRequest = from_cbor_bytes(&f.payload).expect("decode recall");
-                log.lock().expect("recall log").push(req);
-            }
-        }
-        dispatch(&mut sock, &f).await;
+        script.frames.lock().expect("frame log").push(f.clone());
         if f.opcode == Opcode::Bye.as_u16() {
             break;
+        }
+        if let Some(payload) = script.refusal.as_ref() {
+            let frame = Frame::new(
+                Opcode::Error.as_u16(),
+                FLAG_EOS,
+                f.stream_id,
+                payload.clone(),
+            );
+            write_frame(&mut sock, &frame).await.expect("write frame");
+        } else if f.opcode == Opcode::SpaceCreateReq.as_u16() {
+            let created = !script.provisioned.swap(true, Ordering::SeqCst);
+            send_frame(
+                &mut sock,
+                Opcode::SpaceCreateResp,
+                f.stream_id,
+                &space_create_response(created),
+            )
+            .await;
+        } else {
+            dispatch(&mut sock, &f).await;
         }
     }
 }
@@ -437,9 +517,22 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 claims: Vec::new(),
                 claims_next_cursor: Vec::new(),
                 evidence_complete: true,
+                // Brain's ranking order: the first hit was found by the
+                // lexical lane only, so its semantic cosine is 0 while its
+                // fused score leads.
                 memories: vec![
-                    sample_memory_result(0xAA, "first hit"),
-                    sample_memory_result(0xBB, "second hit"),
+                    MemoryResult {
+                        similarity_score: 0.0,
+                        fused_score: 0.0635,
+                        rerank_score: Some(4.25),
+                        ..sample_memory_result(0xAA, "first hit")
+                    },
+                    MemoryResult {
+                        similarity_score: 0.977,
+                        fused_score: 0.0312,
+                        rerank_score: None,
+                        ..sample_memory_result(0xBB, "second hit")
+                    },
                 ],
                 is_final: true,
                 cumulative_count: 2,
@@ -983,9 +1076,30 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
-/// Space lifecycle: the erasure of the caller's own space.
+/// The SPACE_CREATE answer for the caller's space; `created` is `false` on an
+/// idempotent replay of a space that already exists.
+fn space_create_response(created: bool) -> SpaceCreateResponse {
+    SpaceCreateResponse {
+        space: "acme:prod".into(),
+        created,
+        created_at_unix_nanos: 1_700_000_000,
+        last_active_unix_nanos: 1_700_000_001,
+        memory_count: 0,
+        session_count: 0,
+    }
+}
+
+/// Space lifecycle: provisioning and erasure of the caller's own space.
 async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
-    if f.opcode == Opcode::SpaceDeleteReq.as_u16() {
+    if f.opcode == Opcode::SpaceCreateReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SpaceCreateResp,
+            f.stream_id,
+            &space_create_response(true),
+        )
+        .await;
+    } else if f.opcode == Opcode::SpaceDeleteReq.as_u16() {
         send_frame(
             sock,
             Opcode::SpaceDeleteResp,
@@ -1053,6 +1167,23 @@ async fn spawn_recall_mock() -> (std::net::SocketAddr, RecallLog) {
     (addr, log)
 }
 
+/// Spawn a mock Brain that answers per `script`; the returned handle shares
+/// the script's frame log and provisioning state.
+async fn spawn_scripted_mock(script: Script) -> (std::net::SocketAddr, Script) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = script.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _peer)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(serve_scripted(sock, script.clone()));
+        }
+    });
+    (addr, handle)
+}
+
 /// Spawn a mock Brain and count accepted sockets for pool and readiness tests.
 async fn spawn_counting_mock() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1093,7 +1224,11 @@ fn config(brain_addr: std::net::SocketAddr) -> EdgeConfig {
 
 /// Spawn a mock Brain and build accepting state pointed at it, plus the meter.
 async fn state_and_meter() -> (EdgeState, Arc<RecordingMeter>) {
-    let brain_addr = spawn_mock().await;
+    state_and_meter_for(spawn_mock().await)
+}
+
+/// Accepting state pointed at an already-running mock Brain, plus the meter.
+fn state_and_meter_for(brain_addr: std::net::SocketAddr) -> (EdgeState, Arc<RecordingMeter>) {
     let meter = Arc::new(RecordingMeter::default());
     let state = EdgeState::with_ports(
         config(brain_addr),
@@ -1432,6 +1567,58 @@ async fn recall_flattens_streamed_hits() {
     assert_eq!(mems[0]["text"], "first hit");
     assert_eq!(mems[1]["text"], "second hit");
     assert_eq!(meter.ops(), vec!["recall"]);
+}
+
+#[tokio::test]
+async fn recall_hits_carry_ranking_scores_in_brains_order() {
+    let (state, _meter) = state_and_meter().await;
+    let (status, body) = send(
+        state,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mems = body["memories"].as_array().expect("memories array");
+    assert_eq!(mems.len(), 2);
+
+    assert_eq!(mems[0]["text"], "first hit");
+    assert_eq!(mems[0]["similarity_score"].as_f64(), Some(0.0));
+    assert_eq!(mems[0]["fused_score"].as_f64(), Some(0.0635));
+    assert_eq!(mems[0]["rerank_score"].as_f64(), Some(4.25));
+
+    assert_eq!(mems[1]["text"], "second hit");
+    assert_eq!(mems[1]["similarity_score"].as_f64(), Some(0.977));
+    assert_eq!(mems[1]["fused_score"].as_f64(), Some(0.0312));
+    assert!(
+        mems[1]
+            .get("rerank_score")
+            .is_some_and(serde_json::Value::is_null),
+        "a hit the reranker did not score carries rerank_score: null: {}",
+        mems[1]
+    );
+
+    let fused: Vec<f64> = mems
+        .iter()
+        .map(|m| m["fused_score"].as_f64().expect("fused_score is a number"))
+        .collect();
+    assert!(
+        fused.windows(2).all(|w| w[0] >= w[1]),
+        "hits stay in Brain's fused order: {fused:?}"
+    );
+    let similarity: Vec<f64> = mems
+        .iter()
+        .map(|m| {
+            m["similarity_score"]
+                .as_f64()
+                .expect("similarity_score is a number")
+        })
+        .collect();
+    assert!(
+        similarity[0] < similarity[1],
+        "the edge must not re-sort by semantic cosine: {similarity:?}"
+    );
 }
 
 #[tokio::test]
@@ -2089,5 +2276,399 @@ async fn a_malformed_subject_header_refuses_the_write() {
         );
         assert!(message.contains(expect), "{message}");
         assert!(seen.is_empty(), "a refused write must not reach Brain");
+    }
+}
+
+// --- engine refusals, end to end -------------------------------------------
+
+const ENTITY: &str = "07070707-0707-0707-0707-070707070707";
+const RELATION: &str = "10101010-1010-1010-1010-101010101010";
+const STATEMENT: &str = "20202020-2020-2020-2020-202020202020";
+
+/// Brain's wording for a graph edit an exact space does not record.
+fn graph_refusal(op: &str) -> String {
+    format!(
+        "{op} is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE"
+    )
+}
+
+/// Brain's wording for a statement edit an exact space does not record.
+fn statement_refusal(op: &str) -> String {
+    format!(
+        "{op} is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL"
+    )
+}
+
+const SPACE_NOT_FOUND: &str =
+    "space not found: this space was never created; create it with SPACE_CREATE first";
+
+fn invalid_argument(message: &str) -> ErrorResponse {
+    ErrorResponse {
+        code: ErrorCodeWire::InvalidArgument,
+        category: ErrorCategoryWire::Validation,
+        message: message.into(),
+        details: None,
+        retry_after_ms: None,
+    }
+}
+
+/// Drive one request through the real router against a mock Brain that
+/// answers every op per `script`, and return what the caller got.
+async fn scripted(
+    script: Script,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value, Script) {
+    let (brain_addr, handle) = spawn_scripted_mock(script).await;
+    let (state, _meter) = state_and_meter_for(brain_addr);
+    let (status, json) = send(state, method, path, body).await;
+    (status, json, handle)
+}
+
+/// A Validation refusal reaches the caller as a 400 `bad_request` with
+/// Brain's message unchanged and the exact engine code beside it.
+fn assert_passed_through(route: &str, status: StatusCode, body: &serde_json::Value, message: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
+    assert_eq!(body["error"]["code"], "bad_request", "{route}: {body}");
+    assert_eq!(body["error"]["message"], message, "{route}: {body}");
+    assert_eq!(
+        body["error"]["engine_code"], "invalid_argument",
+        "{route}: {body}"
+    );
+    assert!(
+        body["error"].get("request_id").is_none(),
+        "{route}: nothing was withheld, so no request id is quoted: {body}"
+    );
+}
+
+/// Each graph or statement edit an exact space refuses, by route: the op the
+/// route sends and the refusal Brain answers it with.
+#[tokio::test]
+async fn exact_space_refusals_reach_the_caller_as_400_with_the_message_intact() {
+    let relation_body = r#"{"relation_type":"brain:knows","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212"}"#;
+    let statement_body = r#"{"kind":"fact","subject":"21212121-2121-2121-2121-212121212121","predicate":"brain:works_at","object":{"kind":"value","value":{"type":"text","value":"Acme"}}}"#;
+    let entity_path = format!("/v1/entities/{ENTITY}");
+    let rename_path = format!("/v1/entities/{ENTITY}/rename");
+    let merge_path = format!("/v1/entities/{ENTITY}/merge");
+    let unmerge_path = format!("/v1/entities/{ENTITY}/unmerge");
+    let relation_path = format!("/v1/relations/{RELATION}");
+    let relation_supersede_path = format!("/v1/relations/{RELATION}/supersede");
+    let statement_path = format!("/v1/statements/{STATEMENT}");
+    let statement_supersede_path = format!("/v1/statements/{STATEMENT}/supersede");
+
+    let cases: [(&str, &str, Option<&str>, Opcode, String); 9] = [
+        (
+            "PUT",
+            entity_path.as_str(),
+            Some(r#"{"canonical_name":"Alicia"}"#),
+            Opcode::EntityUpdateReq,
+            graph_refusal("ENTITY_UPDATE"),
+        ),
+        (
+            "POST",
+            rename_path.as_str(),
+            Some(r#"{"new_canonical_name":"Alicia"}"#),
+            Opcode::EntityRenameReq,
+            graph_refusal("ENTITY_RENAME"),
+        ),
+        (
+            "POST",
+            merge_path.as_str(),
+            Some(r#"{"merged":"08080808-0808-0808-0808-080808080808"}"#),
+            Opcode::EntityMergeReq,
+            graph_refusal("ENTITY_MERGE"),
+        ),
+        (
+            "POST",
+            unmerge_path.as_str(),
+            None,
+            Opcode::EntityUnmergeReq,
+            graph_refusal("ENTITY_UNMERGE"),
+        ),
+        (
+            "DELETE",
+            entity_path.as_str(),
+            None,
+            Opcode::EntityTombstoneReq,
+            graph_refusal("ENTITY_TOMBSTONE"),
+        ),
+        (
+            "POST",
+            relation_supersede_path.as_str(),
+            Some(relation_body),
+            Opcode::RelationSupersedeReq,
+            graph_refusal("RELATION_SUPERSEDE"),
+        ),
+        (
+            "DELETE",
+            relation_path.as_str(),
+            None,
+            Opcode::RelationTombstoneReq,
+            graph_refusal("RELATION_TOMBSTONE"),
+        ),
+        (
+            "POST",
+            statement_supersede_path.as_str(),
+            Some(statement_body),
+            Opcode::StatementSupersedeReq,
+            statement_refusal("STATEMENT_SUPERSEDE"),
+        ),
+        (
+            "DELETE",
+            statement_path.as_str(),
+            None,
+            Opcode::StatementTombstoneReq,
+            statement_refusal("STATEMENT_TOMBSTONE"),
+        ),
+    ];
+
+    for (method, path, body, opcode, message) in cases {
+        let route = format!("{method} {path}");
+        let script = Script::refusing(&invalid_argument(&message));
+        let (status, json, handle) = scripted(script, method, path, body).await;
+        assert_eq!(
+            handle.opcodes(),
+            vec![opcode.as_u16()],
+            "{route} sends {opcode:?} and nothing else"
+        );
+        assert_passed_through(&route, status, &json, &message);
+    }
+}
+
+/// A relation create carrying properties is refused by an exact space; the
+/// properties reach Brain, and Brain's refusal reaches the caller.
+#[tokio::test]
+async fn relation_create_with_properties_is_refused_with_the_message_intact() {
+    let message = "RELATION_CREATE properties are not supported on an exact space";
+    let script = Script::refusing(&invalid_argument(message));
+    let (status, json, handle) = scripted(
+        script,
+        "POST",
+        "/v1/relations",
+        Some(
+            r#"{"relation_type":"brain:knows","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212","properties":"0a0b"}"#,
+        ),
+    )
+    .await;
+
+    let frames = handle.frames();
+    let create = frames
+        .iter()
+        .find(|f| f.opcode == Opcode::RelationCreateReq.as_u16())
+        .expect("the create reached Brain");
+    let req: RelationCreateRequest = from_cbor_bytes(&create.payload).expect("decode create");
+    assert_eq!(req.properties_blob, vec![0x0a, 0x0b]);
+    assert_passed_through("POST /v1/relations", status, &json, message);
+}
+
+/// The read routes, each with the opcode it sends first.
+fn read_routes() -> [(&'static str, String, Option<&'static str>, Opcode); 7] {
+    [
+        ("GET", "/v1/memories".into(), None, Opcode::MemoryListReq),
+        ("GET", "/v1/graph".into(), None, Opcode::GraphFetchReq),
+        ("GET", "/v1/entities".into(), None, Opcode::EntityListReq),
+        (
+            "GET",
+            format!("/v1/entities/{ENTITY}"),
+            None,
+            Opcode::EntityGetReq,
+        ),
+        (
+            "GET",
+            format!("/v1/entities/{ENTITY}/relations"),
+            None,
+            Opcode::RelationListFromReq,
+        ),
+        (
+            "GET",
+            "/v1/statements".into(),
+            None,
+            Opcode::StatementListReq,
+        ),
+        (
+            "POST",
+            "/v1/entities/resolve".into(),
+            Some(r#"{"candidate_name":"Alice"}"#),
+            Opcode::EntityResolveReq,
+        ),
+    ]
+}
+
+/// A read against a space that was never created is a request the caller
+/// must change — create the space first — so it is a 400, not a 404.
+#[tokio::test]
+async fn a_read_of_a_never_created_space_is_a_400_not_a_404() {
+    for (method, path, body, opcode) in read_routes() {
+        let route = format!("{method} {path}");
+        let script = Script::refusing(&invalid_argument(SPACE_NOT_FOUND));
+        let (status, json, handle) = scripted(script, method, &path, body).await;
+        assert_eq!(
+            handle.opcodes(),
+            vec![opcode.as_u16()],
+            "{route} sends {opcode:?} and nothing else"
+        );
+        assert_passed_through(&route, status, &json, SPACE_NOT_FOUND);
+    }
+}
+
+/// A resource Brain reports absent is a 404 on the same routes: the status
+/// follows the category, not the words in the message.
+#[tokio::test]
+async fn a_not_found_frame_on_a_read_route_is_a_404() {
+    let message = "entity not found";
+    for (method, path, body, _opcode) in read_routes() {
+        let route = format!("{method} {path}");
+        let script = Script::refusing(&ErrorResponse {
+            code: ErrorCodeWire::EntityNotFound,
+            category: ErrorCategoryWire::NotFound,
+            message: message.into(),
+            details: None,
+            retry_after_ms: None,
+        });
+        let (status, json, _handle) = scripted(script, method, &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {json}");
+        assert_eq!(json["error"]["code"], "not_found", "{route}: {json}");
+        assert_eq!(json["error"]["message"], message, "{route}: {json}");
+    }
+}
+
+// --- POST /v1/spaces -------------------------------------------------------
+
+/// The first provision creates the caller's space (201); a replay finds it
+/// already there and succeeds with `created: false` (200).
+#[tokio::test]
+async fn provisioning_a_space_creates_it_once_and_replays_idempotently() {
+    let (brain_addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let (state, meter) = state_and_meter_for(brain_addr);
+
+    let (status, body) = send(state.clone(), "POST", "/v1/spaces", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["created"], true);
+    assert_eq!(body["created_at_unix_nanos"], 1_700_000_000_u64);
+    assert_eq!(body["memory_count"], 0);
+
+    let (status, body) = send(state, "POST", "/v1/spaces", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["created"], false);
+
+    assert_eq!(
+        handle.opcodes(),
+        vec![
+            Opcode::SpaceCreateReq.as_u16(),
+            Opcode::SpaceCreateReq.as_u16()
+        ]
+    );
+    assert_eq!(meter.ops(), vec!["create_space", "create_space"]);
+}
+
+/// The default mock provisions too, so the route is served without a script.
+#[tokio::test]
+async fn provisioning_a_space_on_the_default_mock_is_a_201() {
+    let (state, _meter) = state_and_meter().await;
+    let (status, body) = send(state, "POST", "/v1/spaces", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["created"], true);
+}
+
+/// A refused provision maps by category like every other route: Validation
+/// is a 400 carrying the message, Authorization a 403, Internal a 502 whose
+/// engine detail is withheld.
+#[tokio::test]
+async fn a_refused_provision_maps_by_category() {
+    let refused = "space name is not valid for this namespace";
+    let (status, json, _) = scripted(
+        Script::refusing(&invalid_argument(refused)),
+        "POST",
+        "/v1/spaces",
+        None,
+    )
+    .await;
+    assert_passed_through("POST /v1/spaces", status, &json, refused);
+
+    let (status, json, _) = scripted(
+        Script::refusing(&ErrorResponse {
+            code: ErrorCodeWire::PermissionDenied,
+            category: ErrorCategoryWire::Authorization,
+            message: "this key may not create spaces".into(),
+            details: None,
+            retry_after_ms: None,
+        }),
+        "POST",
+        "/v1/spaces",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(json["error"]["code"], "forbidden");
+    assert_eq!(json["error"]["engine_code"], "permission_denied");
+
+    let (status, json, _) = scripted(
+        Script::refusing(&ErrorResponse {
+            code: ErrorCodeWire::InvalidArgument,
+            category: ErrorCategoryWire::Internal,
+            message: "registry shard 3 wal append failed".into(),
+            details: None,
+            retry_after_ms: None,
+        }),
+        "POST",
+        "/v1/spaces",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+    assert_eq!(json["error"]["code"], "engine.error");
+    let message = json["error"]["message"].as_str().expect("a message");
+    assert!(
+        !message.contains("wal") && !message.contains("shard"),
+        "engine internals must not reach the caller: {message}"
+    );
+    assert!(json["error"].get("engine_code").is_none(), "{json}");
+}
+
+// --- categories the edge cannot classify -----------------------------------
+
+/// An ERROR payload whose category is a raw byte, so a test can send one no
+/// build of the SDK knows.
+#[derive(serde::Serialize)]
+struct RawErrorResponse {
+    code: u16,
+    category: u8,
+    message: String,
+    details: Option<ErrorDetails>,
+    retry_after_ms: Option<u32>,
+}
+
+/// A category from a newer Brain is answered, not panicked on: a 502
+/// `engine.error` whose engine detail is withheld, on a write and a read.
+#[tokio::test]
+async fn an_unknown_error_category_is_a_502_with_the_detail_withheld() {
+    let raw = RawErrorResponse {
+        code: ErrorCodeWire::InvalidArgument as u16,
+        category: 42,
+        message: "category 42 detail from a newer engine".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let entity_path = format!("/v1/entities/{ENTITY}");
+    for (method, path, body) in [
+        (
+            "PUT",
+            entity_path.as_str(),
+            Some(r#"{"canonical_name":"Alicia"}"#),
+        ),
+        ("GET", "/v1/statements", None),
+    ] {
+        let (status, json, _) = scripted(Script::refusing(&raw), method, path, body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {path}: {json}");
+        assert_eq!(json["error"]["code"], "engine.error", "{json}");
+        let message = json["error"]["message"].as_str().expect("a message");
+        assert!(
+            !message.contains("category 42"),
+            "the engine's text must not reach the caller: {message}"
+        );
+        assert!(json["error"].get("engine_code").is_none(), "{json}");
     }
 }

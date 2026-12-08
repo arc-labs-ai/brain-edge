@@ -521,11 +521,13 @@ pub struct CreateRelationBody {
     /// Session to attribute it to. `0` = the default session.
     #[serde(default)]
     pub session_id: u64,
-    /// Memory ids this edge rests on (128-bit decimal strings).
+    /// Memory ids this edge rests on (128-bit decimal strings). In a space
+    /// created with `SPACE_CREATE`, 1–8 ids, each naming an active memory.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// An opaque property blob, lowercase hex. A supersede REPLACES it, which
-    /// is why `GET /v1/relations/{id}` returns it.
+    /// is why `GET /v1/relations/{id}` returns it. Must be absent or empty in
+    /// a space created with `SPACE_CREATE`.
     #[serde(default)]
     pub properties: Option<String>,
 }

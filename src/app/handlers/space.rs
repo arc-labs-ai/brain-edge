@@ -24,7 +24,10 @@ use crate::state::EdgeState;
 ///
 /// Idempotent: `201` when this call created it, `200` when it was already
 /// there. `created` says which in both cases, because the rest of the body is
-/// identical either way.
+/// identical either way. Creating the space also creates the caller's
+/// namespace when that does not exist yet. Until this has run, the space's
+/// memory, statement, entity, relation and graph reads answer `400`
+/// `space not found`.
 pub async fn create(
     State(state): State<EdgeState>,
     headers: HeaderMap,

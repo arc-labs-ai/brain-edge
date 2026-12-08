@@ -125,6 +125,9 @@ pub async fn create(
 
 /// `POST /v1/statements/{id}/supersede` — replace a claim with a revised one
 /// (`STATEMENT_SUPERSEDE`), keeping both and the link between them.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's
+/// claims are corrected by writing a new memory or creating a new statement.
 pub async fn supersede(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -157,6 +160,9 @@ pub async fn supersede(
 /// The row stays and reads stop returning it, which is what keeps anything
 /// that referenced it interpretable. For withdrawing the content itself, see
 /// `retract`.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`: a created space's
+/// claims are corrected by writing a new memory or creating a new statement.
 pub async fn tombstone(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -188,6 +194,11 @@ pub async fn tombstone(
 /// response says when. A separate verb rather than a flag on DELETE, because
 /// the two differ in whether the text survives — not a detail to hide in a
 /// query parameter.
+///
+/// Refused with `400` in a space created with `SPACE_CREATE`, as are
+/// `STATEMENT_VOID`, `STATEMENT_RESOLVE_CONFLICT` and `STATEMENT_RETIER`: a
+/// created space's claims are corrected by writing a new memory or creating a
+/// new statement.
 pub async fn retract(
     State(state): State<EdgeState>,
     headers: HeaderMap,
