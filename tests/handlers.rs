@@ -1453,6 +1453,9 @@ async fn whoami_reflects_handshake_metadata() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["namespace"], "acme");
     assert_eq!(body["space_id"], "11000000-0000-0000-0000-00000000002a");
+    // Self-host names a space by Brain's own id and has no slug.
+    assert_eq!(body["brain_space_id"], body["space_id"]);
+    assert!(body["space"].is_null());
     assert_eq!(body["permissions"]["can_encode"], true);
     assert_eq!(body["permissions"]["can_admin"], false);
     assert_eq!(meter.ops(), vec!["whoami"]);

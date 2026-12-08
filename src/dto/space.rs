@@ -96,8 +96,8 @@ pub struct SpaceProvisionDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on this surface already means
-    /// the derived id rendered as a UUID (see `WhoamiDto`), and one name for
+    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
+    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
     /// both values is what made the wire protocol's version of this field need
     /// a doc comment to say which one it was.
     pub space: String,
@@ -130,8 +130,8 @@ pub struct SpaceSummaryDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on this surface already means
-    /// the derived id rendered as a UUID (see `WhoamiDto`), and one name for
+    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
+    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
     /// both values is what made the wire protocol's version of this field need
     /// a doc comment to say which one it was.
     pub space: String,
@@ -176,8 +176,8 @@ pub struct SpaceErasedDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on this surface already means
-    /// the derived id rendered as a UUID (see `WhoamiDto`), and one name for
+    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
+    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
     /// both values is what made the wire protocol's version of this field need
     /// a doc comment to say which one it was.
     pub space: String,

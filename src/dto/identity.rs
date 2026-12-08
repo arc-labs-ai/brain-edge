@@ -20,7 +20,16 @@ use super::uuid_string;
 #[derive(Debug, Serialize)]
 pub struct WhoamiDto {
     pub namespace: String,
+    /// The id the deployment names the caller's space by; a request may send
+    /// it back to address the same space.
     pub space_id: String,
+    /// The space's slug, which addresses it as well; `null` where the
+    /// deployment names spaces by id only.
+    pub space: Option<String>,
+    /// Brain's storage id for the space. Equal to `space_id` on a self-host
+    /// edge; distinct under the hosted gateway, where Brain derives it from
+    /// `space_id`. Not an address any request accepts.
+    pub brain_space_id: String,
     pub permissions: PermissionsDto,
 }
 
@@ -53,16 +62,30 @@ impl WhoamiDto {
     /// gateway — wrong namespace, wrong space, and a permission set far wider
     /// than it holds. Under `act_as` the identity is the delegated one and the
     /// permissions are what Brain will actually enforce for it.
+    ///
+    /// `space` is the slug the resolver names the space by, if any.
     #[must_use]
-    pub fn for_identity(ident: &ResolvedCredential, connection: &ConnectionInfo) -> Self {
+    pub fn for_identity(
+        ident: &ResolvedCredential,
+        connection: &ConnectionInfo,
+        space: Option<String>,
+    ) -> Self {
         let Some(act_as) = ident.act_as.as_ref() else {
-            return Self::from(connection);
+            return Self {
+                space,
+                ..Self::from(connection)
+            };
         };
         let bits = permissions::delegated(connection.permissions.to_bits(), act_as.grant);
         let p = SpacePermissions::from_bits(bits);
+        let brain_space_id = uuid_string(&ident.space_id(connection));
         Self {
             namespace: act_as.namespace.clone(),
-            space_id: uuid_string(&ident.space_id(connection)),
+            space_id: ident
+                .space_name()
+                .map_or_else(|| brain_space_id.clone(), str::to_owned),
+            space,
+            brain_space_id,
             permissions: PermissionsDto {
                 can_encode: p.can_encode,
                 can_recall: p.can_recall,
@@ -82,6 +105,8 @@ impl From<&ConnectionInfo> for WhoamiDto {
         Self {
             namespace: s.namespace.clone(),
             space_id: uuid_string(&s.space_id),
+            space: None,
+            brain_space_id: uuid_string(&s.space_id),
             permissions: PermissionsDto {
                 can_encode: p.can_encode,
                 can_recall: p.can_recall,
@@ -164,6 +189,8 @@ mod identity_tests {
         // the `space_id` JSON field (the historical agent_id -> space_id rename).
         assert_eq!(dto.space_id, uuid_string(&space_id));
         assert_eq!(dto.space_id, "11000000-0000-0000-0000-00000000002a");
+        assert_eq!(dto.brain_space_id, dto.space_id);
+        assert_eq!(dto.space, None);
 
         assert!(dto.permissions.can_encode);
         assert!(dto.permissions.can_recall);
@@ -174,6 +201,37 @@ mod identity_tests {
         // RESOLVE is in no permission bundle, so an ordinary writing key does
         // not carry it and `POST /v1/statements/{id}/retract` is refused.
         assert!(!dto.permissions.can_resolve);
+    }
+
+    /// Under delegation the space is reported by the id the deployment
+    /// addresses it with, and Brain's derived storage id is labelled apart.
+    #[test]
+    fn a_delegated_whoami_reports_the_deployment_space_id_and_slug() {
+        use brain_db_sdk::derive_space_id;
+        use brain_db_sdk::wire::types::ActAs;
+
+        let space = "01a2535d-6c45-70e3-9625-720c51f0f3cd";
+        let ident = ResolvedCredential {
+            credential: "service-principal".into(),
+            tenant: None,
+            act_as: Some(ActAs {
+                namespace: "acme".into(),
+                space: space.into(),
+                subject: String::new(),
+                grant: permissions::STANDARD_SPACE,
+            }),
+        };
+        let dto =
+            WhoamiDto::for_identity(&ident, &sample_connection([0u8; 16]), Some("notes".into()));
+
+        assert_eq!(dto.namespace, "acme");
+        assert_eq!(dto.space_id, space);
+        assert_eq!(dto.space.as_deref(), Some("notes"));
+        assert_eq!(
+            dto.brain_space_id,
+            uuid_string(&derive_space_id("acme", space))
+        );
+        assert_ne!(dto.brain_space_id, dto.space_id);
     }
 
     #[test]

@@ -82,6 +82,15 @@ impl EdgeState {
         self.inner.resolver.resolve(headers).await
     }
 
+    /// The slug the deployment names `ident`'s space by, via the injected
+    /// resolver.
+    ///
+    /// # Errors
+    /// Propagates the resolver's `503` when its slug store cannot answer.
+    pub async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
+        self.inner.resolver.space_slug(ident).await
+    }
+
     /// Record one op's outcome via the injected sink (fire-and-forget).
     ///
     /// The op is an [`Op`], not a string: the vocabulary a sink has to account

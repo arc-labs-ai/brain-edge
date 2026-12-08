@@ -20,8 +20,13 @@ pub async fn whoami(
     let ident = state.resolve(&headers).await?;
     state.admit(Op::Whoami, &ident).await?;
     let client = state.client_for(&ident.credential).await?;
+    let slug = state.space_slug(&ident).await?;
     state.record_untimed(Op::Whoami, &ident, Outcome::Ok);
-    Ok(Json(WhoamiDto::for_identity(&ident, client.connection())))
+    Ok(Json(WhoamiDto::for_identity(
+        &ident,
+        client.connection(),
+        slug,
+    )))
 }
 
 /// `GET /v1/capabilities` — what the connected shard supports.

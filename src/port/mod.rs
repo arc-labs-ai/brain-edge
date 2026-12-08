@@ -151,6 +151,20 @@ impl ResolvedCredential {
             .map_or(connection.namespace.as_str(), |a| a.namespace.as_str())
     }
 
+    /// The name the deployment gives this request's space: the `act_as` space
+    /// string, which Brain derives its storage id from (see
+    /// [`Self::space_id`]).
+    ///
+    /// `None` when the request is not delegated or names the principal's own
+    /// space; Brain's storage id is then the space's only name.
+    #[must_use]
+    pub fn space_name(&self) -> Option<&str> {
+        self.act_as
+            .as_ref()
+            .map(|a| a.space.as_str())
+            .filter(|space| !space.is_empty())
+    }
+
     /// The effective space id this request runs in.
     ///
     /// Brain derives the storage id from the `act_as` space *string*, so this
@@ -175,6 +189,18 @@ impl ResolvedCredential {
 pub trait CredentialResolver: Send + Sync + 'static {
     /// Map request headers to a [`ResolvedCredential`], or a `401`/`403` error.
     async fn resolve(&self, headers: &HeaderMap) -> Result<ResolvedCredential, ApiError>;
+
+    /// The slug the deployment names `ident`'s space by, reported by
+    /// `GET /v1/whoami` beside the space id.
+    ///
+    /// `None`, the default, for a deployment that names spaces by id only.
+    ///
+    /// # Errors
+    /// `503` when the store that holds slugs cannot answer.
+    async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
+        let _ = ident;
+        Ok(None)
+    }
 }
 
 /// The outcome of one data-plane operation, for metering.
