@@ -115,7 +115,9 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
 /// `POST /v1/entities` body — create a typed entity.
 ///
 /// In a space created with `SPACE_CREATE`, a name that already belongs to an
-/// entity resolves to that entity instead of creating a second one.
+/// entity resolves to that entity instead of creating a second one. The
+/// request needs no `X-Brain-Subject`: without one the entity is owned by the
+/// tenant.
 #[derive(Debug, Deserialize)]
 pub struct CreateEntityBody {
     /// The registered entity type id (built-in Person=1, …, or a
@@ -123,7 +125,9 @@ pub struct CreateEntityBody {
     pub entity_type_id: u32,
     /// The canonical display name.
     pub canonical_name: String,
-    /// Known aliases.
+    /// Alternate names, forwarded unchanged. Brain accepts at most 8, each
+    /// non-blank and at most 256 bytes, deduplicated after normalising, and
+    /// refuses a breach naming the `aliases` field.
     #[serde(default)]
     pub aliases: Vec<String>,
 }

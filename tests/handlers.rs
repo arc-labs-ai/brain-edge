@@ -29,9 +29,9 @@ use brain_db_sdk::wire::frame::{FLAG_EOS, Frame};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
     ActAs, AuthOkPayload, AuthPayload, Capabilities, EdgeDirectionWire, EdgeKindWire,
-    EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateResponse, EntityGetResponse,
-    EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView, ErrorCategoryWire,
-    ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
+    EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest, EntityCreateResponse,
+    EntityGetResponse, EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView,
+    ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
     GetCapabilitiesResponse, GraphEdge, GraphFetchResponseFrame, GraphNode, HelloPayload,
     InferenceKind, InferenceStep, LinkResponse, MemoryEdgeWire, MemoryInspectRequest,
     MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
@@ -41,9 +41,10 @@ use brain_db_sdk::wire::types::{
     RelationView, ResolutionOutcomeWire, SchemaGetResponse, SchemaReplaceResponse,
     SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SessionCreateResponse,
     SessionDeleteResponse, SessionListResponse, SessionView, SpaceCreateResponse,
-    SpaceDeleteResponse, SpacePermissions, StatementGetResponse, StatementKindWire,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
-    TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
+    SpaceDeleteResponse, SpacePermissions, StatementCreateRequest, StatementCreateResponse,
+    StatementGetResponse, StatementKindWire, StatementListResponseFrame, StatementObjectWire,
+    StatementValueWire, StatementView, TransitionKind, TraversalPathWire, TraversalStepWire,
+    UnlinkResponse, WelcomePayload,
 };
 use brain_edge::port::{CredentialResolver, MeterEvent, MeteringSink, Outcome, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
@@ -967,6 +968,18 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
             sid,
             &EntityCreateResponse {
                 entity_id: id16(0x07),
+            },
+        )
+        .await;
+    } else if op == Opcode::StatementCreateReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::StatementCreateResp,
+            sid,
+            &StatementCreateResponse {
+                statement_id: id16(0x20),
+                auto_superseded: [0; 16],
+                chain_root: id16(0x20),
             },
         )
         .await;
@@ -2377,6 +2390,130 @@ async fn a_malformed_subject_header_refuses_the_write() {
         assert!(message.contains(expect), "{message}");
         assert!(seen.is_empty(), "a refused write must not reach Brain");
     }
+}
+
+// --- entity and statement create under a delegated identity ---------------
+
+/// Drive one request through the real router with the gateway's delegating
+/// resolver, against a mock Brain that answers per `script`.
+async fn delegated(
+    script: Script,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value, Script) {
+    let (brain_addr, handle) = spawn_scripted_mock(script).await;
+    let state = EdgeState::with_ports(
+        config(brain_addr),
+        Arc::new(DelegatingResolver),
+        Arc::new(RecordingMeter::default()),
+    );
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = brain_edge::app::router(state)
+        .oneshot(
+            req.body(Body::from(body.to_owned()))
+                .expect("build request"),
+        )
+        .await
+        .expect("router response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("read body");
+    let json = serde_json::from_slice(&bytes).expect("body is json");
+    (status, json, handle)
+}
+
+/// The one request of `opcode` the mock Brain received, decoded.
+fn sent<T: serde::de::DeserializeOwned>(handle: &Script, opcode: Opcode) -> T {
+    let frames = handle.frames();
+    let frame = frames
+        .iter()
+        .find(|f| f.opcode == opcode.as_u16())
+        .expect("the request reached Brain");
+    from_cbor_bytes(&frame.payload).expect("decode request")
+}
+
+/// An entity create naming no end user is a tenant-owned entity: the edge
+/// requires no subject, forwards the delegated identity with an empty subject,
+/// and passes the aliases to Brain unchanged for Brain to bound and normalise.
+#[tokio::test]
+async fn entity_create_needs_no_subject_and_forwards_aliases_verbatim() {
+    let (status, json, handle) = delegated(
+        Script::default(),
+        "/v1/entities",
+        r#"{"entity_type_id":1,"canonical_name":"Grace Hopper","aliases":["Amazing Grace"," amazing grace "]}"#,
+        &[],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["entity_id"], ENTITY);
+    let req: EntityCreateRequest = sent(&handle, Opcode::EntityCreateReq);
+    assert_eq!(req.aliases, ["Amazing Grace", " amazing grace "]);
+    let act_as = req.act_as.expect("the delegated identity reaches the wire");
+    assert!(act_as.subject.is_empty(), "no header claims no subject");
+    assert_eq!(act_as.namespace, "acme");
+    assert_eq!(act_as.space, "support-bot");
+}
+
+/// Brain bounds aliases; its refusal reaches the caller as a 400 naming the
+/// `aliases` field, with the message intact.
+#[tokio::test]
+async fn an_entity_create_alias_refusal_is_a_400_naming_aliases() {
+    let message = "invalid aliases: at most 8 aliases";
+    let nine: Vec<String> = (0..9).map(|i| format!("\"alias {i}\"")).collect();
+    let body = format!(
+        r#"{{"entity_type_id":1,"canonical_name":"Alice","aliases":[{}]}}"#,
+        nine.join(",")
+    );
+    let (status, json, handle) = delegated(
+        Script::refusing(&ErrorResponse {
+            details: Some(ErrorDetails {
+                field: Some("aliases".into()),
+                expected: None,
+                actual: None,
+            }),
+            ..invalid_argument(message)
+        }),
+        "/v1/entities",
+        &body,
+        &[],
+    )
+    .await;
+
+    assert_passed_through("POST /v1/entities", status, &json, message);
+    assert_eq!(json["error"]["errors"][0]["field"], "aliases", "{json}");
+    let req: EntityCreateRequest = sent(&handle, Opcode::EntityCreateReq);
+    assert_eq!(req.aliases.len(), 9, "the edge does not trim the list");
+}
+
+/// A statement create runs as the delegated identity of the request's own
+/// space and answers 201 with the new claim's ids.
+#[tokio::test]
+async fn statement_create_runs_as_the_delegated_identity() {
+    let (status, json, handle) = delegated(
+        Script::default(),
+        "/v1/statements",
+        r#"{"kind":"fact","subject":"21212121-2121-2121-2121-212121212121","predicate":"role","object":{"kind":"value","value":{"type":"text","value":"Engineer"}}}"#,
+        &[],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+    assert_eq!(json["statement_id"], STATEMENT);
+    assert_eq!(json["chain_root"], STATEMENT);
+    assert!(json["auto_superseded"].is_null(), "{json}");
+    let req: StatementCreateRequest = sent(&handle, Opcode::StatementCreateReq);
+    let act_as = req.act_as.expect("the delegated identity reaches the wire");
+    assert_eq!(act_as.namespace, "acme");
+    assert_eq!(act_as.space, "support-bot");
 }
 
 // --- engine refusals, end to end -------------------------------------------
