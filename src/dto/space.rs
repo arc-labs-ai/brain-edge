@@ -96,10 +96,9 @@ pub struct SpaceProvisionDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
-    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
-    /// both values is what made the wire protocol's version of this field need
-    /// a doc comment to say which one it was.
+    /// Named `space`, not `space_id`: on the whoami and session DTOs
+    /// `space_id` is the id the deployment names the space by and
+    /// `brain_space_id` is the derived id rendered as a UUID.
     pub space: String,
     /// Whether THIS call created it. The op is idempotent, so a create for an
     /// existing space succeeds with `false` rather than failing — and a caller
@@ -130,10 +129,9 @@ pub struct SpaceSummaryDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
-    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
-    /// both values is what made the wire protocol's version of this field need
-    /// a doc comment to say which one it was.
+    /// Named `space`, not `space_id`: on the whoami and session DTOs
+    /// `space_id` is the id the deployment names the space by and
+    /// `brain_space_id` is the derived id rendered as a UUID.
     pub space: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
@@ -176,10 +174,9 @@ pub struct SpaceErasedDto {
     /// The human-readable structured space string (e.g.
     /// `"support-bot:user123"`), NOT the derived 16-byte id.
     ///
-    /// Named `space`, not `space_id`: `space_id` on the session DTOs means
-    /// the derived id rendered as a UUID (`WhoamiDto::brain_space_id`), and one name for
-    /// both values is what made the wire protocol's version of this field need
-    /// a doc comment to say which one it was.
+    /// Named `space`, not `space_id`: on the whoami and session DTOs
+    /// `space_id` is the id the deployment names the space by and
+    /// `brain_space_id` is the derived id rendered as a UUID.
     pub space: String,
     /// `false` when the space had no registry row — already erased, or never
     /// written to.

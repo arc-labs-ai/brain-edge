@@ -46,7 +46,10 @@ pub async fn create(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(SessionProvisionDto::from(resp))))
+    Ok((
+        status,
+        Json(SessionProvisionDto::for_identity(&ident, resp)),
+    ))
 }
 
 /// `GET /v1/sessions` — the sessions in the caller's space (`SESSION_LIST`).
@@ -70,7 +73,7 @@ pub async fn list(
         started.elapsed(),
     );
     let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListSessionsResponseDto::from(resp)))
+    Ok(Json(ListSessionsResponseDto::for_identity(&ident, resp)))
 }
 
 /// `DELETE /v1/sessions/{id}` — erase a session (`SESSION_DELETE`).
@@ -98,5 +101,5 @@ pub async fn delete(
         started.elapsed(),
     );
     let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(SessionErasedDto::from(resp)))
+    Ok(Json(SessionErasedDto::for_identity(&ident, resp)))
 }

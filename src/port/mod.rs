@@ -165,6 +165,14 @@ impl ResolvedCredential {
             .filter(|space| !space.is_empty())
     }
 
+    /// The id the deployment names this request's space by, given Brain's
+    /// storage id for it: [`Self::space_name`] under delegation, otherwise
+    /// Brain's id, which is then the space's only name.
+    #[must_use]
+    pub fn public_space_id(&self, brain_space_id: &str) -> String {
+        self.space_name().unwrap_or(brain_space_id).to_owned()
+    }
+
     /// The effective space id this request runs in.
     ///
     /// Brain derives the storage id from the `act_as` space *string*, so this

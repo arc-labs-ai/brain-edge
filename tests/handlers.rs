@@ -39,7 +39,8 @@ use brain_db_sdk::wire::types::{
     ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
     RelationListFromResponseFrame, RelationListToResponseFrame, RelationTraverseResponseFrame,
     RelationView, ResolutionOutcomeWire, SchemaGetResponse, SchemaReplaceResponse,
-    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SpaceCreateResponse,
+    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SessionCreateResponse,
+    SessionDeleteResponse, SessionListResponse, SessionView, SpaceCreateResponse,
     SpaceDeleteResponse, SpacePermissions, StatementGetResponse, StatementKindWire,
     StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
     TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
@@ -1111,9 +1112,59 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
             },
         )
         .await;
+    } else if f.opcode == Opcode::SessionCreateReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SessionCreateResp,
+            f.stream_id,
+            &SessionCreateResponse {
+                space_id: SESSION_BRAIN_SPACE,
+                session_id: 9,
+                created: true,
+                created_at_unix_nanos: 1,
+                last_active_unix_nanos: 2,
+                memory_count: 0,
+            },
+        )
+        .await;
+    } else if f.opcode == Opcode::SessionListReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SessionListResp,
+            f.stream_id,
+            &SessionListResponse {
+                space_id: SESSION_BRAIN_SPACE,
+                sessions: vec![SessionView {
+                    session_id: 9,
+                    created_at_unix_nanos: 1,
+                    last_active_unix_nanos: 2,
+                    title: None,
+                    memory_count: 0,
+                }],
+            },
+        )
+        .await;
+    } else if f.opcode == Opcode::SessionDeleteReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SessionDeleteResp,
+            f.stream_id,
+            &SessionDeleteResponse {
+                space_id: SESSION_BRAIN_SPACE,
+                session_id: 9,
+                existed: true,
+                memories_forgotten: 3,
+            },
+        )
+        .await;
     }
     // Bye and anything unexpected: nothing to reply.
 }
+
+/// The storage id the mock Brain reports for the space a session lives in.
+const SESSION_BRAIN_SPACE: [u8; 16] = [0x5e; 16];
+/// [`SESSION_BRAIN_SPACE`] as a response renders it.
+const SESSION_BRAIN_SPACE_UUID: &str = "5e5e5e5e-5e5e-5e5e-5e5e-5e5e5e5e5e5e";
 
 /// Spawn a mock Brain server on the test's own runtime and return its address.
 /// The listener is bound before returning, so a pool that connects immediately
@@ -1459,6 +1510,52 @@ async fn whoami_reflects_handshake_metadata() {
     assert_eq!(body["permissions"]["can_encode"], true);
     assert_eq!(body["permissions"]["can_admin"], false);
     assert_eq!(meter.ops(), vec!["whoami"]);
+}
+
+/// Every session response from `state`, as `(status, body)`, in the order
+/// provision, list, erase.
+async fn session_responses(state: EdgeState) -> Vec<(StatusCode, serde_json::Value)> {
+    vec![
+        send(
+            state.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"session_id":9}"#),
+        )
+        .await,
+        send(state.clone(), "GET", "/v1/sessions", None).await,
+        send(state, "DELETE", "/v1/sessions/9", None).await,
+    ]
+}
+
+/// Self-host names a session's space by Brain's own id, under both names.
+#[tokio::test]
+async fn session_responses_name_a_self_hosted_space_by_brain_s_id() {
+    let (state, _meter) = state_and_meter().await;
+    for (status, body) in session_responses(state).await {
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(body["space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
+        assert_eq!(body["brain_space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
+    }
+}
+
+/// Under delegation a session's space is named by the id the deployment gave
+/// it, as whoami names it, and Brain's storage id rides beside it.
+#[tokio::test]
+async fn session_responses_name_a_delegated_space_as_whoami_does() {
+    let state = EdgeState::with_ports(
+        config(spawn_mock().await),
+        Arc::new(DelegatingResolver),
+        Arc::new(RecordingMeter::default()),
+    );
+    let (status, whoami) = send(state.clone(), "GET", "/v1/whoami", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(whoami["space_id"], "support-bot");
+    for (status, body) in session_responses(state).await {
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(body["space_id"], whoami["space_id"], "{body}");
+        assert_eq!(body["brain_space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
+    }
 }
 
 #[tokio::test]

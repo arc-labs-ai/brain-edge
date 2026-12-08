@@ -185,9 +185,9 @@ credential, never named in the request.
 
 | Method   | Path                | Body / query        | Returns |
 | -------- | ------------------- | ------------------- | ------- |
-| `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — idempotent on the id you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
-| `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, sessions }` |
-| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, session_id, existed, memories_forgotten }` — soft unless `hard`, which also forgets the session's memories |
+| `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, brain_space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — idempotent on the id you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
+| `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, brain_space_id, sessions }` |
+| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — soft unless `hard`, which also forgets the session's memories |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |

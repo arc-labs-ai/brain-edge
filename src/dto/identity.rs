@@ -81,9 +81,7 @@ impl WhoamiDto {
         let brain_space_id = uuid_string(&ident.space_id(connection));
         Self {
             namespace: act_as.namespace.clone(),
-            space_id: ident
-                .space_name()
-                .map_or_else(|| brain_space_id.clone(), str::to_owned),
+            space_id: ident.public_space_id(&brain_space_id),
             space,
             brain_space_id,
             permissions: PermissionsDto {

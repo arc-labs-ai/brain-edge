@@ -10,6 +10,10 @@
 //! A session id is a `u64` on the wire and a JSON number here — NOT a UUID.
 //! It is the same id `EncodeBody.session` already carries, so a memory and the
 //! session it was written into share one representation.
+//!
+//! Each response names its space as `GET /v1/whoami` does: `space_id` is the
+//! id the deployment names the space by, and `brain_space_id` is Brain's
+//! storage id. The two are equal on a self-host edge.
 
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
@@ -19,6 +23,9 @@ use brain_db_sdk::wire::types::{
     SessionListRequest, SessionListResponse,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::dto::uuid_string;
+use crate::port::ResolvedCredential;
 
 /// Default page size for `GET /v1/sessions` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -90,7 +97,10 @@ pub fn delete_session_request(id: u64, query: &DeleteSessionQuery) -> SessionDel
 
 #[derive(Debug, Serialize)]
 pub struct SessionProvisionDto {
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
+    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
+    pub brain_space_id: String,
     pub session_id: u64,
     /// Whether THIS call created it; the op is idempotent.
     pub created: bool,
@@ -99,10 +109,14 @@ pub struct SessionProvisionDto {
     pub memory_count: u32,
 }
 
-impl From<SessionCreateResponse> for SessionProvisionDto {
-    fn from(r: SessionCreateResponse) -> Self {
+impl SessionProvisionDto {
+    /// Brain's answer, with the space named for `ident`'s deployment.
+    #[must_use]
+    pub fn for_identity(ident: &ResolvedCredential, r: SessionCreateResponse) -> Self {
+        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: crate::dto::uuid_string(&r.space_id),
+            space_id: ident.public_space_id(&brain_space_id),
+            brain_space_id,
             session_id: r.session_id,
             created: r.created,
             created_at_unix_nanos: r.created_at_unix_nanos,
@@ -123,14 +137,21 @@ pub struct SessionSummaryDto {
 
 #[derive(Debug, Serialize)]
 pub struct ListSessionsResponseDto {
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
+    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
+    pub brain_space_id: String,
     pub sessions: Vec<SessionSummaryDto>,
 }
 
-impl From<SessionListResponse> for ListSessionsResponseDto {
-    fn from(r: SessionListResponse) -> Self {
+impl ListSessionsResponseDto {
+    /// Brain's page, with the space named for `ident`'s deployment.
+    #[must_use]
+    pub fn for_identity(ident: &ResolvedCredential, r: SessionListResponse) -> Self {
+        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: crate::dto::uuid_string(&r.space_id),
+            space_id: ident.public_space_id(&brain_space_id),
+            brain_space_id,
             sessions: r
                 .sessions
                 .into_iter()
@@ -148,7 +169,10 @@ impl From<SessionListResponse> for ListSessionsResponseDto {
 
 #[derive(Debug, Serialize)]
 pub struct SessionErasedDto {
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
+    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
+    pub brain_space_id: String,
     pub session_id: u64,
     /// `false` when the session had no row — already erased, or never written
     /// to.
@@ -156,10 +180,14 @@ pub struct SessionErasedDto {
     pub memories_forgotten: u64,
 }
 
-impl From<SessionDeleteResponse> for SessionErasedDto {
-    fn from(r: SessionDeleteResponse) -> Self {
+impl SessionErasedDto {
+    /// Brain's answer, with the space named for `ident`'s deployment.
+    #[must_use]
+    pub fn for_identity(ident: &ResolvedCredential, r: SessionDeleteResponse) -> Self {
+        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: crate::dto::uuid_string(&r.space_id),
+            space_id: ident.public_space_id(&brain_space_id),
+            brain_space_id,
             session_id: r.session_id,
             existed: r.existed,
             memories_forgotten: r.memories_forgotten,
@@ -211,16 +239,27 @@ mod session_tests {
         assert_eq!(hard.session_id, 7);
     }
 
+    fn self_host() -> ResolvedCredential {
+        ResolvedCredential {
+            credential: "k".into(),
+            tenant: None,
+            act_as: None,
+        }
+    }
+
     #[test]
     fn a_session_id_is_a_number_not_a_uuid() {
-        let dto = SessionProvisionDto::from(SessionCreateResponse {
-            space_id: [0u8; 16],
-            session_id: 9,
-            created: true,
-            created_at_unix_nanos: 1,
-            last_active_unix_nanos: 2,
-            memory_count: 0,
-        });
+        let dto = SessionProvisionDto::for_identity(
+            &self_host(),
+            SessionCreateResponse {
+                space_id: [0u8; 16],
+                session_id: 9,
+                created: true,
+                created_at_unix_nanos: 1,
+                last_active_unix_nanos: 2,
+                memory_count: 0,
+            },
+        );
         // The same representation `EncodeBody.session` carries, so a memory
         // and the session it was written into share one id form.
         let json = serde_json::to_value(&dto).unwrap();
@@ -233,25 +272,28 @@ mod session_tests {
 
     #[test]
     fn listing_projects_every_row() {
-        let page = ListSessionsResponseDto::from(SessionListResponse {
-            space_id: [1u8; 16],
-            sessions: vec![
-                brain_db_sdk::wire::types::SessionView {
-                    session_id: 1,
-                    created_at_unix_nanos: 10,
-                    last_active_unix_nanos: 11,
-                    title: Some("a".into()),
-                    memory_count: 2,
-                },
-                brain_db_sdk::wire::types::SessionView {
-                    session_id: 2,
-                    created_at_unix_nanos: 20,
-                    last_active_unix_nanos: 21,
-                    title: None,
-                    memory_count: 0,
-                },
-            ],
-        });
+        let page = ListSessionsResponseDto::for_identity(
+            &self_host(),
+            SessionListResponse {
+                space_id: [1u8; 16],
+                sessions: vec![
+                    brain_db_sdk::wire::types::SessionView {
+                        session_id: 1,
+                        created_at_unix_nanos: 10,
+                        last_active_unix_nanos: 11,
+                        title: Some("a".into()),
+                        memory_count: 2,
+                    },
+                    brain_db_sdk::wire::types::SessionView {
+                        session_id: 2,
+                        created_at_unix_nanos: 20,
+                        last_active_unix_nanos: 21,
+                        title: None,
+                        memory_count: 0,
+                    },
+                ],
+            },
+        );
         assert_eq!(page.sessions.len(), 2);
         assert_eq!(page.sessions[0].title.as_deref(), Some("a"));
         assert!(page.sessions[1].title.is_none());
