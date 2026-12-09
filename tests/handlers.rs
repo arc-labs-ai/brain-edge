@@ -2564,6 +2564,76 @@ async fn scripted(
     (status, json, handle)
 }
 
+const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 4] = [
+    (
+        "/v1/plan",
+        r#"{"start":{"text":"at home"},"goal":{"text":"at work"}}"#,
+        Opcode::PlanReq,
+    ),
+    (
+        "/v1/reason",
+        r#"{"observation":{"text":"the ground is wet"}}"#,
+        Opcode::ReasonReq,
+    ),
+    (
+        "/v1/query/trace",
+        r#"{"text":"at home"}"#,
+        Opcode::QueryTraceReq,
+    ),
+    (
+        "/v1/memories/vector",
+        r#"{"text":"at home","vector":[0.1,0.2],"model_fingerprint":"0123456789abcdef0123456789abcdef"}"#,
+        Opcode::EncodeVectorDirectReq,
+    ),
+];
+
+#[tokio::test]
+async fn space_refusal_maps_both_native_codes_on_all_routes() {
+    for (wire_code, problem_code, engine_code) in [
+        (0x004D, "scope.space_required", "space_required"),
+        (0x004E, "bad_request", "exact_space_unsupported"),
+    ] {
+        for (path, body, opcode) in SPACE_REFUSAL_ROUTES {
+            let refusal = RawErrorResponse {
+                code: wire_code,
+                category: ErrorCategoryWire::Validation as u8,
+                message: "fixture refusal".into(),
+                details: None,
+                retry_after_ms: None,
+            };
+            let (status, json, handle) =
+                scripted(Script::refusing(&refusal), "POST", path, Some(body)).await;
+            assert_eq!(handle.opcodes(), vec![opcode.as_u16()], "{path}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {json}");
+            assert_eq!(json["error"]["code"], problem_code, "{path}: {json}");
+            assert_eq!(json["error"]["engine_code"], engine_code, "{path}: {json}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn space_refusal_preserves_missing_key_precedence() {
+    let (brain_addr, handle) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+        code: ErrorCodeWire::SpaceRequired,
+        category: ErrorCategoryWire::Validation,
+        message: "space required".into(),
+        details: None,
+        retry_after_ms: None,
+    }))
+    .await;
+    let state = EdgeState::new(config(brain_addr));
+    for (path, body, _) in SPACE_REFUSAL_ROUTES {
+        let (status, json) = send(state.clone(), "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {json}");
+        assert_eq!(json["error"]["code"], "unauthorized", "{path}: {json}");
+        assert!(json["error"].get("engine_code").is_none(), "{path}: {json}");
+    }
+    assert!(
+        handle.opcodes().is_empty(),
+        "unauthenticated requests must not reach Brain"
+    );
+}
+
 /// A Validation refusal reaches the caller as a 400 `bad_request` with
 /// Brain's message unchanged and the exact engine code beside it.
 fn assert_passed_through(route: &str, status: StatusCode, body: &serde_json::Value, message: &str) {
