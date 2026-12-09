@@ -75,7 +75,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `POST`   | `/v1/memories`    | `{ text, context?, occurred_at? }`         | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` |
 | `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — `next_cursor` is omitted on the last page |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed }` |
-| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, extraction, HyPE questions, extracted graph). A stage that did not run leaves its field empty: in a space created with `POST /v1/spaces`, `hype_questions` is empty because HyPE does not run on space writes |
+| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, stored record, keyword terms, extracted graph). A stage that did not run leaves its field empty |
 | `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, similarity_score, fused_score, rerank_score, confidence, salience, kind, created_at_unix_nanos }] }` — hits keep Brain's ranking order, led by `fused_score` descending (reciprocal-rank fusion of the lanes that found the hit); `rerank_score` is the reranker's raw score, `null` when it did not score the hit, and when present the order blends both; `similarity_score` is only the semantic lane's cosine, `0` for a hit found only by the lexical or graph lane, and never decides the order; `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is" |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
@@ -227,9 +227,8 @@ a mismatch is a `400`.
 
 ### BYOK LLM credential
 
-The provider key Brain uses for write-time extraction, and for HyPE where it
-runs (not on writes to a space created with `POST /v1/spaces`). Per namespace,
-and write-only: nothing here returns the key itself.
+The provider key Brain uses for write-time extraction. Per namespace, and
+write-only: nothing here returns the key itself.
 
 | Method   | Path                          | Body / query                        | Returns |
 | -------- | ----------------------------- | ----------------------------------- | ------- |

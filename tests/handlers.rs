@@ -580,6 +580,7 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
             &EntityGetResponse {
                 entity: sample_entity_view(),
                 resolved_from: Vec::new(),
+                duplicate_candidates: vec![id16(0x09)],
             },
         )
         .await;
@@ -791,7 +792,6 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
             artifact: EncodeStageArtifact {
                 vector: vec![0.1, 0.2, 0.3],
                 record: None,
-                hype_questions: vec!["who works where?".into()],
                 keyword_fields: Vec::new(),
                 graph: None,
             },
@@ -1748,6 +1748,11 @@ async fn entity_get_returns_detail() {
     assert_eq!(body["canonical_name"], "Alice");
     assert_eq!(body["entity_type_id"], 1);
     assert_eq!(body["entity_id"], "07070707-0707-0707-0707-070707070707");
+    assert_eq!(body["resolved_from"], serde_json::json!([]));
+    assert_eq!(
+        body["duplicate_candidates"],
+        serde_json::json!(["09090909-0909-0909-0909-090909090909"])
+    );
 }
 
 #[tokio::test]
@@ -1886,10 +1891,6 @@ async fn memory_inspect_returns_artifact_bundle() {
     assert_eq!(body["text"], "remembered text");
     let vector = body["artifact"]["vector"].as_array().expect("vector array");
     assert_eq!(vector.len(), 3);
-    let hype = body["artifact"]["hype_questions"]
-        .as_array()
-        .expect("hype array");
-    assert_eq!(hype[0], "who works where?");
 
     // `artifact.graph` is the extractor's write-time graph; `edges` is the
     // memory-to-memory graph asserted through `/v1/links`. Different things,

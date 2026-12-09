@@ -3,7 +3,7 @@
 //! # Brain holds the key; this layer only carries it
 //!
 //! A provider key has exactly one home: Brain's own sealed credential store,
-//! which is the only one the extraction, HyPE and consolidation stages read.
+//! which is the only one the extraction and consolidation stages read.
 //! These handlers translate the HTTP surface onto the `LLM_CREDENTIAL_*` wire
 //! verbs and keep nothing. Storing a copy here would make
 //! `GET /v1/llm-credential` answer `200` for a key derivation cannot see —

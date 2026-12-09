@@ -225,6 +225,12 @@ pub struct EntityDetailDto {
     /// carry no redirect chain. For `A → B → C`, `GET /v1/entities/A` returns
     /// entity `C` with `resolved_from = ["A", "B"]`.
     pub resolved_from: Vec<String>,
+    /// Live entities (UUIDs) in the request's space that a merge proposal
+    /// pairs with this entity, on either side: at most 8, distinct, never this
+    /// entity. A non-empty list invites `POST /v1/entities/{id}/merge`; merging or
+    /// deleting either side removes the pair. Empty when no proposal names the
+    /// entity, and on list/create responses.
+    pub duplicate_candidates: Vec<String>,
 }
 
 impl From<EntityView> for EntityDetailDto {
@@ -239,19 +245,24 @@ impl From<EntityView> for EntityDetailDto {
             created_at_unix_nanos: v.created_at_unix_nanos,
             updated_at_unix_nanos: v.updated_at_unix_nanos,
             merged_into: merged_into_string(&v.merged_into),
-            // A bare view carries no redirect chain; only ENTITY_GET does.
+            // A bare view carries no redirect chain or candidates; only
+            // ENTITY_GET does.
             resolved_from: Vec::new(),
+            duplicate_candidates: Vec::new(),
         }
     }
 }
 
 impl EntityDetailDto {
     /// Build from an `ENTITY_GET` response, surfacing the merge-redirect chain
-    /// (`resolved_from`) that a plain [`EntityView`] does not carry.
+    /// (`resolved_from`) and the duplicate candidates that a plain
+    /// [`EntityView`] does not carry.
     pub fn from_get_response(resp: EntityGetResponse) -> Self {
         let resolved_from = resp.resolved_from.iter().map(uuid_string).collect();
+        let duplicate_candidates = resp.duplicate_candidates.iter().map(uuid_string).collect();
         Self {
             resolved_from,
+            duplicate_candidates,
             ..Self::from(resp.entity)
         }
     }
@@ -553,6 +564,7 @@ mod entity_tests {
         let resp = EntityGetResponse {
             entity: view.clone(),
             resolved_from: vec![a, b],
+            duplicate_candidates: Vec::new(),
         };
         let dto = EntityDetailDto::from_get_response(resp);
         assert_eq!(dto.entity_id, uuid_string(&survivor));
@@ -560,6 +572,48 @@ mod entity_tests {
         assert_eq!(dto.resolved_from, vec![uuid_string(&a), uuid_string(&b)]);
         // A bare view (list/create paths) carries no chain.
         assert_eq!(EntityDetailDto::from(view).resolved_from, [] as [String; 0]);
+    }
+
+    #[test]
+    fn entity_get_response_surfaces_duplicate_candidates_in_order() {
+        let mut survivor = [0u8; 16];
+        survivor[15] = 3;
+        let mut d1 = [0u8; 16];
+        d1[15] = 9;
+        let mut d2 = [0u8; 16];
+        d2[0] = 0xab;
+        let view = EntityView {
+            entity_id: survivor,
+            entity_type_id: 1,
+            canonical_name: Some("Ada Lovelace".into()),
+            normalized_name: Some("ada lovelace".into()),
+            aliases: vec![],
+            attributes_blob: vec![],
+            mention_count: 4,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
+            merged_into: [0u8; 16],
+            embedding_version: 1,
+            flags: 0,
+        };
+        let dto = EntityDetailDto::from_get_response(EntityGetResponse {
+            entity: view.clone(),
+            resolved_from: Vec::new(),
+            duplicate_candidates: vec![d1, d2],
+        });
+        assert_eq!(
+            dto.duplicate_candidates,
+            vec![uuid_string(&d1), uuid_string(&d2)]
+        );
+        assert_eq!(dto.resolved_from, [] as [String; 0]);
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(
+            json["duplicate_candidates"],
+            serde_json::json!([uuid_string(&d1), uuid_string(&d2)])
+        );
+        // List and create responses carry no candidates, and say so with `[]`.
+        let bare = serde_json::to_value(EntityDetailDto::from(view)).unwrap();
+        assert_eq!(bare["duplicate_candidates"], serde_json::json!([]));
     }
 
     #[test]

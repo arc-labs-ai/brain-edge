@@ -36,9 +36,9 @@ pub async fn encode(
     let client = state.client_for(&ident.credential).await?;
 
     // Ack-only: no `.wait(WaitMode::Derived)`. The HTTP surface has no `wait`
-    // field, so the async half of the write (extraction, and HyPE outside a
-    // space created with `SPACE_CREATE`) runs after this returns. See the note on `EncodeBody` for why, and for what a
-    // caller has to do about read-your-writes.
+    // field, so the async half of the write (extraction and derived edges)
+    // runs after this returns. See the note on `EncodeBody` for why, and for
+    // what a caller has to do about read-your-writes.
     let mut builder = EncodeBuilder::new(body.text);
     if let Some(sess) = body.session {
         builder = builder.session(sess);
@@ -167,10 +167,10 @@ pub async fn list(
 }
 
 /// `GET /v1/memories/{id}/inspect` — one memory's durable write-artifact
-/// bundle (embedding vector, stored record, analyzed keyword terms, write-time
-/// HyPE questions, extracted graph) + its text. An id that does not exist
-/// under the caller's scope is a `404`, mapped from Brain's `MemoryNotFound`
-/// like every other single-resource read here.
+/// bundle (embedding vector, stored record, analyzed keyword terms, extracted
+/// graph) + its text. An id that does not exist under the caller's scope is a
+/// `404`, mapped from Brain's `MemoryNotFound` like every other single-resource
+/// read here.
 pub async fn inspect(
     State(state): State<EdgeState>,
     headers: HeaderMap,

@@ -44,7 +44,7 @@ pub struct PutLlmCredentialRequest {
 /// `POST /v1/llm-credential/test` request — a key to check, nothing stored.
 ///
 /// Deliberately NOT `PutLlmCredentialRequest`. Registering a key records which
-/// model it serves, because the extraction and HyPE stages need one. Checking a
+/// model it serves, because the extraction stage needs one. Checking a
 /// key does not: the probe asks the provider to list its models with that key
 /// and reports whether the provider accepted it, so a model is not part of the
 /// question being asked. Requiring one here refuses a caller who has a key to

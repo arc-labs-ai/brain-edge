@@ -159,12 +159,12 @@ fn event_type_str(t: EventType) -> &'static str {
     }
 }
 
+/// The derivation stage's name.
 fn stage_kind_str(k: StageKind) -> &'static str {
     match k {
         StageKind::AutoEdge => "auto_edge",
         StageKind::TemporalEdge => "temporal_edge",
         StageKind::Extractor => "extractor",
-        StageKind::Hype => "hype",
     }
 }
 
@@ -394,18 +394,11 @@ pub enum StageEventDto {
         relation_count: u32,
         error_message: String,
     },
-    Hype {
-        questions_written: u32,
-        cost_micro_usd: u64,
-        /// Why the stage failed; empty when it did not. Relayed for the
-        /// same reason the extractor's is: without it a failed stage
-        /// reaches a subscriber as two zeroed counters and no cause.
-        error_message: String,
-    },
 }
 
-impl From<StagePayload> for StageEventDto {
-    fn from(p: StagePayload) -> Self {
+impl StageEventDto {
+    /// The relayed payload of a derivation stage.
+    fn from_payload(p: StagePayload) -> Self {
         match p {
             StagePayload::AutoEdge(s) => Self::AutoEdge {
                 edges_written: s.edges_written,
@@ -417,11 +410,6 @@ impl From<StagePayload> for StageEventDto {
                 entity_count: s.entity_count,
                 statement_count: s.statement_count,
                 relation_count: s.relation_count,
-                error_message: s.error_message,
-            },
-            StagePayload::Hype(s) => Self::Hype {
-                questions_written: s.questions_written,
-                cost_micro_usd: s.cost_micro_usd,
                 error_message: s.error_message,
             },
         }
@@ -468,7 +456,7 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
             edge: e.edge_payload.map(EdgeEventDto::from),
             stage_kind: e.stage_kind.map(stage_kind_str),
             stage_outcome: e.stage_outcome.map(stage_outcome_str),
-            stage: e.stage_payload.map(StageEventDto::from),
+            stage: e.stage_payload.map(StageEventDto::from_payload),
         }
     }
 }
@@ -489,7 +477,7 @@ pub struct SubscriptionClosedDto {
 #[cfg(test)]
 mod subscribe_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{EntityCreatedEvent, StageHypePayload};
+    use brain_db_sdk::wire::types::{EntityCreatedEvent, StageAuditStatus, StageExtractorPayload};
 
     fn query() -> SubscribeQuery {
         SubscribeQuery::default()
@@ -634,21 +622,26 @@ mod subscribe_tests {
     #[test]
     fn stage_events_carry_their_outcome_and_payload() {
         let mut e = event(EventType::StageCompleted);
-        e.stage_kind = Some(StageKind::Hype);
+        e.stage_kind = Some(StageKind::Extractor);
         e.stage_outcome = Some(StageOutcome::Failed);
-        e.stage_payload = Some(StagePayload::Hype(StageHypePayload {
-            questions_written: 0,
-            cost_micro_usd: 12,
+        e.stage_payload = Some(StagePayload::Extractor(StageExtractorPayload {
+            entity_count: 0,
+            statement_count: 0,
+            relation_count: 0,
+            dropped_count: 0,
+            contradiction_count: 0,
+            undeclared_entity_count: 0,
+            has_active_schema: false,
+            audit_status: StageAuditStatus::Failed,
             error_message: "no LLM provider key registered for this namespace".to_string(),
         }));
         let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
-        assert_eq!(json["stage_kind"], "hype");
+        assert_eq!(json["stage_kind"], "extractor");
         assert_eq!(json["stage_outcome"], "failed");
-        assert_eq!(json["stage"]["type"], "hype");
-        assert_eq!(json["stage"]["cost_micro_usd"], 12);
+        assert_eq!(json["stage"]["type"], "extractor");
         // The event this test builds is a FAILED stage. Relaying the outcome
         // without the reason is what made a degraded write unreadable over
-        // HTTP: two zeroed counters, and the cause left behind in Brain.
+        // HTTP: zeroed counters, and the cause left behind in Brain.
         assert_eq!(
             json["stage"]["error_message"],
             "no LLM provider key registered for this namespace",

@@ -47,10 +47,9 @@ pub struct EncodeBody {
     // it acks — that is what `POST /v1/memories` returns. It covers the
     // embedding and the HNSW insert, so the memory is in the vector index
     // before the ack. The asynchronous half is where the lexical index entry,
-    // the HyPE questions and the knowledge-graph extraction happen, and it
+    // the derived edges and the knowledge-graph extraction happen, and it
     // runs afterwards, taking seconds because it involves provider round
-    // trips. A write to a space created with `SPACE_CREATE` runs extraction
-    // only: HyPE is not part of it, and only the extractor is pending.
+    // trips.
     //
     // The wire protocol lets a caller wait for the second half
     // (`WaitMode::Derived`), which is what makes read-your-writes possible and
@@ -597,9 +596,8 @@ impl MemoryListPageDto {
 /// `GET /v1/memories/{id}/inspect` response — one memory's durable
 /// write-artifact bundle in a friendly, per-stage shape: what each write
 /// stage produced (embedding vector, stored record, analyzed keyword terms,
-/// write-time HyPE questions, extracted knowledge graph) plus the memory text.
-/// A stage that did not run leaves its field empty; a memory in a space
-/// created with `SPACE_CREATE` has no HyPE questions.
+/// extracted knowledge graph) plus the memory text. A stage that did not run
+/// leaves its field empty.
 ///
 /// An absent memory is a `404`, the same as every other single-resource read
 /// on this edge (`/v1/entities/{id}`, `/v1/statements/{id}`,
@@ -703,9 +701,6 @@ pub struct StageArtifactDto {
     pub vector: Vec<f32>,
     /// The metadata row the `persist` stage committed.
     pub record: Option<StageRecordDto>,
-    /// Hypothetical questions the write-time HyPE step generated. Empty when
-    /// HyPE did not run, which is always the case in a created space.
-    pub hype_questions: Vec<String>,
     /// Analyzed keyword terms per text-index field.
     pub keyword_fields: Vec<StageKeywordFieldDto>,
     /// The knowledge graph the extractor produced.
@@ -717,7 +712,6 @@ impl From<EncodeStageArtifact> for StageArtifactDto {
         Self {
             vector: a.vector,
             record: a.record.map(StageRecordDto::from),
-            hype_questions: a.hype_questions,
             keyword_fields: a
                 .keyword_fields
                 .into_iter()
@@ -1276,7 +1270,6 @@ mod memory_tests {
                     text_len: 5,
                     lsn: 7,
                 }),
-                hype_questions: vec!["who?".into()],
                 keyword_fields: vec![EncodeStageKeywordField {
                     field: "text".into(),
                     terms: vec!["hello".into()],
@@ -1323,7 +1316,6 @@ mod memory_tests {
         assert_eq!(dto.text, "hello");
         assert_eq!(dto.artifact.vector, vec![0.1, 0.2]);
         assert_eq!(dto.artifact.record.as_ref().unwrap().vector_dim, 384);
-        assert_eq!(dto.artifact.hype_questions, vec!["who?".to_string()]);
         let graph = dto.artifact.graph.unwrap();
         assert_eq!(graph.nodes[0].id, "11".repeat(16)); // 16-byte id, lowercase hex
         assert_eq!(graph.edges[0].source, "11".repeat(16));
@@ -1368,13 +1360,7 @@ mod memory_tests {
             created_at_unix_nanos: 1,
             annotation: None,
         };
-        let bundle = || EncodeStageArtifact {
-            vector: Vec::new(),
-            record: None,
-            hype_questions: Vec::new(),
-            keyword_fields: Vec::new(),
-            graph: None,
-        };
+        let bundle = EncodeStageArtifact::default;
 
         let cut = MemoryInspectDto::from(MemoryInspectResponse {
             memory_id: 1,
