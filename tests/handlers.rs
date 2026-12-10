@@ -3024,6 +3024,45 @@ async fn a_refused_provision_maps_by_category() {
     assert_eq!(json["engine_code"], "invalid_argument", "{json}");
 }
 
+async fn put_credential(state: EdgeState) -> (StatusCode, serde_json::Value) {
+    send(
+        state,
+        "PUT",
+        "/v1/llm-credential",
+        Some(r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"fixture-key"}"#),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn put_credential_store_failure_answers_store_failed() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+        code: ErrorCodeWire::Internal,
+        category: ErrorCategoryWire::Internal,
+        message: "credential WAL append failed".into(),
+        details: None,
+        retry_after_ms: None,
+    }))
+    .await;
+    let (status, body) = put_credential(mock_state_for(addr)).await;
+
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["type"], "llm_credential.store_failed", "{body}");
+    assert_eq!(body["detail"], "the memory engine returned an error", "{body}");
+    assert!(!body.to_string().contains("WAL append failed"), "{body}");
+}
+
+#[tokio::test]
+async fn put_credential_other_engine_errors_keep_their_codes() {
+    let message = "provider model refused by Brain";
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_argument(message))).await;
+    let (status, body) = put_credential(mock_state_for(addr)).await;
+
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+    assert_passed_through("PUT /v1/llm-credential", status, &body, message);
+}
+
 // --- categories the edge cannot classify -----------------------------------
 
 /// An ERROR payload whose category is a raw byte, so a test can send one no
