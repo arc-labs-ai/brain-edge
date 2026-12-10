@@ -129,7 +129,7 @@ in the page.
 extraction, `POST /v1/entities` and `POST /v1/relations`, and a claim is changed
 only by writing a new memory or creating a new statement. Entity update, rename, merge, unmerge and delete, relation
 supersede and delete, and statement supersede, delete and retract are refused with `400`
-`bad_request` (`engine_code` `invalid_argument`) and a message beginning
+`bad_request` with `engine_code` `exact_space_unsupported` and a message beginning
 `<OP> is not supported on an exact space`. `POST /v1/statements/{id}/retract`
 is refused the same way, as are the engine's `STATEMENT_VOID`,
 `STATEMENT_RESOLVE_CONFLICT` and `STATEMENT_RETIER` (the edge exposes no route for
@@ -307,8 +307,17 @@ These status/code pairs are worth knowing before the first write:
 | `429` | `quota.exceeded` | A caller or transaction ceiling was reached; retrying does not move it |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
 | `403` | `forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
-| `400` | `bad_request` | Message begins `<OP> is not supported on an exact space`: the operation edits the graph or a claim in a space created with `POST /v1/spaces`, where it is refused (see the typed-graph notes). `engine_code` is `invalid_argument`; retrying does not change it |
+| `400` | `bad_request` | The operation is unsupported on an exact space. `engine_code` is `exact_space_unsupported` |
+| `400` | `scope.space_required` | The forwarded memory request has no resolved space. `engine_code` is `space_required` |
 | `400` | `bad_request` | Message begins `space not found`: a read named a space that was never created. `POST /v1/spaces` creates it |
+
+On an exact space, a nonempty `properties` blob in `POST /v1/relations`
+or `POST /v1/relations/{id}/supersede` yields `400` `bad_request` with
+`engine_code` `exact_space_unsupported`. Ordinary engine input validation,
+such as invalid evidence on relation creation, yields `400` `bad_request` with
+`engine_code` `invalid_argument`.
+
+Authentication and permission refusals take precedence over these space refusals.
 
 **The wire proxy** is opt-in and separate from the HTTP surface. With
 `BRAIN_EDGE_WIRE_LISTEN` set, the edge also accepts raw Brain **wire/CBOR**

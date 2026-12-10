@@ -105,6 +105,8 @@ fn retry_after_secs(ms: u32) -> u32 {
 fn engine_code_slug(code: ErrorCodeWire) -> Option<&'static str> {
     Some(match code {
         ErrorCodeWire::InvalidArgument => "invalid_argument",
+        ErrorCodeWire::SpaceRequired => "space_required",
+        ErrorCodeWire::ExactSpaceUnsupported => "exact_space_unsupported",
         ErrorCodeWire::BadSessionId => "bad_session_id",
         ErrorCodeWire::PredicateNotInSchema => "predicate_not_in_schema",
         ErrorCodeWire::RelationTypeNotInSchema => "relation_type_not_in_schema",
@@ -165,6 +167,9 @@ fn status_and_code(
         ErrorCategoryWire::Authorization => (StatusCode::FORBIDDEN, "forbidden"),
         ErrorCategoryWire::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "engine.unavailable"),
         ErrorCategoryWire::ResourceExhausted => exhausted_status_and_code(wire_code),
+        ErrorCategoryWire::Validation if wire_code == ErrorCodeWire::SpaceRequired => {
+            (StatusCode::BAD_REQUEST, "scope.space_required")
+        }
         ErrorCategoryWire::Validation => (StatusCode::BAD_REQUEST, "bad_request"),
         ErrorCategoryWire::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         ErrorCategoryWire::Conflict => (StatusCode::CONFLICT, "conflict"),
