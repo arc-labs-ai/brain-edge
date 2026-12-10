@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_put_reply_redacts_store_failure_in_the_existing_envelope() {
+    async fn credential_put_reply_redacts_store_failure_in_the_problem() {
         let error = server_with_code(
             ErrorCodeWire::Internal,
             ErrorCategoryWire::Internal,
@@ -812,13 +812,88 @@ mod tests {
         assert_eq!(
             body,
             serde_json::json!({
-                "error": {
-                    "code": "llm_credential.store_failed",
-                    "message": "the memory engine returned an error",
-                    "request_id": "credential-put-1"
-                }
+                "type": "llm_credential.store_failed",
+                "title": "Bad Gateway",
+                "status": 502,
+                "detail": "the memory engine returned an error",
+                "engine_code": "internal"
             })
         );
+    }
+
+    async fn problem_of(error: ApiError) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+        let response = error.into_response();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read error body");
+        let body = serde_json::from_slice(&bytes).expect("problem JSON");
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn monthly_quota_reset_body_and_header_describe_the_same_instant() {
+        use chrono::TimeDelta;
+
+        for offset in [
+            TimeDelta::days(30) + TimeDelta::milliseconds(500),
+            TimeDelta::days(-1),
+        ] {
+            let reset_at = DateTime::<Utc>::from(std::time::SystemTime::now()) + offset;
+            let before = DateTime::<Utc>::from(std::time::SystemTime::now());
+            let (status, headers, body) = problem_of(ApiError::quota_exceeded_at(
+                "monthly allowance spent",
+                reset_at,
+            ))
+            .await;
+            let after = DateTime::<Utc>::from(std::time::SystemTime::now());
+
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["type"], "quota.exceeded", "{body}");
+            let parsed = DateTime::parse_from_rfc3339(
+                body["resets_at"].as_str().expect("reset time string"),
+            )
+            .expect("RFC 3339 reset")
+            .to_utc();
+            assert_eq!(parsed, reset_at);
+            let seconds: i64 = headers[header::RETRY_AFTER]
+                .to_str()
+                .expect("retry header text")
+                .parse()
+                .expect("integer retry seconds");
+            let expected_at = |now: DateTime<Utc>| {
+                let nanos = (parsed - now)
+                    .num_nanoseconds()
+                    .expect("fixture offset fits in nanoseconds")
+                    .max(0);
+                (nanos + 999_999_999) / 1_000_000_000
+            };
+            assert!((expected_at(after)..=expected_at(before)).contains(&seconds));
+        }
+    }
+
+    #[tokio::test]
+    async fn monthly_quota_reset_omits_the_header_when_the_reset_is_unknown() {
+        for error in [
+            ApiError::quota_exceeded("monthly allowance spent"),
+            ApiError::quota_exceeded_at("monthly allowance spent", DateTime::<Utc>::MAX_UTC),
+        ] {
+            let (status, headers, body) = problem_of(error).await;
+
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["type"], "quota.exceeded", "{body}");
+            assert_eq!(body.get("resets_at"), Some(&serde_json::Value::Null));
+            assert!(!headers.contains_key(header::RETRY_AFTER));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_instant_is_rendered_only_on_quota_exceeded() {
+        let (_, headers, body) =
+            problem_of(ApiError::rate_limited("slow down").with_retry_after_ms(Some(1500))).await;
+        assert!(body.get("resets_at").is_none(), "{body}");
+        assert_eq!(headers[header::RETRY_AFTER], "2");
     }
 
     #[test]
