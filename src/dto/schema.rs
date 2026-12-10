@@ -133,13 +133,7 @@ impl From<SchemaUploadResponse> for SchemaUploadDto {
 #[derive(Debug, Deserialize)]
 pub struct SchemaValidateBody {
     pub schema_document: String,
-    /// Which scope this operation applies at: `"namespace"` (the default —
-    /// the tenant's base, which every space resolves) or `"space"` (an
-    /// overlay at the caller's effective space, which only that space
-    /// resolves). Case-insensitive; anything else is rejected.
-    ///
-    /// Deliberately NOT inferred from the effective space — see
-    /// [`parse_scope`].
+    /// Explicit scope, either `"namespace"` or `"space"`. Brain resolves omissions.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -236,11 +230,6 @@ impl SchemaGetQuery {
 /// silently narrowed to the namespace base, which would apply to the shared
 /// base an operation the caller meant to keep to one space.
 ///
-/// Absent means the namespace base. The scope is NEVER inferred from the
-/// caller's effective space: nearly every request names a space, so
-/// inferring it would turn every ordinary namespace-wide operation into a
-/// per-space one invisible to the tenant's other spaces.
-///
 /// # Errors
 /// [`ApiError::bad_request`] for anything but `"namespace"` or `"space"`.
 pub fn parse_scope(scope: Option<&str>) -> Result<SchemaScope, ApiError> {
@@ -286,7 +275,11 @@ impl SchemaValidateBody {
     /// # Errors
     /// [`ApiError::bad_request`] for an unrecognised `scope`.
     pub fn to_request(self) -> Result<SchemaValidateRequest, ApiError> {
-        let scope = parse_scope(self.scope.as_deref())?;
+        let scope = self
+            .scope
+            .as_deref()
+            .map(|scope| parse_scope(Some(scope)))
+            .transpose()?;
         Ok(SchemaValidateRequest {
             schema_document: self.schema_document,
             act_as: None,
@@ -368,9 +361,9 @@ mod schema_tests {
             scope: None,
         }
         .to_request()
-        .expect("no scope is the namespace base");
+        .expect("omitted scope is accepted");
         assert_eq!(val.schema_document, "entity Q {}");
-        assert_eq!(val.scope, SchemaScope::Namespace);
+        assert_eq!(val.scope, None);
     }
 
     #[test]

@@ -42,8 +42,8 @@ use brain_db_sdk::wire::types::{
     ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
     RelationListFromResponseFrame, RelationListToResponseFrame, RelationSupersedeRequest,
     RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, SchemaGetResponse,
-    SchemaReplaceResponse, SchemaUploadResponse, SchemaValidateResponse, ServerFeatures,
-    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
+    SchemaReplaceResponse, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
+    ServerFeatures, SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
     SpaceCreateResponse, SpaceDeleteResponse, SpacePermissions, StatementCreateRequest,
     StatementCreateResponse, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
     StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
@@ -1098,6 +1098,9 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::SchemaValidateReq.as_u16() {
+        let request: SchemaValidateRequest =
+            from_cbor_bytes(request_body(f)).expect("decode schema validation request");
+        assert_eq!(request.scope, None);
         send_frame(
             sock,
             Opcode::SchemaValidateResp,
