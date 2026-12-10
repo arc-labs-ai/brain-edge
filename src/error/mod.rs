@@ -467,6 +467,22 @@ impl ApiError {
         }
     }
 
+    /// Translate the native reply to a credential PUT.
+    pub fn from_llm_credential_put(err: &BrainError) -> Self {
+        let mut mapped = Self::from_brain(err);
+        if matches!(
+            err,
+            BrainError::Server {
+                code: ErrorCodeWire::Internal,
+                category: ErrorCategoryWire::Internal,
+                ..
+            }
+        ) {
+            mapped.code = "llm_credential.store_failed";
+        }
+        mapped
+    }
+
     /// Map a Brain client error to the matching HTTP status. Transport faults and
     /// unavailable/exhausted verdicts are `503`; auth verdicts `401`/`403`;
     /// validation/not-found/conflict map directly; anything else is `502`.
@@ -714,6 +730,79 @@ mod tests {
             details: Some(details),
             retry_after_ms,
         })
+    }
+
+    #[tokio::test]
+    async fn credential_put_reply_redacts_store_failure_in_the_existing_envelope() {
+        let error = server_with_code(
+            ErrorCodeWire::Internal,
+            ErrorCategoryWire::Internal,
+            "credential store: private storage detail",
+        );
+        assert_eq!(ApiError::from_brain(&error).code, "engine.error");
+        let response = REQUEST_ID
+            .scope("credential-put-1".into(), async {
+                ApiError::from_llm_credential_put(&error).into_response()
+            })
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read error body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error JSON");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": {
+                    "code": "llm_credential.store_failed",
+                    "message": "the memory engine returned an error",
+                    "request_id": "credential-put-1"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn credential_put_reply_preserves_other_mappings() {
+        for error in [
+            server_with_code(
+                ErrorCodeWire::InvalidArgument,
+                ErrorCategoryWire::Validation,
+                "credential store capability is disabled",
+            ),
+            server_with_code(
+                ErrorCodeWire::PermissionDenied,
+                ErrorCategoryWire::Authorization,
+                "credential write refused",
+            ),
+            server_with_code(
+                ErrorCodeWire::Overloaded,
+                ErrorCategoryWire::Unavailable,
+                "credential store is busy",
+            ),
+            server_with_code(
+                ErrorCodeWire::StorageError,
+                ErrorCategoryWire::Internal,
+                "distinct storage fault",
+            ),
+            server_with_code(
+                ErrorCodeWire::Internal,
+                ErrorCategoryWire::Protocol,
+                "native protocol fault",
+            ),
+            BrainError::Closed,
+            BrainError::Protocol("invalid native reply".into()),
+        ] {
+            let expected = ApiError::from_brain(&error);
+            let actual = ApiError::from_llm_credential_put(&error);
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.message, expected.message);
+            assert_eq!(actual.internal, expected.internal);
+            assert_eq!(actual.engine_code, expected.engine_code);
+            assert_eq!(actual.retry_after_ms, expected.retry_after_ms);
+        }
     }
 
     #[test]

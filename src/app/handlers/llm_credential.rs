@@ -44,8 +44,9 @@ use crate::state::EdgeState;
 /// `PUT /v1/llm-credential` — register (or replace) this tenant's provider key.
 ///
 /// # Errors
-/// `400` on a malformed body, and whatever Brain
-/// answers for the registration itself.
+/// `400` on a malformed body, `502 llm_credential.store_failed` when Brain
+/// reports an internal store failure, and whatever else Brain answers for the
+/// registration itself.
 pub async fn put(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -77,8 +78,11 @@ pub async fn put(
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.put_llm_credential(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
+    let answer = client
+        .put_llm_credential(&req, &options)
+        .await
+        .map_err(|e| ApiError::from_llm_credential_put(&e))?;
+    let (resp, metadata) = split_answer(Ok(answer))?;
 
     tracing::info!(
         provider = %resp.provider,
