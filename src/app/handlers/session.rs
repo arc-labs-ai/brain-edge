@@ -28,7 +28,8 @@ pub async fn create(
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let options = call_options(&headers, &ident, client.connection())?;
+    let mut options = call_options(&headers, &ident, client.connection())?;
+    options.idempotency_key = None;
     let out = client.create_session(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
     let status = if resp.created {
@@ -74,7 +75,8 @@ pub async fn delete(
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let options = call_options(&headers, &ident, client.connection())?;
+    let mut options = call_options(&headers, &ident, client.connection())?;
+    options.idempotency_key = None;
     let out = client.delete_session(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
     Ok(metadata.json(SessionErasedDto::for_identity(&ident, resp)))

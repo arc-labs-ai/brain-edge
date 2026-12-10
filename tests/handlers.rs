@@ -1153,6 +1153,15 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if f.opcode == Opcode::SessionCreateReq.as_u16() {
+        let (envelope, _) = from_cbor_prefix::<RequestEnvelope>(&f.payload).unwrap();
+        assert_ne!(
+            envelope.idempotency_key.unwrap(),
+            brain_db_sdk::idempotency::native_key(
+                "acme",
+                "11000000-0000-0000-0000-00000000002a",
+                "caller-key",
+            ),
+        );
         send_frame(
             sock,
             Opcode::SessionCreateResp,
@@ -1185,6 +1194,15 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if f.opcode == Opcode::SessionDeleteReq.as_u16() {
+        let (envelope, _) = from_cbor_prefix::<RequestEnvelope>(&f.payload).unwrap();
+        assert_ne!(
+            envelope.idempotency_key.unwrap(),
+            brain_db_sdk::idempotency::native_key(
+                "acme",
+                "11000000-0000-0000-0000-00000000002a",
+                "caller-key",
+            ),
+        );
         send_frame(
             sock,
             Opcode::SessionDeleteResp,
@@ -1558,6 +1576,33 @@ async fn session_responses(state: EdgeState) -> Vec<(StatusCode, serde_json::Val
         send(state.clone(), "GET", "/v1/sessions", None).await,
         send(state, "DELETE", "/v1/sessions/9", None).await,
     ]
+}
+
+#[tokio::test]
+async fn session_mutations_use_fresh_native_request_identity() {
+    let state = mock_state().await;
+    for (method, path, body, expected) in [
+        (
+            "POST",
+            "/v1/sessions",
+            r#"{"session_id":9}"#,
+            StatusCode::CREATED,
+        ),
+        ("DELETE", "/v1/sessions/9", "", StatusCode::OK),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("idempotency-key", "caller-key")
+            .body(Body::from(body))
+            .unwrap();
+        let response = brain_edge::app::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
 }
 
 /// Self-host names a session's space by Brain's own id, under both names.

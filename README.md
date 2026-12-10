@@ -185,7 +185,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | -------- | ------------------- | ------------------- | ------- |
 | `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, brain_space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — idempotent on the id you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
 | `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, brain_space_id, sessions }` |
-| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — soft unless `hard`, which also forgets the session's memories |
+| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — removes the session after forgetting its memories, softly by default or immediately with `hard` |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason |
@@ -274,6 +274,13 @@ Requests answered by Brain carry a `brain-server-request-id` response header
 (32 lowercase hex characters) and a `receipt` in the JSON body. On SUBSCRIBE,
 the receipt is the first SSE event. Send `traceparent` to propagate tracing
 and `Idempotency-Key` to identify a repeat of the same operation within a space.
+
+Session POST and DELETE use a fresh native request identity for every HTTP call.
+POST returns 201 when it creates the session and 200 when the session ID
+already exists. A later HTTP mutation operates on the current session with
+that ID. Native CBOR/TCP clients can use a stable request identity to retry
+the original mutation.
+
 
 Errors use `application/problem+json`. The body carries `type`, `title`, `status`
 and `detail`, with the engine code, expected and actual values, and receipt
