@@ -297,6 +297,11 @@ to find it. Every request has such a line, including successful and `4xx` calls.
 A `429` or `503` includes `Retry-After` in whole seconds when Brain supplied a
 backoff hint.
 
+For `quota.exceeded`, the problem's `resets_at` is the monthly allowance reset
+time as a UTC RFC 3339 string. `Retry-After` gives the remaining seconds until
+that instant, rounded up, with `0` for an elapsed reset. If the reset is
+unknown, `resets_at` is `null` and `Retry-After` is omitted.
+
 A panicking handler returns a `500` problem and the process continues.
 
 These status/problem-type pairs are worth knowing before the first write:
@@ -304,7 +309,9 @@ These status/problem-type pairs are worth knowing before the first write:
 | Status | `type` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
-| `429` | `quota.exceeded` | A caller or transaction ceiling was reached; retrying does not move it |
+| `429` | `quota.exceeded` | The monthly allowance was exhausted |
+| `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
+| `502` | `llm_credential.store_failed` | `PUT /v1/llm-credential` could not store the provider credential |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
 | `403` | `forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
 | `400` | `bad_request` | The operation is unsupported on an exact space. `engine_code` is `exact_space_unsupported` |
