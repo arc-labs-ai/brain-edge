@@ -42,8 +42,9 @@ use brain_db_sdk::wire::types::{
     ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
     RelationListFromResponseFrame, RelationListToResponseFrame, RelationSupersedeRequest,
     RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, SchemaGetResponse,
-    SchemaReplaceResponse, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
-    ServerFeatures, SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
+    SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
+    SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, ServerFeatures,
+    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
     SpaceCreateResponse, SpaceDeleteResponse, SpacePermissions, StatementCreateRequest,
     StatementCreateResponse, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
     StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
@@ -641,6 +642,9 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::SchemaReplaceReq.as_u16() {
+        let request: SchemaReplaceRequest =
+            from_cbor_bytes(request_body(f)).expect("decode schema replace request");
+        assert_eq!(request.scope, SchemaScope::Space);
         send_frame(
             sock,
             Opcode::SchemaReplaceResp,
@@ -1084,6 +1088,9 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::SchemaUploadReq.as_u16() {
+        let request: SchemaUploadRequest =
+            from_cbor_bytes(request_body(f)).expect("decode schema upload request");
+        assert_eq!(request.scope, SchemaScope::Space);
         send_frame(
             sock,
             Opcode::SchemaUploadResp,
@@ -1854,7 +1861,7 @@ async fn schema_replace_surfaces_dropped_count() {
         state,
         "PUT",
         "/v1/schema",
-        Some(r#"{"schema_document":"entity P {}","force_drop_existing":true}"#),
+        Some(r#"{"schema_document":"entity P {}","force_drop_existing":true,"scope":"space"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2012,6 +2019,7 @@ async fn plan_flattens_streamed_steps() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "goal_reached");
     let steps = body["steps"].as_array().expect("steps array");
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0]["transition_kind"], "initial");
@@ -2029,6 +2037,7 @@ async fn reason_flattens_streamed_inferences() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "complete");
     let inferences = body["inferences"].as_array().expect("inferences array");
     assert_eq!(inferences.len(), 2);
     assert_eq!(inferences[0]["claim"], "it rained");
@@ -2182,7 +2191,7 @@ async fn schema_upload_merges_document() {
         state,
         "POST",
         "/v1/schema",
-        Some(r#"{"schema_document":"entity P {}"}"#),
+        Some(r#"{"schema_document":"entity P {}","scope":"space"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2601,7 +2610,7 @@ async fn scripted(
     (status, json, handle)
 }
 
-const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 4] = [
+const REASONING_ROUTES: [(&str, &str, Opcode); 2] = [
     (
         "/v1/plan",
         r#"{"start":{"text":"at home"},"goal":{"text":"at work"}}"#,
@@ -2612,6 +2621,9 @@ const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 4] = [
         r#"{"observation":{"text":"the ground is wet"}}"#,
         Opcode::ReasonReq,
     ),
+];
+
+const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 2] = [
     (
         "/v1/query/trace",
         r#"{"text":"at home"}"#,
@@ -2629,12 +2641,17 @@ const RELATION_SUPERSEDE_PATH: &str =
     "/v1/relations/10101010-1010-1010-1010-101010101010/supersede";
 
 #[tokio::test]
-async fn space_refusal_maps_both_native_codes_on_all_routes() {
+async fn space_refusal_maps_native_codes_on_applicable_routes() {
     for (wire_code, problem_code, engine_code) in [
         (0x004D, "scope.space_required", "space_required"),
         (0x004E, "bad_request", "exact_space_unsupported"),
     ] {
-        for (path, body, opcode) in SPACE_REFUSAL_ROUTES {
+        let reasoning = if wire_code == 0x004D {
+            REASONING_ROUTES.as_slice()
+        } else {
+            &[]
+        };
+        for &(path, body, opcode) in SPACE_REFUSAL_ROUTES.iter().chain(reasoning) {
             let refusal = RawErrorResponse {
                 code: wire_code,
                 category: ErrorCategoryWire::Validation as u8,
