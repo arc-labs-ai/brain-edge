@@ -97,7 +97,7 @@ relation and statement ids are **UUID strings**.
 
 | Method | Path                             | Body / query                                                                 | Returns |
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
-| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `bad_request` with `errors[]` field `aliases` |
+| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `bad_request` with a problem detail naming `aliases` |
 | `GET`  | `/v1/entities`                   | `type_id?`, `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100) | `{ entities: [...], count }` |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
@@ -116,7 +116,7 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
 | `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
-| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `bad_request` (`engine_code` `invalid_argument`, `errors[]` field `evidence`, message `evidence memory not found: memory N is not active in this space`), not `404` |
+| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `bad_request` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export |
@@ -179,9 +179,7 @@ how many it did.
 ### Sessions and spaces
 
 A **space** is the per-request isolation unit; a **session** groups one
-conversation's memories inside it. No space verb takes a path parameter,
-because all three act on the caller's *own* space — resolved from the
-credential, never named in the request.
+conversation's memories inside it. Space state reads require the caller's own space in the path.
 
 | Method   | Path                | Body / query        | Returns |
 | -------- | ------------------- | ------------------- | ------- |
@@ -190,6 +188,7 @@ credential, never named in the request.
 | `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — soft unless `hard`, which also forgets the session's memories |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
+| `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 Memory, statement, entity, relation and graph reads, including
@@ -219,7 +218,7 @@ same way, for the same reason. A request with no body, or with
 | ------ | ------------------------------- | ------------------------------------------------ | ------- |
 | `POST` | `/v1/procedural/materialize` | `{ sessions?, top_k?, min_confidence?, categories? }` | `{ system_block, statement_ids, total_candidates, trimmed_by_budget }` — the learned standing instructions, with the statement ids behind each line. `sessions` names at most **1024** sessions, same as the query verbs; `trimmed_by_budget` is the one to read before treating the block as complete |
 | `POST` | `/v1/memories/vector` | `{ text, vector, model_fingerprint, session?, kind?, salience_hint?, deduplicate? }` | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` — same shape as `POST /v1/memories` |
-| `GET` | `/v1/subscribe` | `{ sessions?, kinds?, memories?, include_history?, from_lsn?, max_inflight? }` | `{ event_type, memory_id, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph, edge, stage_kind, stage_outcome, stage }` — **Server-Sent Events**: one event per change as it lands |
+| `GET` | `/v1/subscribe` | `{ sessions?, kinds?, memories?, include_history?, from_lsn?, max_inflight? }` | `{ event_type, memory_id, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph, edge, stage_kind, stage_outcome, stage }` — **Server-Sent Events**: an opening `receipt` event, followed by change events |
 
 `POST /v1/memories/vector` bypasses the edge's own embedding step, so the
 vector's dimension must match what `/v1/capabilities` reports as `vector_dim`;
@@ -235,10 +234,9 @@ write-only: nothing here returns the key itself.
 | `PUT` | `/v1/llm-credential` | `{ provider, model, api_key }` | `{ provider, model, fingerprint, created_at_unix_secs }` — a display fingerprint, never the key |
 | `GET` | `/v1/llm-credential` | — | `{ provider, model, fingerprint, created_at_unix_secs }` — or `404` when the namespace has none |
 | `DELETE` | `/v1/llm-credential` | — | `{ deleted }` |
-| `POST` | `/v1/llm-credential/test` | `{ provider, model, api_key }` | `{ status, valid, reason, provider }` — checks a candidate key **without storing it** |
-| `POST` | `/v1/llm-credential/verify` | — | `{ status, valid, reason, provider }` — the same shape, for the key already stored |
+| `POST` | `/v1/llm-credential/verify` | — | `{ status, valid, reason, provider }` — checks the key already stored |
 
-⚠️ `PUT` and `/test` carry a **raw provider key in the request body**. The edge
+⚠️ `PUT` carries a **raw provider key in the request body**. The edge
 keeps none of it: the key is forwarded to Brain, which seals it and is the only
 holder. Deleting the credential stops every write in the namespace, because
 the provider-backed write stages are mandatory rather than optional enrichment.
@@ -272,18 +270,14 @@ otherwise the edge mints one. It is set on every response, including the ones
 generated before a handler runs — the `413` from the body cap and the `408` from
 the timeout.
 
-Errors are always the same envelope:
+Requests answered by Brain carry a `brain-server-request-id` response header
+(32 lowercase hex characters) and a `receipt` in the JSON body. On SUBSCRIBE,
+the receipt is the first SSE event. Send `traceparent` to propagate tracing
+and `Idempotency-Key` to identify a repeat of the same operation within a space.
 
-```json
-{
-  "error": {
-    "code": "bad_request",
-    "message": "k must be 1..=100",
-    "engine_code": "invalid_argument",
-    "errors": [{ "field": "k", "code": "invalid_argument", "message": "k must be 1..=100" }]
-  }
-}
-```
+Errors use `application/problem+json`. The body carries `type`, `title`, `status`
+and `detail`, with the engine code, expected and actual values, and receipt
+when available.
 
 **A `4xx` message describes your request** and is safe to act on. **A `5xx`
 message does not**: statuses in that range mean the edge or the engine behind it
@@ -296,12 +290,11 @@ to find it. Every request has such a line, including successful and `4xx` calls.
 A `429` or `503` includes `Retry-After` in whole seconds when Brain supplied a
 backoff hint.
 
-A panicking handler returns a `500` in this same envelope rather than dropping
-the connection, and does not take the process down.
+A panicking handler returns a `500` problem and the process continues.
 
-These status/code pairs are worth knowing before the first write:
+These status/problem-type pairs are worth knowing before the first write:
 
-| Status | `code` | What it means |
+| Status | `type` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
 | `429` | `quota.exceeded` | A caller or transaction ceiling was reached; retrying does not move it |
@@ -324,7 +317,7 @@ Authentication and permission refusals take precedence over these space refusals
 connections on that port and splices frames to `BRAIN_ADDR` **byte-for-byte** —
 the customer's own HELLO/AUTH included, so Brain authenticates the connection as
 that same credential and isolation stays entirely in Brain. What the edge adds on
-the path is metering and rate limiting, driven off the 32-byte frame header. A
+the path is rate limiting, driven off the 32-byte frame header. A
 native `brain-db-sdk` client therefore gets the full wire protocol through the
 same process, and the same limits, as the HTTP callers.
 
@@ -433,4 +426,4 @@ most integrations need, and it's reachable with nothing but curl.
 For those, and for anything latency-sensitive, use the native `brain-db-sdk`
 client — either against `brain` directly, or through this edge's opt-in
 [wire proxy](#configuration-env), which gives you the full protocol while still
-passing through the edge's metering and rate limiting.
+passing through the edge's rate limiting.

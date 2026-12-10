@@ -35,15 +35,16 @@ use brain_db_sdk::wire::types::{
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
     LlmCredentialVerifyRequest, MaterializeProceduralRequest, MemoryInspectRequest,
     MemoryListRequest, PlanRequest, QueryExplainRequest, QueryTraceRequest, ReasonRequest,
-    RecallRequest, RelationCreateRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationSupersedeRequest, RelationTombstoneRequest,
-    RelationTraverseRequest, SchemaDropRequest, SchemaGetRequest, SchemaListRequest,
-    SchemaReplaceRequest, SchemaUploadRequest, SchemaValidateRequest, SessionCreateRequest,
-    SessionDeleteRequest, SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest,
-    SpaceListRequest, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest, StatementResolveConflictRequest, StatementRetierRequest,
-    StatementRetractRequest, StatementSupersedeRequest, StatementTombstoneRequest,
-    StatementVoidRequest, SubscribeRequest, TxnBeginRequest, UnlinkRequest,
+    RecallRequest, ReceiptLookupRequest, RelationCreateRequest, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
+    RelationTombstoneRequest, RelationTraverseRequest, SchemaDropRequest, SchemaGetRequest,
+    SchemaListRequest, SchemaReplaceRequest, SchemaUploadRequest, SchemaValidateRequest,
+    SessionCreateRequest, SessionDeleteRequest, SessionListRequest, SpaceCreateRequest,
+    SpaceDeleteRequest, SpaceListRequest, SpaceStateRequest, StatementCreateRequest,
+    StatementGetRequest, StatementHistoryRequest, StatementListRequest,
+    StatementResolveConflictRequest, StatementRetierRequest, StatementRetractRequest,
+    StatementSupersedeRequest, StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest,
+    TxnBeginRequest, UnlinkRequest,
 };
 
 /// A wire request that can be run on behalf of a tenant other than the one the
@@ -72,11 +73,8 @@ macro_rules! impl_scoped {
     };
 }
 
-// Every `*Request` in the wire protocol that has an `act_as` field — all 59
-// of them. A type absent from this list runs as the connection identity,
-// which under the hosted gateway is the service principal rather than the
-// tenant, so absence is a cross-tenant scope failure and not a missing
-// feature.
+// Every wire request with an `act_as` field must be scoped. Hosted requests
+// without a selector run as the shared service principal.
 //
 // Both directions of drift are caught. Naming a type here that has no
 // `act_as` field fails to compile. A type that grows an `act_as` and is not
@@ -115,6 +113,8 @@ impl_scoped!(
     SpaceCreateRequest,
     SpaceDeleteRequest,
     SpaceListRequest,
+    SpaceStateRequest,
+    ReceiptLookupRequest,
     StatementCreateRequest,
     StatementGetRequest,
     StatementListRequest,

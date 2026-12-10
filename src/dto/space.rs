@@ -23,17 +23,13 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse,
-    SpaceListRequest, SpaceListResponse,
+    Known, SpaceCounts, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest,
+    SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceStateResponse, StoreClassBytes,
 };
 use serde::{Deserialize, Serialize};
 
 /// Default page size for `GET /v1/spaces` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
-/// Hard ceiling on the page size, so one request cannot pull an unbounded
-/// registry scan.
-const MAX_LIST_LIMIT: u32 = 500;
-
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateSpaceBody {
     /// Opaque caller metadata (quota hints, labels), sent as a UTF-8 string
@@ -54,7 +50,7 @@ impl CreateSpaceBody {
     pub fn to_request(&self) -> SpaceCreateRequest {
         SpaceCreateRequest {
             metadata: self.metadata.as_ref().map(|m| m.as_bytes().to_vec()),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         }
     }
@@ -62,8 +58,7 @@ impl CreateSpaceBody {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListSpacesQuery {
-    /// Page size. Clamped rather than rejected: a caller asking for more than
-    /// the ceiling means "as many as you'll give me".
+    /// Requested page size, forwarded to Brain.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -72,10 +67,7 @@ impl ListSpacesQuery {
     #[must_use]
     pub fn to_request(&self) -> SpaceListRequest {
         SpaceListRequest {
-            limit: self
-                .limit
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT)),
+            limit: self.limit.unwrap_or(DEFAULT_LIST_LIMIT),
             act_as: None,
         }
     }
@@ -85,10 +77,7 @@ impl ListSpacesQuery {
 /// module docs.
 #[must_use]
 pub fn delete_space_request() -> SpaceDeleteRequest {
-    SpaceDeleteRequest {
-        request_id: brain_db_sdk::new_id(),
-        act_as: None,
-    }
+    SpaceDeleteRequest { act_as: None }
 }
 
 #[derive(Debug, Serialize)]
@@ -224,16 +213,12 @@ mod space_tests {
     }
 
     #[test]
-    fn list_limit_defaults_and_clamps_rather_than_failing() {
+    fn list_limit_defaults_and_forwards_explicit_values() {
         assert_eq!(
             ListSpacesQuery { limit: None }.to_request().limit,
             DEFAULT_LIST_LIMIT
         );
-        // Zero is a caller saying nothing useful, not a request for no rows.
-        assert_eq!(
-            ListSpacesQuery { limit: Some(0) }.to_request().limit,
-            DEFAULT_LIST_LIMIT
-        );
+        assert_eq!(ListSpacesQuery { limit: Some(0) }.to_request().limit, 0);
         assert_eq!(ListSpacesQuery { limit: Some(7) }.to_request().limit, 7);
         assert_eq!(
             ListSpacesQuery {
@@ -241,8 +226,8 @@ mod space_tests {
             }
             .to_request()
             .limit,
-            MAX_LIST_LIMIT,
-            "an over-large ask is clamped, not rejected"
+            100_000,
+            "the requested limit is forwarded unchanged"
         );
     }
 
@@ -322,6 +307,24 @@ mod space_tests {
             "session_count",
         ] {
             assert!(json.get(key).is_some(), "missing `{key}` from the wire");
+        }
+    }
+}
+
+/// Current scoped statistics returned by Brain.
+#[derive(Debug, Serialize)]
+pub struct SpaceStateDto {
+    pub counts: Known<SpaceCounts>,
+    pub stored_bytes: Known<StoreClassBytes>,
+    pub stats_epoch: u64,
+}
+
+impl From<SpaceStateResponse> for SpaceStateDto {
+    fn from(value: SpaceStateResponse) -> Self {
+        Self {
+            counts: value.counts,
+            stored_bytes: value.stored_bytes,
+            stats_epoch: value.stats_epoch,
         }
     }
 }

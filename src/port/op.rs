@@ -1,27 +1,10 @@
-//! The op vocabulary: every verb the HTTP surface meters, named once.
-//!
-//! [`crate::state::EdgeState`]'s metering methods take an [`Op`], not a
-//! string, which is what makes the set closed: a handler cannot report an op
-//! that is not declared here, and a declared op cannot be missing from
-//! [`Op::ALL`] because one list generates both.
-//!
-//! That matters to whoever is on the other side of [`crate::port::MeteringSink`].
-//! A host that bills or analyses per op has to know the whole set, and the
-//! only alternative to reading it from here is keeping a copy — which drifts
-//! the moment a verb is added, and an op the biller has never heard of is one
-//! that gets served for free.
-//!
-//! The labels are the analytics vocabulary, so each is a contract: renaming
-//! one splits a tenant's history across two names.
-//!
-//! Scope is the HTTP surface. [`crate::wire_proxy`] splices frames it does not
-//! decode and reports a coarse opcode label of its own.
+//! Names for the operations served by the HTTP translator.
 
 /// Declare the vocabulary once; derive the type, the labels and the full set
 /// from it.
 macro_rules! ops {
     ($( $variant:ident => $label:literal ),+ $(,)?) => {
-        /// One op the HTTP surface serves, as metering and quota see it.
+        /// One op the HTTP surface serves, identified by its stable label.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Op {
             $(
@@ -32,12 +15,9 @@ macro_rules! ops {
 
         impl Op {
             /// Every op, in declaration order.
-            ///
-            /// The complete set a metering sink can be handed, for a host that
-            /// needs to prove it has a rule for each one.
             pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
 
-            /// The label this op is metered and billed under.
+            /// The stable operation label.
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self { $( Self::$variant => $label, )+ }
@@ -103,6 +83,7 @@ ops! {
     // spaces
     CreateSpace => "create_space",
     ListSpaces => "list_spaces",
+    SpaceState => "space_state",
     DeleteSpace => "delete_space",
     // sessions
     CreateSession => "create_session",
@@ -115,7 +96,6 @@ ops! {
     LlmCredentialPut => "llm_credential_put",
     LlmCredentialGet => "llm_credential_get",
     LlmCredentialDelete => "llm_credential_delete",
-    LlmCredentialTest => "llm_credential_test",
     LlmCredentialVerify => "llm_credential_verify",
 }
 

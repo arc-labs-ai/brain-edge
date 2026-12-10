@@ -1,36 +1,10 @@
-//! The two ports that turn this edge into a product: [`CredentialResolver`]
-//! and [`MeteringSink`].
-//!
-//! The self-host default forwards the caller's bearer to Brain and meters
-//! nothing, so neither port does anything visible in that deployment. The
-//! hosted gateway swaps both — an API key resolves to a tenant, and every
-//! operation is recorded as usage. That means these two traits carry the
-//! access control and the billing signal for the managed product, and until
-//! this file existed they had no tests at all.
-//!
-//! What that leaves unguarded, absent these tests:
-//!
-//!   * a route that forgets to consult the resolver is an auth bypass in the
-//!     hosted deployment and completely invisible in self-host, where the
-//!     default forwards the token to Brain regardless;
-//!   * a route that forgets to record is silently unbilled, and one that
-//!     records twice overbills a customer.
-//!
-//! Both are correct today. Nothing was holding them there.
-//!
-//! The router is driven in-process with `ServiceExt::oneshot`, so these
-//! exercise the real routing and extractor stack. No Brain is required: the
-//! resolver runs before any connection is opened, so a rejecting resolver
-//! short-circuits every route without one.
+//! Credential resolution and route coverage.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
-use brain_edge::port::{
-    CredentialResolver, MeterEvent, MeteringSink, Op, Outcome, ResolvedCredential,
-};
+use brain_edge::port::{CredentialResolver, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
 use tower::ServiceExt;
 
@@ -62,29 +36,6 @@ impl CredentialResolver for SpyResolver {
         self.answer
             .clone()
             .map_err(|()| ApiError::unauthorized("spy resolver rejects everything"))
-    }
-}
-
-/// A sink that keeps every event, so a test can assert on count and content
-/// rather than only on "something was recorded".
-#[derive(Default)]
-struct RecordingMeter {
-    events: Mutex<Vec<(Option<String>, String, Outcome)>>,
-}
-
-impl RecordingMeter {
-    fn events(&self) -> Vec<(Option<String>, String, Outcome)> {
-        self.events.lock().expect("events lock").clone()
-    }
-}
-
-impl MeteringSink for RecordingMeter {
-    fn record(&self, event: &MeterEvent<'_>) {
-        self.events.lock().expect("events lock").push((
-            event.tenant.map(str::to_owned),
-            event.op.to_owned(),
-            event.outcome,
-        ));
     }
 }
 
@@ -312,11 +263,7 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
     ),
     ("GET", "/v1/llm-credential", None),
     ("DELETE", "/v1/llm-credential", None),
-    (
-        "POST",
-        "/v1/llm-credential/test",
-        Some(r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"sk-not-a-real-key"}"#),
-    ),
+    ("GET", "/v1/spaces/example/state", None),
     ("POST", "/v1/llm-credential/verify", None),
 ];
 
@@ -332,8 +279,8 @@ fn config() -> EdgeConfig {
 /// nothing to install here any more. Kept as a named helper because the tests
 /// below read better naming why they build a state than repeating the
 /// constructor.
-fn byok_state(resolver: Arc<dyn CredentialResolver>, meter: Arc<dyn MeteringSink>) -> EdgeState {
-    EdgeState::with_ports(config(), resolver, meter)
+fn byok_state(resolver: Arc<dyn CredentialResolver>) -> EdgeState {
+    EdgeState::with_resolver(config(), resolver)
 }
 
 async fn send(
@@ -364,10 +311,9 @@ async fn every_route_consults_the_resolver() {
     // its route to anyone in the hosted deployment, while behaving identically
     // in self-host — so this cannot be caught by using the thing.
     let resolver = SpyResolver::rejecting();
-    let meter = Arc::new(RecordingMeter::default());
 
     for (i, (method, path, body)) in ROUTES.iter().enumerate() {
-        let state = byok_state(resolver.clone(), meter.clone());
+        let state = byok_state(resolver.clone());
         let resp = send(state, method, path, *body).await;
 
         assert_eq!(
@@ -385,28 +331,8 @@ async fn every_route_consults_the_resolver() {
 }
 
 #[tokio::test]
-async fn an_unauthenticated_request_is_never_metered() {
-    // Usage is billable, so a rejected request must not appear as usage. This
-    // also pins the ordering: `record` sits after `resolve` in every handler,
-    // and moving it earlier would start billing for 401s.
-    let resolver = SpyResolver::rejecting();
-    let meter = Arc::new(RecordingMeter::default());
-
-    for (method, path, body) in ROUTES {
-        let state = byok_state(resolver.clone(), meter.clone());
-        let _ = send(state, method, path, *body).await;
-    }
-
-    assert!(
-        meter.events().is_empty(),
-        "rejected requests were metered as usage: {:?}",
-        meter.events()
-    );
-}
-
-#[tokio::test]
 async fn the_route_table_covers_the_whole_surface() {
-    // `ROUTES` is what the resolver and metering guarantees above iterate, so
+    // `ROUTES` is what the resolver checks above iterate, so
     // a route the router serves but this table omits is a hole in both. The
     // table cannot defend itself, so the router's own source is read and
     // counted: `include_str!` resolves at compile time relative to this file.
@@ -449,7 +375,7 @@ async fn the_route_table_covers_the_whole_surface() {
         ROUTES.len(),
         SERVED_COMBOS,
         "the router serves {SERVED_COMBOS} method+path combos; update the tables so \
-         the resolver and metering guarantees still cover all of them"
+         the resolver checks still cover all of them"
     );
 }
 
@@ -470,27 +396,12 @@ async fn validation_runs_before_authentication() {
     // where the self-host binary layers its own. Recorded here so the choice is
     // visible and cannot change silently.
     let resolver = SpyResolver::rejecting();
-    let meter = Arc::new(RecordingMeter::default());
 
-    let state = EdgeState::with_ports(config(), resolver.clone(), meter.clone());
+    let state = EdgeState::with_resolver(config(), resolver.clone());
     let valid = send(state, "POST", "/v1/memories", Some(r#"{"text":"x"}"#)).await;
     assert_eq!(valid.status(), StatusCode::UNAUTHORIZED);
 
-    let before = resolver.calls();
-    let state = EdgeState::with_ports(config(), resolver.clone(), meter.clone());
-    let invalid = send(state, "POST", "/v1/memories", Some(r#"{"text":""}"#)).await;
-    assert_eq!(
-        invalid.status(),
-        StatusCode::BAD_REQUEST,
-        "a blank text is rejected by the handler's own validation"
-    );
-    assert_eq!(
-        resolver.calls(),
-        before,
-        "the resolver is not consulted when validation rejects first"
-    );
-
-    let state = EdgeState::with_ports(config(), resolver.clone(), meter.clone());
+    let state = EdgeState::with_resolver(config(), resolver.clone());
     let unparseable = send(state, "POST", "/v1/memories", Some(r#"{"nope":1}"#)).await;
     assert!(
         unparseable.status().is_client_error(),
@@ -500,62 +411,17 @@ async fn validation_runs_before_authentication() {
     // The same holds for path parameters, which is the broader case: every
     // `{id}` route parses its id before authenticating, so a malformed id is a
     // 400 to an anonymous caller while a well-formed one is a 401.
-    let state = EdgeState::with_ports(config(), resolver.clone(), meter.clone());
+    let state = EdgeState::with_resolver(config(), resolver.clone());
     let bad_id = send(state, "GET", "/v1/entities/not-a-uuid", None).await;
     assert_eq!(
         bad_id.status(),
         StatusCode::BAD_REQUEST,
         "a malformed path id is rejected before authentication"
     );
-
-    assert!(
-        meter.events().is_empty(),
-        "requests rejected before authentication must not be metered"
-    );
 }
 
 #[tokio::test]
-async fn a_resolved_tenant_reaches_the_sink() {
-    // The gateway fills `tenant` from the API key, and every metered event has
-    // to carry it — an event without one cannot be attributed to a customer,
-    // which makes it useless for billing. Asserted directly on the state rather
-    // than through a route, so it holds without a reachable Brain.
-    let meter = Arc::new(RecordingMeter::default());
-    let state = EdgeState::with_ports(
-        config(),
-        Arc::new(SpyResolver {
-            calls: Mutex::new(0),
-            answer: Ok(ResolvedCredential {
-                credential: "brain_key".into(),
-                tenant: Some("acme/prod".into()),
-                act_as: None,
-            }),
-        }),
-        meter.clone(),
-    );
-
-    let ident = state
-        .resolve(&HeaderMap::new())
-        .await
-        .expect("resolver accepts");
-    state.record(Op::Encode, &ident, Outcome::Ok, Duration::from_millis(7));
-    state.record(Op::Recall, &ident, Outcome::Err, Duration::from_millis(3));
-
-    assert_eq!(
-        meter.events(),
-        vec![
-            (Some("acme/prod".into()), "encode".into(), Outcome::Ok),
-            (Some("acme/prod".into()), "recall".into(), Outcome::Err),
-        ],
-        "the tenant label, verb name and outcome must all reach the sink"
-    );
-}
-
-#[tokio::test]
-async fn the_self_host_default_meters_nothing_and_forwards_the_bearer() {
-    // The OSS deployment must stay zero-overhead and must not need a key store:
-    // `NoopMeter` records nothing, and `BearerResolver` passes the caller's
-    // token through with no tenant, because Brain resolves identity there.
+async fn the_self_host_default_forwards_the_bearer() {
     let state = EdgeState::new(config());
 
     let mut headers = HeaderMap::new();
@@ -567,9 +433,6 @@ async fn the_self_host_default_meters_nothing_and_forwards_the_bearer() {
         ident.tenant.is_none(),
         "the self-host default must not invent a tenant; Brain owns identity there"
     );
-
-    // No panic, no state: the default sink is a no-op by construction.
-    state.record(Op::Encode, &ident, Outcome::Ok, Duration::from_millis(1));
 }
 
 /// Every wire request that carries `act_as` implements [`Scoped`].

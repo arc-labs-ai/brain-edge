@@ -24,7 +24,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
 use brain_db_sdk::transport::{read_frame, write_frame};
-use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
+use brain_db_sdk::wire::cbor::{from_cbor_bytes, from_cbor_prefix, to_cbor_bytes};
+use brain_db_sdk::wire::envelope::{
+    Receipt, ReceiptOutcome, RequestEnvelope, ResponseEnvelope, ServerRequestId,
+};
 use brain_db_sdk::wire::frame::{FLAG_EOS, Frame};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
@@ -46,7 +49,7 @@ use brain_db_sdk::wire::types::{
     StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
     TraversalStepWire, UnlinkResponse, WelcomePayload,
 };
-use brain_edge::port::{CredentialResolver, MeterEvent, MeteringSink, Outcome, ResolvedCredential};
+use brain_edge::port::{CredentialResolver, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
 
 // --- test doubles ----------------------------------------------------------
@@ -85,32 +88,6 @@ impl CredentialResolver for DelegatingResolver {
                 grant: 0,
             }),
         })
-    }
-}
-
-/// Records `(op, outcome)` so a test can assert the handler metered its verb.
-#[derive(Default)]
-struct RecordingMeter {
-    events: Mutex<Vec<(String, Outcome)>>,
-}
-
-impl RecordingMeter {
-    fn ops(&self) -> Vec<String> {
-        self.events
-            .lock()
-            .expect("events lock")
-            .iter()
-            .map(|(op, _)| op.clone())
-            .collect()
-    }
-}
-
-impl MeteringSink for RecordingMeter {
-    fn record(&self, event: &MeterEvent<'_>) {
-        self.events
-            .lock()
-            .expect("events lock")
-            .push((event.op.to_owned(), event.outcome));
     }
 }
 
@@ -270,14 +247,65 @@ fn sample_inference_step(step_index: u32, claim: &str) -> InferenceStep {
     }
 }
 
+fn request_body(frame: &Frame) -> &[u8] {
+    let (_, consumed) =
+        from_cbor_prefix::<RequestEnvelope>(&frame.payload).expect("decode request envelope");
+    &frame.payload[consumed..]
+}
+
+fn answered_payload(op: u16, sid: u32, outcome: ReceiptOutcome, body: &[u8]) -> Vec<u8> {
+    let server_request_id = ServerRequestId(u128::from(sid));
+    let envelope = ResponseEnvelope {
+        server_request_id,
+        receipt: Receipt {
+            op,
+            namespace: Some([0x11; 16]),
+            space: Some([0x22; 16]),
+            server_request_id,
+            replayed: false,
+            stages_us: [(11, 4)].into(),
+            total_us: 4,
+            memories_read: None,
+            memories_written: (op == Opcode::EncodeReq.as_u16() && outcome == ReceiptOutcome::Ok)
+                .then_some(1),
+            rows_scanned: None,
+            bytes_read: None,
+            bytes_written: None,
+            provider_calls: None,
+            embed_tokens: None,
+            cache_hits: None,
+            cache_misses: None,
+            provider_usage: Vec::new(),
+            schema_version: None,
+            schema_decl: None,
+            outcome,
+        },
+        trace_id: None,
+    };
+    let mut payload = to_cbor_bytes(&envelope);
+    payload.extend_from_slice(body);
+    payload
+}
+
+async fn send_refusal(sock: &mut TcpStream, request: &Frame, body: &[u8]) {
+    let error: RawErrorResponse = from_cbor_bytes(body).expect("decode mock error");
+    let outcome = if error.category == ErrorCategoryWire::Internal as u8 {
+        ReceiptOutcome::Failed { code: error.code }
+    } else {
+        ReceiptOutcome::Refused { code: error.code }
+    };
+    let payload = answered_payload(request.opcode, request.stream_id, outcome, body);
+    let frame = Frame::new(Opcode::Error.as_u16(), FLAG_EOS, request.stream_id, payload);
+    write_frame(sock, &frame).await.expect("write error frame");
+}
+
 async fn send_frame<T: serde::Serialize + Sync>(
     sock: &mut TcpStream,
     op: Opcode,
     sid: u32,
     payload: &T,
 ) {
-    let frame = Frame::new(op.as_u16(), FLAG_EOS, sid, to_cbor_bytes(payload));
-    write_frame(sock, &frame).await.expect("write frame");
+    send_stream_frame(sock, op, sid, payload, true).await;
 }
 
 /// Send one frame of a streamed response, setting the EOS flag only on the
@@ -291,7 +319,12 @@ async fn send_stream_frame<T: serde::Serialize + Sync>(
     is_final: bool,
 ) {
     let flags = if is_final { FLAG_EOS } else { 0 };
-    let frame = Frame::new(op.as_u16(), flags, sid, to_cbor_bytes(payload));
+    let body = to_cbor_bytes(payload);
+    let payload = match op {
+        Opcode::Welcome | Opcode::AuthOk | Opcode::Pong => body,
+        _ => answered_payload(op.as_u16() & !0x80, sid, ReceiptOutcome::Ok, &body),
+    };
+    let frame = Frame::new(op.as_u16(), flags, sid, payload);
     write_frame(sock, &frame).await.expect("write frame");
 }
 
@@ -326,13 +359,13 @@ async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: 
     while let Ok(f) = read_frame(&mut sock, &mut buf).await {
         if let Some(log) = log.as_ref() {
             if f.opcode == Opcode::EncodeReq.as_u16() {
-                let req: EncodeRequest = from_cbor_bytes(&f.payload).expect("decode encode");
+                let req: EncodeRequest = from_cbor_bytes(request_body(&f)).expect("decode encode");
                 log.lock().expect("encode log").push(req);
             }
         }
         if let Some(log) = recall_log.as_ref() {
             if f.opcode == Opcode::RecallReq.as_u16() {
-                let req: RecallRequest = from_cbor_bytes(&f.payload).expect("decode recall");
+                let req: RecallRequest = from_cbor_bytes(request_body(&f)).expect("decode recall");
                 log.lock().expect("recall log").push(req);
             }
         }
@@ -443,13 +476,7 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
             break;
         }
         if let Some(payload) = script.refusal.as_ref() {
-            let frame = Frame::new(
-                Opcode::Error.as_u16(),
-                FLAG_EOS,
-                f.stream_id,
-                payload.clone(),
-            );
-            write_frame(&mut sock, &frame).await.expect("write frame");
+            send_refusal(&mut sock, &f, payload).await;
         } else if f.opcode == Opcode::SpaceCreateReq.as_u16() {
             let created = !script.provisioned.swap(true, Ordering::SeqCst);
             send_frame(
@@ -723,50 +750,47 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
     // the path segment as a u128, so "99" arrives as 99.
     const ABSENT_ID: u128 = 99;
 
-    let absent =
-        from_cbor_bytes::<MemoryInspectRequest>(&f.payload).is_ok_and(|r| r.memory_id == ABSENT_ID);
+    let absent = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
+        .is_ok_and(|r| r.memory_id == ABSENT_ID);
     if absent {
-        send_frame(
+        send_refusal(
             sock,
-            Opcode::Error,
-            f.stream_id,
-            &ErrorResponse {
+            f,
+            &to_cbor_bytes(&ErrorResponse {
                 code: ErrorCodeWire::MemoryNotFound,
                 category: ErrorCategoryWire::NotFound,
                 message: "memory 99 does not exist".into(),
                 details: None,
                 retry_after_ms: None,
-            },
+            }),
         )
         .await;
         return;
     }
 
-    let special = from_cbor_bytes::<MemoryInspectRequest>(&f.payload)
+    let special = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
         .ok()
         .map(|r| r.memory_id);
     if special == Some(98) {
-        send_frame(
+        send_refusal(
             sock,
-            Opcode::Error,
-            f.stream_id,
-            &ErrorResponse {
+            f,
+            &to_cbor_bytes(&ErrorResponse {
                 code: ErrorCodeWire::RateLimited,
                 category: ErrorCategoryWire::ResourceExhausted,
                 message: "memory inspection is rate limited".into(),
                 details: None,
                 retry_after_ms: Some(1500),
-            },
+            }),
         )
         .await;
         return;
     }
     if special == Some(97) {
-        send_frame(
+        send_refusal(
             sock,
-            Opcode::Error,
-            f.stream_id,
-            &ErrorResponse {
+            f,
+            &to_cbor_bytes(&ErrorResponse {
                 code: ErrorCodeWire::InvalidArgument,
                 category: ErrorCategoryWire::Validation,
                 message: "text length does not match the memory schema".into(),
@@ -776,7 +800,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
                     actual: Some("768".into()),
                 }),
                 retry_after_ms: None,
-            },
+            }),
         )
         .await;
         return;
@@ -1286,20 +1310,13 @@ fn config(brain_addr: std::net::SocketAddr) -> EdgeConfig {
     }
 }
 
-/// Spawn a mock Brain and build accepting state pointed at it, plus the meter.
-async fn state_and_meter() -> (EdgeState, Arc<RecordingMeter>) {
-    state_and_meter_for(spawn_mock().await)
+/// Spawn a mock Brain and build accepting state pointed at it.
+async fn mock_state() -> EdgeState {
+    mock_state_for(spawn_mock().await)
 }
 
-/// Accepting state pointed at an already-running mock Brain, plus the meter.
-fn state_and_meter_for(brain_addr: std::net::SocketAddr) -> (EdgeState, Arc<RecordingMeter>) {
-    let meter = Arc::new(RecordingMeter::default());
-    let state = EdgeState::with_ports(
-        config(brain_addr),
-        Arc::new(AcceptingResolver),
-        meter.clone(),
-    );
-    (state, meter)
+fn mock_state_for(brain_addr: std::net::SocketAddr) -> EdgeState {
+    EdgeState::with_resolver(config(brain_addr), Arc::new(AcceptingResolver))
 }
 
 async fn send(
@@ -1399,7 +1416,7 @@ async fn metrics_router_exposes_all_families() {
 
 #[tokio::test]
 async fn data_plane_request_publishes_route_metrics() {
-    let (state, _) = state_and_meter().await;
+    let state = mock_state().await;
     let before = brain_edge::metrics::global().snapshot();
     let (status, _) = send(state, "GET", "/v1/whoami", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1413,7 +1430,7 @@ async fn data_plane_request_publishes_route_metrics() {
 
 #[tokio::test]
 async fn readiness_probe_publishes_engine_probe_metric() {
-    let (state, _) = state_and_meter().await;
+    let state = mock_state().await;
     let before = brain_edge::metrics::global().snapshot();
     assert!(state.pool().probe(Duration::from_secs(2)).await);
     let after = brain_edge::metrics::global().snapshot();
@@ -1512,7 +1529,7 @@ async fn readiness_reuses_a_live_connection() {
 #[tokio::test]
 async fn whoami_reflects_handshake_metadata() {
     // No wire op: the handler reads the connection's AUTH_OK fields.
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/whoami", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["namespace"], "acme");
@@ -1522,7 +1539,6 @@ async fn whoami_reflects_handshake_metadata() {
     assert!(body["space"].is_null());
     assert_eq!(body["permissions"]["can_encode"], true);
     assert_eq!(body["permissions"]["can_admin"], false);
-    assert_eq!(meter.ops(), vec!["whoami"]);
 }
 
 /// Every session response from `state`, as `(status, body)`, in the order
@@ -1544,7 +1560,7 @@ async fn session_responses(state: EdgeState) -> Vec<(StatusCode, serde_json::Val
 /// Self-host names a session's space by Brain's own id, under both names.
 #[tokio::test]
 async fn session_responses_name_a_self_hosted_space_by_brain_s_id() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     for (status, body) in session_responses(state).await {
         assert!(status.is_success(), "{status} {body}");
         assert_eq!(body["space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
@@ -1556,11 +1572,7 @@ async fn session_responses_name_a_self_hosted_space_by_brain_s_id() {
 /// it, as whoami names it, and Brain's storage id rides beside it.
 #[tokio::test]
 async fn session_responses_name_a_delegated_space_as_whoami_does() {
-    let state = EdgeState::with_ports(
-        config(spawn_mock().await),
-        Arc::new(DelegatingResolver),
-        Arc::new(RecordingMeter::default()),
-    );
+    let state = EdgeState::with_resolver(config(spawn_mock().await), Arc::new(DelegatingResolver));
     let (status, whoami) = send(state.clone(), "GET", "/v1/whoami", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(whoami["space_id"], "support-bot");
@@ -1573,7 +1585,7 @@ async fn session_responses_name_a_delegated_space_as_whoami_does() {
 
 #[tokio::test]
 async fn capabilities_maps_shard_flags() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/capabilities", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["rerank"], true);
@@ -1582,9 +1594,9 @@ async fn capabilities_maps_shard_flags() {
 }
 
 #[tokio::test]
-async fn encode_returns_memory_id_and_meters() {
-    let (state, meter) = state_and_meter().await;
-    let (status, body) = send(
+async fn encode_returns_memory_id_and_receipt() {
+    let state = mock_state().await;
+    let (status, headers, body) = send_with_headers(
         state,
         "POST",
         "/v1/memories",
@@ -1595,7 +1607,19 @@ async fn encode_returns_memory_id_and_meters() {
     assert_eq!(body["memory_id"], "12345");
     assert_eq!(body["was_deduplicated"], false);
     assert_eq!(body["auto_edges_added"], 2);
-    assert_eq!(meter.ops(), vec!["encode"]);
+    let receipt = &body["receipt"];
+    let id = headers["brain-server-request-id"].to_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert_eq!(receipt["server_request_id"], id);
+    assert_eq!(receipt["op"], Opcode::EncodeReq.as_u16());
+    assert_eq!(receipt["memories_written"], 1);
+    assert_eq!(receipt["stages_us"], serde_json::json!({"respond": 4}));
+    assert_eq!(receipt["outcome"], serde_json::json!({"kind": "ok"}));
+    assert!(receipt.get("rows_scanned").is_none(), "{receipt}");
 }
 
 /// Drive a recall through the real router and return what Brain was sent.
@@ -1604,11 +1628,7 @@ async fn encode_returns_memory_id_and_meters() {
 /// bound survived the trip. The request can.
 async fn recall_sent(body: &str) -> (StatusCode, Vec<RecallRequest>) {
     let (brain_addr, log) = spawn_recall_mock().await;
-    let state = EdgeState::with_ports(
-        config(brain_addr),
-        Arc::new(DelegatingResolver),
-        Arc::new(RecordingMeter::default()),
-    );
+    let state = EdgeState::with_resolver(config(brain_addr), Arc::new(DelegatingResolver));
     let resp = brain_edge::app::router(state)
         .oneshot(
             Request::builder()
@@ -1661,7 +1681,7 @@ async fn recall_omitted_max_results_sends_the_builder_default() {
 
 #[tokio::test]
 async fn recall_flattens_streamed_hits() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1679,12 +1699,11 @@ async fn recall_flattens_streamed_hits() {
     assert_eq!(mems.len(), 2);
     assert_eq!(mems[0]["text"], "first hit");
     assert_eq!(mems[1]["text"], "second hit");
-    assert_eq!(meter.ops(), vec!["recall"]);
 }
 
 #[tokio::test]
 async fn recall_hits_carry_ranking_scores_in_brains_order() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1736,7 +1755,7 @@ async fn recall_hits_carry_ranking_scores_in_brains_order() {
 
 #[tokio::test]
 async fn entity_get_returns_detail() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "GET",
@@ -1757,7 +1776,7 @@ async fn entity_get_returns_detail() {
 
 #[tokio::test]
 async fn entity_resolve_binds_id() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1772,7 +1791,7 @@ async fn entity_resolve_binds_id() {
 
 #[tokio::test]
 async fn schema_get_returns_active_version() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/schema", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["namespace"], "people");
@@ -1782,7 +1801,7 @@ async fn schema_get_returns_active_version() {
 
 #[tokio::test]
 async fn schema_replace_surfaces_dropped_count() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "PUT",
@@ -1793,12 +1812,11 @@ async fn schema_replace_surfaces_dropped_count() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["schema_version"], 5);
     assert_eq!(body["dropped_count"], 12);
-    assert_eq!(meter.ops(), vec!["replace_schema"]);
 }
 
 #[tokio::test]
 async fn relation_list_from_side() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "GET",
@@ -1820,7 +1838,7 @@ async fn relation_list_from_side() {
 async fn relation_list_to_side() {
     // The `to`/incoming branch (RelationListToReq) — the one ports.rs never
     // reaches. Same shape as `from`, dispatched through the other wire op.
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "GET",
@@ -1838,19 +1856,18 @@ async fn relation_list_to_side() {
 async fn memory_list_flattens_frames_and_surfaces_cursor() {
     // Two streamed frames; the client flattens both items and the tail cursor
     // is surfaced as hex.
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/memories?limit=2", None).await;
     assert_eq!(status, StatusCode::OK);
     let items = body["items"].as_array().expect("items array");
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["relation_count"], 3);
     assert_eq!(body["next_cursor"], "2aff");
-    assert_eq!(meter.ops(), vec!["memory_list"]);
 }
 
 #[tokio::test]
 async fn forget_reports_edges_removed() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "DELETE",
@@ -1862,7 +1879,6 @@ async fn forget_reports_edges_removed() {
     assert_eq!(body["memory_id"], "12345");
     assert_eq!(body["was_already_forgotten"], false);
     assert_eq!(body["edges_removed"], 3);
-    assert_eq!(meter.ops(), vec!["forget"]);
 }
 
 #[tokio::test]
@@ -1872,17 +1888,20 @@ async fn memory_inspect_404s_an_id_the_engine_does_not_have() {
     // category mapping turns into a 404. Nothing route-specific does this;
     // the point of the test is that `inspect` now goes through the same path
     // as every other single-resource read instead of its own.
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/memories/99/inspect", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "not_found");
-    // Still a real call that reached the engine, so it still meters.
-    assert_eq!(meter.ops(), vec!["memory_inspect"]);
+    assert_eq!(body["type"], "not_found");
+    assert_eq!(body["engine_code"], "memory_not_found");
+    assert_eq!(
+        body["receipt"]["outcome"],
+        serde_json::json!({"kind": "refused", "code": ErrorCodeWire::MemoryNotFound as u16})
+    );
 }
 
 #[tokio::test]
 async fn memory_inspect_returns_artifact_bundle() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/memories/42/inspect", None).await;
     assert_eq!(status, StatusCode::OK);
     // No `found` in the body: a 200 IS the "found" answer, and an absent
@@ -1911,33 +1930,32 @@ async fn memory_inspect_returns_artifact_bundle() {
     // the view was cut, so a caller never mistakes a capped list for the set.
     assert_eq!(body["edge_total_count"], 2);
     assert_eq!(body["edges_truncated"], false);
-
-    assert_eq!(meter.ops(), vec!["memory_inspect"]);
 }
 
 #[tokio::test]
 async fn memory_inspect_rate_limit_returns_retry_hint() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, headers, body) =
         send_with_headers(state, "GET", "/v1/memories/98/inspect", None).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["error"]["code"], "rate_limited");
+    assert_eq!(body["type"], "rate_limited");
     assert_eq!(headers["retry-after"], "2");
 }
 
 #[tokio::test]
-async fn memory_inspect_invalid_argument_returns_field_error() {
-    let (state, _meter) = state_and_meter().await;
+async fn memory_inspect_invalid_argument_returns_expected_and_actual() {
+    let state = mock_state().await;
     let (status, _headers, body) =
         send_with_headers(state, "GET", "/v1/memories/97/inspect", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["errors"][0]["field"], "text");
-    assert_eq!(body["error"]["engine_code"], "invalid_argument");
+    assert_eq!(body["expected"], "384");
+    assert_eq!(body["actual"], "768");
+    assert_eq!(body["engine_code"], "invalid_argument");
 }
 
 #[tokio::test]
 async fn plan_flattens_streamed_steps() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1950,12 +1968,11 @@ async fn plan_flattens_streamed_steps() {
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0]["transition_kind"], "initial");
     assert_eq!(steps[1]["transition_kind"], "causal");
-    assert_eq!(meter.ops(), vec!["plan"]);
 }
 
 #[tokio::test]
 async fn reason_flattens_streamed_inferences() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1968,12 +1985,11 @@ async fn reason_flattens_streamed_inferences() {
     assert_eq!(inferences.len(), 2);
     assert_eq!(inferences[0]["claim"], "it rained");
     assert_eq!(inferences[0]["inference_kind"], "causal_explanation");
-    assert_eq!(meter.ops(), vec!["reason"]);
 }
 
 #[tokio::test]
 async fn link_creates_directed_edge() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -1986,12 +2002,11 @@ async fn link_creates_directed_edge() {
     assert_eq!(body["target"], "200");
     assert_eq!(body["kind"], "caused");
     assert_eq!(body["already_existed"], false);
-    assert_eq!(meter.ops(), vec!["link"]);
 }
 
 #[tokio::test]
 async fn unlink_removes_directed_edge() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "DELETE",
@@ -2002,13 +2017,12 @@ async fn unlink_removes_directed_edge() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["kind"], "caused");
     assert_eq!(body["removed"], true);
-    assert_eq!(meter.ops(), vec!["unlink"]);
 }
 
 #[tokio::test]
 async fn graph_fetch_flattens_nodes_and_edges() {
     // Two frames: a node in the first, an edge in the tail (EOS + cursor).
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/graph?limit=10", None).await;
     assert_eq!(status, StatusCode::OK);
     let nodes = body["nodes"].as_array().expect("nodes array");
@@ -2020,12 +2034,11 @@ async fn graph_fetch_flattens_nodes_and_edges() {
     assert_eq!(edges[0]["kind"], "relation");
     assert_eq!(edges[0]["label"], "brain:knows");
     assert_eq!(body["next_cursor"], "2aff");
-    assert_eq!(meter.ops(), vec!["graph_fetch"]);
 }
 
 #[tokio::test]
 async fn entity_create_returns_new_id() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -2035,12 +2048,11 @@ async fn entity_create_returns_new_id() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["entity_id"], "07070707-0707-0707-0707-070707070707");
-    assert_eq!(meter.ops(), vec!["create_entity"]);
 }
 
 #[tokio::test]
 async fn entity_list_returns_page_with_count() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/entities?limit=10", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["count"], 1);
@@ -2050,12 +2062,11 @@ async fn entity_list_returns_page_with_count() {
         entities[0]["entity_id"],
         "07070707-0707-0707-0707-070707070707"
     );
-    assert_eq!(meter.ops(), vec!["list_entities"]);
 }
 
 #[tokio::test]
 async fn entity_traverse_flattens_paths() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -2070,12 +2081,11 @@ async fn entity_traverse_flattens_paths() {
     assert_eq!(paths.len(), 1);
     let steps = paths[0]["steps"].as_array().expect("steps array");
     assert_eq!(steps[0]["relation_type"], "brain:knows");
-    assert_eq!(meter.ops(), vec!["traverse"]);
 }
 
 #[tokio::test]
 async fn statement_list_returns_page_with_count() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/statements?limit=10", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["count"], 1);
@@ -2083,12 +2093,11 @@ async fn statement_list_returns_page_with_count() {
     assert_eq!(stmts[0]["predicate"], "brain:works_at");
     assert_eq!(stmts[0]["object"]["kind"], "value");
     assert_eq!(stmts[0]["object"]["value"]["value"], "Acme");
-    assert_eq!(meter.ops(), vec!["list_statements"]);
 }
 
 #[tokio::test]
 async fn statement_get_returns_detail() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "GET",
@@ -2100,12 +2109,11 @@ async fn statement_get_returns_detail() {
     assert_eq!(body["statement_id"], "20202020-2020-2020-2020-202020202020");
     assert_eq!(body["kind"], "fact");
     assert_eq!(body["predicate"], "brain:works_at");
-    assert_eq!(meter.ops(), vec!["get_statement"]);
 }
 
 #[tokio::test]
 async fn relation_get_returns_detail() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "GET",
@@ -2117,12 +2125,11 @@ async fn relation_get_returns_detail() {
     assert_eq!(body["relation_type"], "brain:knows");
     assert_eq!(body["from_entity"], "11111111-1111-1111-1111-111111111111");
     assert_eq!(body["to_entity"], "12121212-1212-1212-1212-121212121212");
-    assert_eq!(meter.ops(), vec!["get_relation"]);
 }
 
 #[tokio::test]
 async fn schema_upload_merges_document() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -2134,12 +2141,11 @@ async fn schema_upload_merges_document() {
     assert_eq!(body["namespace"], "people");
     assert_eq!(body["schema_version"], 3);
     assert_eq!(body["backward_compatible"], true);
-    assert_eq!(meter.ops(), vec!["upload_schema"]);
 }
 
 #[tokio::test]
 async fn schema_validate_reports_would_be_version() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "POST",
@@ -2152,7 +2158,6 @@ async fn schema_validate_reports_would_be_version() {
     assert_eq!(body["would_be_version"], 4);
     let errs = body["validation_errors"].as_array().expect("errors array");
     assert_eq!(errs.as_slice(), [] as [serde_json::Value; 0]);
-    assert_eq!(meter.ops(), vec!["validate_schema"]);
 }
 
 // --- routes that take no body ---------------------------------------------
@@ -2162,7 +2167,7 @@ async fn schema_validate_reports_would_be_version() {
 /// refused instead of served as though the body had not been sent.
 #[tokio::test]
 async fn erasing_a_space_refuses_a_request_body() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "DELETE",
@@ -2172,16 +2177,12 @@ async fn erasing_a_space_refuses_a_request_body() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "bad_request");
-    let message = body["error"]["message"].as_str().expect("a message");
+    assert_eq!(body["type"], "bad_request");
+    let message = body["detail"].as_str().expect("a message");
     assert!(message.contains("takes no request body"), "{message}");
     assert!(
         message.contains("erases the space your own credential is bound to"),
         "the caller is told whose space this erases: {message}"
-    );
-    assert!(
-        meter.ops().is_empty(),
-        "a refused request is not an erasure and is not usage"
     );
 }
 
@@ -2189,7 +2190,7 @@ async fn erasing_a_space_refuses_a_request_body() {
 /// client that sets `Content-Length` must not slip past the check.
 #[tokio::test]
 async fn erasing_a_space_refuses_a_body_of_declared_length() {
-    let (state, _) = state_and_meter().await;
+    let state = mock_state().await;
     let payload = r#"{"space":"some-other-space"}"#;
     let req = Request::builder()
         .method("DELETE")
@@ -2209,20 +2210,19 @@ async fn erasing_a_space_refuses_a_body_of_declared_length() {
 /// erasure.
 #[tokio::test]
 async fn erasing_a_space_without_a_body_succeeds() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "DELETE", "/v1/spaces", None).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["space"], "acme:prod");
     assert_eq!(body["existed"], true);
     assert_eq!(body["memories_forgotten"], 7);
-    assert_eq!(meter.ops(), vec!["delete_space"]);
 }
 
 /// `Content-Length: 0` is a client saying it sent nothing, not a body.
 #[tokio::test]
 async fn erasing_a_space_accepts_a_declared_empty_body() {
-    let (state, _) = state_and_meter().await;
+    let state = mock_state().await;
     let req = Request::builder()
         .method("DELETE")
         .uri("/v1/spaces")
@@ -2240,7 +2240,7 @@ async fn erasing_a_space_accepts_a_declared_empty_body() {
 /// namespace, and is refused the same way for the same reason.
 #[tokio::test]
 async fn removing_a_provider_key_refuses_a_request_body() {
-    let (state, meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(
         state,
         "DELETE",
@@ -2250,15 +2250,11 @@ async fn removing_a_provider_key_refuses_a_request_body() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let message = body["error"]["message"].as_str().expect("a message");
+    let message = body["detail"].as_str().expect("a message");
     assert!(message.contains("takes no request body"), "{message}");
     assert!(
         message.contains("removes the provider key registered for your own"),
         "the caller is told whose key this removes: {message}"
-    );
-    assert!(
-        meter.ops().is_empty(),
-        "a refused request removed nothing and is not usage"
     );
 }
 
@@ -2271,11 +2267,7 @@ async fn encode_with_headers(
     headers: &[(&str, &str)],
 ) -> (StatusCode, serde_json::Value, Vec<EncodeRequest>) {
     let (brain_addr, log) = spawn_logging_mock().await;
-    let state = EdgeState::with_ports(
-        config(brain_addr),
-        Arc::new(DelegatingResolver),
-        Arc::new(RecordingMeter::default()),
-    );
+    let state = EdgeState::with_resolver(config(brain_addr), Arc::new(DelegatingResolver));
 
     let mut req = Request::builder()
         .method("POST")
@@ -2383,7 +2375,7 @@ async fn a_malformed_subject_header_refuses_the_write() {
             encode_with_headers(r#"{"text":"a memory"}"#, &[("x-brain-subject", value)]).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "value {value:?}");
-        let message = body["error"]["message"].as_str().expect("a message");
+        let message = body["detail"].as_str().expect("a message");
         assert!(
             message.contains("x-brain-subject"),
             "the refusal names the header: {message}"
@@ -2404,11 +2396,7 @@ async fn delegated(
     headers: &[(&str, &str)],
 ) -> (StatusCode, serde_json::Value, Script) {
     let (brain_addr, handle) = spawn_scripted_mock(script).await;
-    let state = EdgeState::with_ports(
-        config(brain_addr),
-        Arc::new(DelegatingResolver),
-        Arc::new(RecordingMeter::default()),
-    );
+    let state = EdgeState::with_resolver(config(brain_addr), Arc::new(DelegatingResolver));
     let mut req = Request::builder()
         .method("POST")
         .uri(path)
@@ -2438,7 +2426,7 @@ fn sent<T: serde::de::DeserializeOwned>(handle: &Script, opcode: Opcode) -> T {
         .iter()
         .find(|f| f.opcode == opcode.as_u16())
         .expect("the request reached Brain");
-    from_cbor_bytes(&frame.payload).expect("decode request")
+    from_cbor_bytes(request_body(frame)).expect("decode request")
 }
 
 /// An entity create naming no end user is a tenant-owned entity: the edge
@@ -2490,7 +2478,8 @@ async fn an_entity_create_alias_refusal_is_a_400_naming_aliases() {
     .await;
 
     assert_passed_through("POST /v1/entities", status, &json, message);
-    assert_eq!(json["error"]["errors"][0]["field"], "aliases", "{json}");
+    assert!(json.get("expected").is_none(), "{json}");
+    assert!(json.get("actual").is_none(), "{json}");
     let req: EntityCreateRequest = sent(&handle, Opcode::EntityCreateReq);
     assert_eq!(req.aliases.len(), 9, "the edge does not trim the list");
 }
@@ -2559,7 +2548,7 @@ async fn scripted(
     body: Option<&str>,
 ) -> (StatusCode, serde_json::Value, Script) {
     let (brain_addr, handle) = spawn_scripted_mock(script).await;
-    let (state, _meter) = state_and_meter_for(brain_addr);
+    let state = mock_state_for(brain_addr);
     let (status, json) = send(state, method, path, body).await;
     (status, json, handle)
 }
@@ -2609,8 +2598,8 @@ async fn space_refusal_maps_both_native_codes_on_all_routes() {
                 scripted(Script::refusing(&refusal), "POST", path, Some(body)).await;
             assert_eq!(handle.opcodes(), vec![opcode.as_u16()], "{path}");
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {json}");
-            assert_eq!(json["error"]["code"], problem_code, "{path}: {json}");
-            assert_eq!(json["error"]["engine_code"], engine_code, "{path}: {json}");
+            assert_eq!(json["type"], problem_code, "{path}: {json}");
+            assert_eq!(json["engine_code"], engine_code, "{path}: {json}");
         }
     }
 }
@@ -2636,8 +2625,8 @@ async fn space_refusal_preserves_missing_key_precedence() {
     {
         let (status, json) = send(state.clone(), "POST", path, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {json}");
-        assert_eq!(json["error"]["code"], "unauthorized", "{path}: {json}");
-        assert!(json["error"].get("engine_code").is_none(), "{path}: {json}");
+        assert_eq!(json["type"], "unauthorized", "{path}: {json}");
+        assert!(json.get("engine_code").is_none(), "{path}: {json}");
     }
     assert!(
         handle.opcodes().is_empty(),
@@ -2659,11 +2648,11 @@ fn assert_validation_refusal(
     engine_code: &str,
 ) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
-    assert_eq!(body["error"]["code"], "bad_request", "{route}: {body}");
-    assert_eq!(body["error"]["message"], message, "{route}: {body}");
-    assert_eq!(body["error"]["engine_code"], engine_code, "{route}: {body}");
+    assert_eq!(body["type"], "bad_request", "{route}: {body}");
+    assert_eq!(body["detail"], message, "{route}: {body}");
+    assert_eq!(body["engine_code"], engine_code, "{route}: {body}");
     assert!(
-        body["error"].get("request_id").is_none(),
+        body.get("request_id").is_none(),
         "{route}: nothing was withheld, so no request id is quoted: {body}"
     );
 }
@@ -2871,8 +2860,8 @@ async fn a_not_found_frame_on_a_read_route_is_a_404() {
         });
         let (status, json, _handle) = scripted(script, method, &path, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {json}");
-        assert_eq!(json["error"]["code"], "not_found", "{route}: {json}");
-        assert_eq!(json["error"]["message"], message, "{route}: {json}");
+        assert_eq!(json["type"], "not_found", "{route}: {json}");
+        assert_eq!(json["detail"], message, "{route}: {json}");
     }
 }
 
@@ -2883,7 +2872,7 @@ async fn a_not_found_frame_on_a_read_route_is_a_404() {
 #[tokio::test]
 async fn provisioning_a_space_creates_it_once_and_replays_idempotently() {
     let (brain_addr, handle) = spawn_scripted_mock(Script::default()).await;
-    let (state, meter) = state_and_meter_for(brain_addr);
+    let state = mock_state_for(brain_addr);
 
     let (status, body) = send(state.clone(), "POST", "/v1/spaces", None).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -2904,13 +2893,12 @@ async fn provisioning_a_space_creates_it_once_and_replays_idempotently() {
             Opcode::SpaceCreateReq.as_u16()
         ]
     );
-    assert_eq!(meter.ops(), vec!["create_space", "create_space"]);
 }
 
 /// The default mock provisions too, so the route is served without a script.
 #[tokio::test]
 async fn provisioning_a_space_on_the_default_mock_is_a_201() {
-    let (state, _meter) = state_and_meter().await;
+    let state = mock_state().await;
     let (status, body) = send(state, "POST", "/v1/spaces", None).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["created"], true);
@@ -2945,8 +2933,8 @@ async fn a_refused_provision_maps_by_category() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-    assert_eq!(json["error"]["code"], "forbidden");
-    assert_eq!(json["error"]["engine_code"], "permission_denied");
+    assert_eq!(json["type"], "forbidden");
+    assert_eq!(json["engine_code"], "permission_denied");
 
     let (status, json, _) = scripted(
         Script::refusing(&ErrorResponse {
@@ -2962,20 +2950,20 @@ async fn a_refused_provision_maps_by_category() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
-    assert_eq!(json["error"]["code"], "engine.error");
-    let message = json["error"]["message"].as_str().expect("a message");
+    assert_eq!(json["type"], "engine.error");
+    let message = json["detail"].as_str().expect("a message");
     assert!(
         !message.contains("wal") && !message.contains("shard"),
         "engine internals must not reach the caller: {message}"
     );
-    assert!(json["error"].get("engine_code").is_none(), "{json}");
+    assert_eq!(json["engine_code"], "invalid_argument", "{json}");
 }
 
 // --- categories the edge cannot classify -----------------------------------
 
 /// An ERROR payload whose category is a raw byte, so a test can send one no
 /// build of the SDK knows.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RawErrorResponse {
     code: u16,
     category: u8,
@@ -3006,12 +2994,12 @@ async fn an_unknown_error_category_is_a_502_with_the_detail_withheld() {
     ] {
         let (status, json, _) = scripted(Script::refusing(&raw), method, path, body).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {path}: {json}");
-        assert_eq!(json["error"]["code"], "engine.error", "{json}");
-        let message = json["error"]["message"].as_str().expect("a message");
+        assert_eq!(json["type"], "engine.error", "{json}");
+        let message = json["detail"].as_str().expect("a message");
         assert!(
             !message.contains("category 42"),
             "the engine's text must not reach the caller: {message}"
         );
-        assert!(json["error"].get("engine_code").is_none(), "{json}");
+        assert_eq!(json["engine_code"], "invalid_argument", "{json}");
     }
 }

@@ -257,7 +257,7 @@ pub fn parse_scope(scope: Option<&str>) -> Result<SchemaScope, ApiError> {
 }
 
 impl SchemaUploadBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     ///
     /// Fallible because `scope` arrives as free text: an unrecognised value is
     /// refused here rather than silently narrowed to the namespace base, which
@@ -269,7 +269,7 @@ impl SchemaUploadBody {
             schema_document: self.schema_document,
             dry_run: self.dry_run,
             allow_breaking: self.allow_breaking,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
             scope,
         })
@@ -296,7 +296,7 @@ impl SchemaValidateBody {
 }
 
 impl SchemaReplaceBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     ///
     /// Rejects `force_drop_existing = false` here rather than forwarding it:
     /// Brain answers that with `InvalidRequest`, and a 400 naming the field is
@@ -312,7 +312,7 @@ impl SchemaReplaceBody {
         Ok(SchemaReplaceRequest {
             schema_document: self.schema_document,
             force_drop_existing: true,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
             scope,
         })
@@ -359,7 +359,6 @@ mod schema_tests {
         assert_eq!(up.schema_document, "entity P {}");
         assert!(up.dry_run);
         assert!(up.allow_breaking);
-        assert_ne!(up.request_id, [0u8; 16]); // a fresh id was minted
         // An omitted scope declares at the namespace base. It is NOT inferred
         // from the effective space, which almost every request names.
         assert_eq!(up.scope, SchemaScope::Namespace);
@@ -522,8 +521,6 @@ pub struct ListSchemasQuery {
 
 /// Default page size for `GET /v1/schemas`.
 const DEFAULT_SCHEMA_PAGE: u32 = 100;
-/// Ceiling on that page size.
-const MAX_SCHEMA_PAGE: u32 = 1000;
 
 impl ListSchemasQuery {
     /// Build the wire request for `namespace`, which the handler reads from
@@ -534,10 +531,7 @@ impl ListSchemasQuery {
     pub fn to_request(&self, namespace: &str) -> Result<SchemaListRequest, String> {
         Ok(SchemaListRequest {
             namespace: namespace.to_owned(),
-            limit: self
-                .limit
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_SCHEMA_PAGE, |n| n.min(MAX_SCHEMA_PAGE)),
+            limit: self.limit.unwrap_or(DEFAULT_SCHEMA_PAGE),
             cursor: match self.cursor.as_deref() {
                 Some(c) => hex_decode(c)?,
                 None => Vec::new(),
@@ -724,7 +718,7 @@ impl SchemaDropQuery {
             target_kind: drop_target(kind).map_err(ApiError::bad_request)?,
             target_name,
             force: self.force,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
             scope,
         })
@@ -785,7 +779,7 @@ mod schema_introspection_tests {
     }
 
     #[test]
-    fn list_defaults_clamps_and_decodes_the_cursor() {
+    fn list_defaults_forwards_limits_and_decodes_the_cursor() {
         let q = ListSchemasQuery::default().to_request("mirror").unwrap();
         assert_eq!(q.limit, DEFAULT_SCHEMA_PAGE);
         assert_eq!(q.cursor, Vec::<u8>::new());
@@ -800,7 +794,7 @@ mod schema_introspection_tests {
         }
         .to_request("mirror")
         .unwrap();
-        assert_eq!(q.limit, MAX_SCHEMA_PAGE);
+        assert_eq!(q.limit, 99_999);
         assert_eq!(q.cursor, vec![0x0a, 0x0b]);
 
         assert!(

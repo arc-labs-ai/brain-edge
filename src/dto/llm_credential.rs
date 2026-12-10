@@ -15,8 +15,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::provider::KeyCheck;
-
 use brain_db_sdk::wire::types::{LlmCredentialPutResponse, LlmCredentialView, VerifyOutcome};
 
 /// The providers a tenant may register a key for.
@@ -41,67 +39,6 @@ pub struct PutLlmCredentialRequest {
     pub api_key: String,
 }
 
-/// `POST /v1/llm-credential/test` request — a key to check, nothing stored.
-///
-/// Deliberately NOT `PutLlmCredentialRequest`. Registering a key records which
-/// model it serves, because the extraction stage needs one. Checking a
-/// key does not: the probe asks the provider to list its models with that key
-/// and reports whether the provider accepted it, so a model is not part of the
-/// question being asked. Requiring one here refuses a caller who has a key to
-/// check and has not yet chosen a model — which is the ordinary case while
-/// someone is still deciding whether the key works at all.
-#[derive(Deserialize)]
-pub struct TestLlmCredentialRequest {
-    /// `"openai"` or `"anthropic"`.
-    pub provider: String,
-    /// The provider key to probe. Never stored, logged or returned.
-    pub api_key: String,
-}
-
-/// Redacting `Debug` for the same reason as [`PutLlmCredentialRequest`]: a
-/// derived one is a single `tracing` call away from a live key in a log.
-impl fmt::Debug for TestLlmCredentialRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TestLlmCredentialRequest")
-            .field("provider", &self.provider)
-            .field("api_key", &"[redacted]")
-            .finish()
-    }
-}
-
-impl TestLlmCredentialRequest {
-    /// Validate the request, returning the normalised provider.
-    ///
-    /// # Errors
-    /// A human-readable reason. **Never quotes the key**, including on failure.
-    pub fn validate(&self) -> Result<&'static str, String> {
-        let provider = self.provider.trim().to_ascii_lowercase();
-        let Some(known) = crate::provider::Upstream::from_name(&provider) else {
-            return Err(format!(
-                "unsupported provider `{}`: expected one of {}",
-                self.provider,
-                supported_providers().join(", ")
-            ));
-        };
-        if self.api_key.trim().is_empty() {
-            return Err("`api_key` must not be empty".into());
-        }
-        // A key with surrounding whitespace is almost always a copy-paste
-        // artifact, and it would fail upstream with an opaque 401 that reads
-        // like a wrong key rather than a stray space.
-        if self.api_key != self.api_key.trim() {
-            return Err("`api_key` has leading or trailing whitespace".into());
-        }
-        Ok(known.provider())
-    }
-}
-
-/// Redacting `Debug`, written by hand rather than derived.
-///
-/// A derived `Debug` on a request body is one `tracing` call away from putting
-/// a live provider key in a log file, and request-logging middleware is exactly
-/// the kind of thing that gets added later by someone who has not read this
-/// file.
 impl fmt::Debug for PutLlmCredentialRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PutLlmCredentialRequest")
@@ -127,20 +64,7 @@ impl PutLlmCredentialRequest {
                 supported_providers().join(", ")
             ));
         };
-        let known = known.provider();
-        if self.model.trim().is_empty() {
-            return Err("`model` must not be empty".into());
-        }
-        if self.api_key.trim().is_empty() {
-            return Err("`api_key` must not be empty".into());
-        }
-        // A key with surrounding whitespace is almost always a copy-paste
-        // artifact; it would be sealed verbatim and then fail upstream with an
-        // opaque 401 that looks like a wrong key rather than a stray space.
-        if self.api_key != self.api_key.trim() {
-            return Err("`api_key` has leading or trailing whitespace".into());
-        }
-        Ok(known)
+        Ok(known.provider())
     }
 }
 
@@ -250,32 +174,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_model_and_key() {
-        assert!(req("openai", "", "sk-x").validate().is_err());
-        assert!(req("openai", "m", "").validate().is_err());
-        assert!(req("openai", "m", "   ").validate().is_err());
-    }
-
-    #[test]
-    fn rejects_a_key_with_stray_whitespace() {
-        // Sealed verbatim, this would fail upstream as an opaque 401 that looks
-        // like a wrong key rather than a copy-paste artifact.
-        let err = req("openai", "m", " sk-x\n").validate().unwrap_err();
-        assert!(err.contains("whitespace"), "{err}");
+    fn provider_translation_leaves_model_and_key_for_engine_validation() {
+        for (model, key) in [("", "sk-x"), ("m", ""), ("m", "   "), ("m", " sk-x\n")] {
+            let request = req("openai", model, key);
+            assert_eq!(request.validate().unwrap(), "openai");
+            assert_eq!(request.model, model);
+            assert!(request.api_key == key, "provider key was changed");
+        }
     }
 
     #[test]
     fn no_validation_error_ever_quotes_the_key() {
-        // Error strings are the most likely thing to reach a log.
         let secret = "sk-live-must-never-appear";
-        for r in [
-            req("cohere", "m", secret),
-            req("openai", "", secret),
-            req("openai", "m", &format!(" {secret} ")),
-        ] {
-            let err = r.validate().unwrap_err();
-            assert!(!err.contains(secret), "key leaked into error: {err}");
-        }
+        let err = req("cohere", "m", secret).validate().unwrap_err();
+        assert!(!err.contains(secret), "key leaked into error: {err}");
     }
 
     #[test]
@@ -378,34 +290,6 @@ impl LlmCredentialCheckDto {
                 status: "missing",
                 valid: None,
                 reason: detail,
-                provider,
-            },
-        }
-    }
-
-    /// Project a probe outcome, naming the provider that was asked.
-    #[must_use]
-    pub fn from_check(check: KeyCheck, provider: &str) -> Self {
-        let provider = provider.to_owned();
-        match check {
-            KeyCheck::Valid => Self {
-                status: "valid",
-                valid: Some(true),
-                reason: None,
-                provider,
-            },
-            KeyCheck::Rejected(why) => Self {
-                status: "rejected",
-                valid: Some(false),
-                reason: Some(why),
-                provider,
-            },
-            // `valid` stays absent: the probe learned nothing about the key,
-            // and reporting `false` would read as "the provider rejected it".
-            KeyCheck::Unreachable(why) => Self {
-                status: "unreachable",
-                valid: None,
-                reason: Some(why),
                 provider,
             },
         }

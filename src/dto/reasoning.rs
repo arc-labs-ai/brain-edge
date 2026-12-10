@@ -8,7 +8,6 @@
 // one written below.
 #![allow(missing_docs)]
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     InferenceKind, InferenceStep, ObservationInput, PlanBudget, PlanRequest, PlanResponseFrame,
     PlanState, PlanStatus, PlanStep, PlanStrategy, ReasonRequest, ReasonResponseFrame,
@@ -102,7 +101,7 @@ fn default_branches() -> u32 {
 }
 
 impl PlanBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     pub fn to_request(&self) -> Result<PlanRequest, String> {
         let strategy_hint = match &self.strategy {
             Some(s) => Some(parse_strategy(s)?),
@@ -118,7 +117,7 @@ impl PlanBody {
             },
             strategy_hint,
             session_filter: None,
-            request_id: Some(new_id()),
+
             txn_id: None,
             trace: self.include_trace.unwrap_or(false),
             act_as: None,
@@ -259,7 +258,7 @@ fn default_max_inferences() -> u32 {
 }
 
 impl ReasonBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     pub fn to_request(&self) -> Result<ReasonRequest, String> {
         Ok(ReasonRequest {
             observation: self.observation.observation("observation")?,
@@ -268,7 +267,7 @@ impl ReasonBody {
             session_filter: None,
             max_inferences: self.max_inferences,
             budget_wall_time_ms: self.budget_wall_time_ms,
-            request_id: Some(new_id()),
+
             txn_id: None,
             trace: self.include_trace.unwrap_or(false),
             act_as: None,
@@ -406,7 +405,6 @@ mod reasoning_tests {
         assert_eq!(req.budget.max_wall_time_ms, 2_000);
         assert_eq!(req.budget.max_branches_explored, 16);
         assert!(req.trace, "include_trace must reach the wire request");
-        assert!(req.request_id.is_some());
     }
 
     #[test]
@@ -521,7 +519,6 @@ mod reasoning_tests {
         assert_eq!(req.confidence_threshold.to_bits(), 0.6f32.to_bits());
         assert_eq!(req.max_inferences, 7);
         assert_eq!(req.budget_wall_time_ms, 3_000);
-        assert!(req.request_id.is_some());
 
         assert!(
             ReasonBody {

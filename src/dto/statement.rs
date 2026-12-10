@@ -20,10 +20,8 @@ use brain_db_sdk::wire::types::{
     StatementListRequest, StatementListResponseFrame, StatementObjectWire, StatementRetractRequest,
     StatementRetractResponse, StatementSupersedeRequest, StatementSupersedeResponse,
     StatementTombstoneRequest, StatementTombstoneResponse, StatementValueWire, StatementView,
-    WireUuid,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
@@ -236,46 +234,6 @@ pub struct StatementDetailDto {
     pub tombstoned_at_unix_nanos: u64,
     /// The tombstone reason code (`0` = none).
     pub tombstone_reason: u8,
-
-    // --- resolved display names -------------------------------------------
-    //
-    // The subject and object are entity ids. Returning only the ids made every
-    // consumer re-query each one just to print a label — a second call per id,
-    // on a read it already made. The hosted gateway has resolved these since
-    // the dashboard needed them; a self-hosted edge did not, so the same SDK
-    // field was populated against one and null against the other.
-    /// The subject's display name, when it resolves. `null` when the entity
-    /// is gone, unreadable, or past the resolve cap — a name is a convenience
-    /// on top of the id, never a reason to fail the read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject_name: Option<String>,
-    /// The object's display name, when the object IS an entity and it
-    /// resolves. Always `null` for a value, memory or statement object.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_name: Option<String>,
-}
-
-impl StatementDetailDto {
-    /// The entity ids this statement references, for name resolution.
-    ///
-    /// The subject always; the object only when it is an entity reference —
-    /// a value, a memory or another statement has no entity name to carry.
-    pub fn entity_ids(view: &StatementView) -> impl Iterator<Item = WireUuid> + use<> {
-        let object = match view.object {
-            StatementObjectWire::EntityRef(id) => Some(id),
-            _ => None,
-        };
-        std::iter::once(view.subject).chain(object)
-    }
-
-    /// Fill the display names from a resolved map, leaving unresolved ids
-    /// `null`.
-    pub fn apply_names(&mut self, view: &StatementView, names: &HashMap<WireUuid, String>) {
-        self.subject_name = names.get(&view.subject).cloned();
-        if let StatementObjectWire::EntityRef(id) = view.object {
-            self.object_name = names.get(&id).cloned();
-        }
-    }
 }
 
 impl From<StatementView> for StatementDetailDto {
@@ -301,10 +259,6 @@ impl From<StatementView> for StatementDetailDto {
             schema_version: v.schema_version,
             tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
             tombstone_reason: v.tombstone_reason,
-            // Unresolved here: `From` has only the view, and resolving a name
-            // is an engine call. The handler fills these via `apply_names`.
-            subject_name: None,
-            object_name: None,
         }
     }
 }
@@ -434,32 +388,6 @@ impl ListStatementsResponseDto {
     pub fn from_views(views: Vec<StatementView>, next_cursor: Option<String>) -> Self {
         let statements: Vec<StatementDetailDto> =
             views.into_iter().map(StatementDetailDto::from).collect();
-        let count = statements.len();
-        Self {
-            statements,
-            count,
-            next_cursor,
-        }
-    }
-
-    /// Assemble and fill the resolved display names.
-    ///
-    /// Takes the views rather than mutating afterwards from the DTOs, because
-    /// the DTO renders ids as UUID strings and re-parsing them to look up a
-    /// name would be converting a value back into the thing it came from.
-    pub fn from_views_named(
-        views: Vec<StatementView>,
-        names: &HashMap<WireUuid, String>,
-        next_cursor: Option<String>,
-    ) -> Self {
-        let statements: Vec<StatementDetailDto> = views
-            .iter()
-            .map(|v| {
-                let mut dto = StatementDetailDto::from(v.clone());
-                dto.apply_names(v, names);
-                dto
-            })
-            .collect();
         let count = statements.len();
         Self {
             statements,
@@ -741,7 +669,7 @@ impl CreateStatementBody {
             event_at_unix_nanos: self.event_at_unix_nanos,
             schema_version: self.schema_version,
             session_id: self.session_id,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -770,7 +698,7 @@ impl SupersedeStatementBody {
         Ok(StatementSupersedeRequest {
             old_statement_id: parse_uuid(old_id)?,
             new_statement: self.statement.to_request()?,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -819,7 +747,7 @@ impl StatementRetireQuery {
             statement_id: parse_uuid(id)?,
             reason: self.reason,
             reason_message: self.message.clone().unwrap_or_default(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -833,7 +761,7 @@ impl StatementRetireQuery {
             statement_id: parse_uuid(id)?,
             reason: self.reason,
             reason_message: self.message.clone().unwrap_or_default(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }

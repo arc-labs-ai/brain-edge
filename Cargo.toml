@@ -115,7 +115,6 @@ subtle = "2"
 
 # Upstream HTTP for the BYOK broker. Already in the lock graph via
 # brain-db-sdk, so this adds no new download or TLS stack.
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 
 # Wipes decrypted provider keys on drop so plaintext does not linger in freed
 # memory after a request completes.

@@ -3,7 +3,7 @@
 pub mod extract;
 pub mod handlers;
 pub mod middleware;
-pub mod names;
+pub mod telemetry;
 
 use axum::Router;
 use axum::routing::get;
@@ -126,14 +126,6 @@ fn credential_router() -> Router<EdgeState> {
             axum::routing::put(handlers::llm_credential::put)
                 .get(handlers::llm_credential::get)
                 .delete(handlers::llm_credential::delete),
-        )
-        // Checking a key: `test` probes one the caller supplies without
-        // storing it, `verify` re-probes the one already stored. A key that
-        // worked at registration can be revoked later, and without these the
-        // first sign is an opaque upstream 401 on a write.
-        .route(
-            "/v1/llm-credential/test",
-            post(handlers::llm_credential::test),
         )
         .route(
             "/v1/llm-credential/verify",
@@ -260,6 +252,7 @@ fn data_router() -> Router<EdgeState> {
                 .get(handlers::space::list)
                 .delete(handlers::space::delete),
         )
+        .route("/v1/spaces/{space}/state", get(handlers::space::state))
         // session lifecycle — SESSION_CREATE / SESSION_LIST / SESSION_DELETE
         // (0x0073-0x0075). A session has an id, so create and delete name one.
         .route(

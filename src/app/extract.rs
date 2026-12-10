@@ -212,9 +212,9 @@ mod extract_tests {
         let (status, body) = refuse(r#"{"goal":"x"}"#, Some("application/json")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let v: serde_json::Value = serde_json::from_str(&body).expect("the body IS json");
-        assert_eq!(v["error"]["code"], "bad_request");
+        assert_eq!(v["type"], "bad_request");
         // The caller is told which field, and not which Rust type.
-        let message = v["error"]["message"].as_str().unwrap();
+        let message = v["detail"].as_str().unwrap();
         assert!(message.contains("start"), "names the field: {message}");
         assert!(
             !message.contains("target type"),
@@ -230,10 +230,7 @@ mod extract_tests {
         assert_eq!(syntax, StatusCode::BAD_REQUEST);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("not valid JSON"),
+            v["detail"].as_str().unwrap().contains("not valid JSON"),
             "{body}"
         );
     }
@@ -247,10 +244,7 @@ mod extract_tests {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("application/json"),
+            v["detail"].as_str().unwrap().contains("application/json"),
             "{body}"
         );
     }
@@ -277,7 +271,7 @@ mod extract_tests {
                     .await
                     .unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                Err(v["error"]["message"].as_str().unwrap().to_owned())
+                Err(v["detail"].as_str().unwrap().to_owned())
             }
         }
     }

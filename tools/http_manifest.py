@@ -149,9 +149,9 @@ def parse_routes(text: str) -> list[dict]:
 SIGNATURE = re.compile(
     r"\s*\((?P<args>.*?)\)\s*->\s*Result<\s*"
     r"(?:"
-    r"\(\s*StatusCode\s*,\s*(?:\w+::)*Json<(?:\w+::)*(?P<resp_created>\w+)>\s*\)"
-    r"|Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>"
-    r"|(?:\w+::)*Json<(?:\w+::)*(?P<resp_json>\w+)>"
+    r"\(\s*StatusCode\s*,\s*(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_created>\w+)>\s*\)"
+    r"|(?:\(\s*HeaderMap\s*,\s*)?Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*\)?"
+    r"|(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_json>\w+)>"
     r"|(?P<passthrough>Response)\s*,"
     r")",
     re.S,

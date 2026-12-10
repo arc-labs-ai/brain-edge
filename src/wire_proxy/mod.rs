@@ -10,10 +10,10 @@
 //! a key to an identity, so it stays entirely out of the isolation TCB: isolation
 //! lives 100% in Brain (see `tenancy_industry_scale.md` §11).
 //!
-//! What the edge adds on the path is **metering** and **rate-limiting**, both
+//! What the edge adds on the path is **rate limiting**,
 //! driven off the 32-byte frame header alone (opcode + stream_id). The single
 //! exception is the handshake AUTH frame, whose CBOR payload is parsed **once**
-//! to sniff the credential that keys the rate-limiter and the metering label —
+//! to sniff the credential that keys the rate limiter —
 //! nothing else is ever decoded. Frames (and their stream_ids — client op streams
 //! must stay odd) are forwarded byte-for-byte, so the future
 //! `agent → space / context → session` wire rename is invisible here.
@@ -44,8 +44,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::port::{MeterEvent, MeteringSink, Outcome};
-
 /// Deploy-time configuration for the wire proxy listener.
 #[derive(Clone, Debug)]
 pub struct WireProxyConfig {
@@ -63,7 +61,7 @@ pub struct WireProxyConfig {
 ///
 /// # Errors
 /// Returns the bind error if `wire_listen_addr` can't be bound.
-pub async fn serve(config: WireProxyConfig, meter: Arc<dyn MeteringSink>) -> std::io::Result<()> {
+pub async fn serve(config: WireProxyConfig) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.wire_listen_addr).await?;
     info!(
         addr = %config.wire_listen_addr,
@@ -81,11 +79,10 @@ pub async fn serve(config: WireProxyConfig, meter: Arc<dyn MeteringSink>) -> std
             }
         };
         let config = config.clone();
-        let meter = Arc::clone(&meter);
         let limiters = Arc::clone(&limiters);
         tokio::spawn(async move {
             debug!(%peer, "wire proxy connection opened");
-            handle_conn(sock, config, meter, limiters).await;
+            handle_conn(sock, config, limiters).await;
             debug!(%peer, "wire proxy connection closed");
         });
     }
@@ -96,12 +93,7 @@ pub async fn serve(config: WireProxyConfig, meter: Arc<dyn MeteringSink>) -> std
 /// Opens the 1:1 upstream first (so an unreachable Brain is reported as a wire
 /// ERROR before any splicing), then runs two directional pumps: whichever ends
 /// first (half-close or peer drop) cancels the other.
-async fn handle_conn(
-    customer: TcpStream,
-    config: WireProxyConfig,
-    meter: Arc<dyn MeteringSink>,
-    limiters: Arc<RateLimiters>,
-) {
+async fn handle_conn(customer: TcpStream, config: WireProxyConfig, limiters: Arc<RateLimiters>) {
     let _ = customer.set_nodelay(true);
     let (cust_rd, cust_wr) = customer.into_split();
     // The customer write half is shared: the b→c pump writes Brain's responses,
@@ -134,13 +126,13 @@ async fn handle_conn(
     let (brain_rd, brain_wr) = brain.into_split();
 
     tokio::select! {
-        () = pump_customer_to_brain(cust_rd, brain_wr, Arc::clone(&cust_wr), &meter, &limiters) => {}
+        () = pump_customer_to_brain(cust_rd, brain_wr, Arc::clone(&cust_wr), &limiters) => {}
         () = pump_brain_to_customer(brain_rd, Arc::clone(&cust_wr)) => {}
     }
 }
 
 /// Brain → customer: a pure relay. Every response/event/heartbeat frame is
-/// forwarded verbatim; the proxy neither meters nor inspects this direction.
+/// forwarded verbatim; the proxy does not inspect this direction.
 async fn pump_brain_to_customer(mut brain_rd: OwnedReadHalf, cust_wr: Arc<Mutex<OwnedWriteHalf>>) {
     let mut buf = Vec::new();
     loop {
@@ -157,20 +149,17 @@ async fn pump_brain_to_customer(mut brain_rd: OwnedReadHalf, cust_wr: Arc<Mutex<
     }
 }
 
-/// Customer → Brain: sniff AUTH once, meter + rate-limit op frames off the
+/// Customer → Brain: sniff AUTH once, rate-limit op frames off the
 /// header, then forward every frame unchanged.
 async fn pump_customer_to_brain(
     mut cust_rd: OwnedReadHalf,
     mut brain_wr: OwnedWriteHalf,
     cust_wr: Arc<Mutex<OwnedWriteHalf>>,
-    meter: &Arc<dyn MeteringSink>,
     limiters: &Arc<RateLimiters>,
 ) {
     let mut buf = Vec::new();
-    // The sniffed credential (rate-limit bucket key) and its non-secret metering
-    // label. Set once, when the AUTH frame passes through.
+    // The AUTH credential selects the rate-limit bucket.
     let mut credential: Option<String> = None;
-    let mut label: Option<String> = None;
 
     loop {
         let Ok(frame) = read_frame(&mut cust_rd, &mut buf).await else {
@@ -178,16 +167,15 @@ async fn pump_customer_to_brain(
         };
 
         // Handshake sniff — the ONLY place a payload is decoded, and only the AUTH
-        // frame, to key the rate-limiter + metering label on the customer's own
+        // frame, to key the rate-limiter on the customer's own
         // credential. Every other frame is handled header-only.
         if credential.is_none() && frame.opcode == Opcode::Auth.as_u16() {
             if let Some(token) = sniff_credential(&frame.payload) {
-                label = Some(fingerprint(&token));
                 credential = Some(token);
             }
         }
 
-        // Meter + rate-limit real ops only; handshake/keepalive frames pass
+        // Rate-limit real ops only; handshake/keepalive frames pass
         // through untouched and uncounted.
         if !is_control_frame(frame.opcode) {
             if let Some(cred) = &credential {
@@ -206,13 +194,9 @@ async fn pump_customer_to_brain(
                             return;
                         }
                     }
-                    record(meter, label.as_deref(), frame.opcode, Outcome::Err);
                     continue;
                 }
             }
-            // Opaque proxy: we can't cheaply correlate the eventual per-stream
-            // response, so this meters admission, not success.
-            record(meter, label.as_deref(), frame.opcode, Outcome::Ok);
         }
 
         // Forward byte-for-byte (stream_id and payload untouched). Frame::encode
@@ -221,23 +205,6 @@ async fn pump_customer_to_brain(
             return;
         }
     }
-}
-
-/// Record one metered op via the injected sink.
-fn record(meter: &Arc<dyn MeteringSink>, tenant: Option<&str>, opcode: u16, outcome: Outcome) {
-    meter.record(&MeterEvent {
-        tenant,
-        // The proxy forwards the customer's own credential, so the connection
-        // *is* the tenant and there is no delegated identity to report.
-        act_as: None,
-        op: op_name(opcode),
-        outcome,
-        // Frames are spliced without pairing request to response, so there is
-        // no round trip to measure here.
-        latency: None,
-        recall: None,
-        trace: None,
-    });
 }
 
 /// Parse the AUTH payload — the single sanctioned payload decode — to recover the
@@ -251,15 +218,6 @@ fn sniff_credential(payload: &[u8]) -> Option<String> {
         AuthCredentials::Token(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
         AuthCredentials::Mtls(claim) => Some(claim.asserted_subject),
     }
-}
-
-/// A stable, non-secret label for a credential, so the raw Brain key never lands
-/// in metering records or logs. Not a security primitive — just a de-identifier.
-fn fingerprint(credential: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    credential.hash(&mut h);
-    format!("cred-{:016x}", h.finish())
 }
 
 /// Build a terminal (EOS) wire ERROR frame on `stream_id`.
@@ -279,38 +237,14 @@ fn error_frame(
     Frame::new(Opcode::Error.as_u16(), FLAG_EOS, stream_id, payload)
 }
 
-/// Handshake and keepalive frames the proxy neither meters nor rate-limits.
+/// Handshake and keepalive frames bypass operation rate limits.
 fn is_control_frame(opcode: u16) -> bool {
     opcode == Opcode::Hello.as_u16()
         || opcode == Opcode::Auth.as_u16()
         || opcode == Opcode::Bye.as_u16()
         || opcode == Opcode::Ping.as_u16()
         || opcode == Opcode::ClientPong.as_u16()
-}
-
-/// A coarse verb name for a request opcode, for the metering label. Unknown
-/// opcodes (including any future addition) fall back to `"op"` — the proxy never
-/// needs to know the full verb set to forward a frame.
-fn op_name(opcode: u16) -> &'static str {
-    match opcode {
-        o if o == Opcode::EncodeReq.as_u16() => "encode",
-        o if o == Opcode::EncodeVectorDirectReq.as_u16() => "encode_vector",
-        o if o == Opcode::RecallReq.as_u16() => "recall",
-        o if o == Opcode::PlanReq.as_u16() => "plan",
-        o if o == Opcode::ReasonReq.as_u16() => "reason",
-        o if o == Opcode::ForgetReq.as_u16() => "forget",
-        o if o == Opcode::LinkReq.as_u16() => "link",
-        o if o == Opcode::UnlinkReq.as_u16() => "unlink",
-        o if o == Opcode::MemoryListReq.as_u16() => "memory_list",
-        o if o == Opcode::MemoryInspectReq.as_u16() => "memory_inspect",
-        o if o == Opcode::SubscribeReq.as_u16() => "subscribe",
-        o if o == Opcode::UnsubscribeReq.as_u16() => "unsubscribe",
-        o if o == Opcode::TxnBegin.as_u16() => "txn_begin",
-        o if o == Opcode::TxnCommit.as_u16() => "txn_commit",
-        o if o == Opcode::TxnAbort.as_u16() => "txn_abort",
-        o if o == Opcode::GetCapabilitiesReq.as_u16() => "get_capabilities",
-        _ => "op",
-    }
+        || opcode == Opcode::CancelStream.as_u16()
 }
 
 #[cfg(test)]
@@ -348,16 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_stable_and_hides_the_raw_key() {
-        let a = fingerprint("super-secret");
-        let b = fingerprint("super-secret");
-        assert_eq!(a, b, "same credential → same label");
-        assert!(!a.contains("super-secret"), "raw key is never exposed");
-        assert_ne!(fingerprint("other"), a);
-    }
-
-    #[test]
-    fn control_frames_are_not_metered() {
+    fn control_frames_bypass_rate_limits() {
         for op in [
             Opcode::Hello,
             Opcode::Auth,
@@ -369,13 +294,6 @@ mod tests {
         }
         assert!(!is_control_frame(Opcode::EncodeReq.as_u16()));
         assert!(!is_control_frame(Opcode::RecallReq.as_u16()));
-    }
-
-    #[test]
-    fn op_names_cover_the_common_verbs_and_default() {
-        assert_eq!(op_name(Opcode::EncodeReq.as_u16()), "encode");
-        assert_eq!(op_name(Opcode::RecallReq.as_u16()), "recall");
-        assert_eq!(op_name(0xFFFF), "op");
     }
 
     #[test]

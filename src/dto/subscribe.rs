@@ -15,8 +15,8 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EdgeEventPayload, EventType, GraphEventPayload, MemoryKindWire, StageKind, StageOutcome,
-    StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
+    EdgeEventPayload, EventType, GraphEventPayload, StageKind, StageOutcome, StagePayload,
+    SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,6 @@ use super::{parse_memory_id, uuid_string};
 /// Default inflight budget when the caller does not say. Bounds how far ahead
 /// Brain may run of a slow reader.
 const DEFAULT_MAX_INFLIGHT: u32 = 256;
-/// Ceiling on that budget.
-const MAX_MAX_INFLIGHT: u32 = 4096;
 
 /// `GET /v1/subscribe` query.
 ///
@@ -56,20 +54,7 @@ pub struct SubscribeQuery {
     pub max_inflight: Option<u32>,
 }
 
-/// Parse a comma-separated list, skipping empty items.
-fn csv<T, F>(raw: Option<&String>, parse: F) -> Result<Option<Vec<T>>, String>
-where
-    F: Fn(&str) -> Result<T, String>,
-{
-    let Some(raw) = raw else { return Ok(None) };
-    let items = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(if items.is_empty() { None } else { Some(items) })
-}
+use super::{csv, memory_kind};
 
 impl SubscribeQuery {
     /// Build the wire request. `resume_from` is the `Last-Event-ID` value when
@@ -89,14 +74,7 @@ impl SubscribeQuery {
         // Accepts the kind byte or its name, since the rest of the contract
         // carries `kind` as a byte while a hand-written URL reads better with
         // the word.
-        let kinds = csv(self.kinds.as_ref(), |s| {
-            match s.to_ascii_lowercase().as_str() {
-                "0" | "episodic" => Ok(MemoryKindWire::Episodic),
-                "1" | "semantic" => Ok(MemoryKindWire::Semantic),
-                "2" | "consolidated" => Ok(MemoryKindWire::Consolidated),
-                _ => Err(format!("`{s}` is not a memory kind")),
-            }
-        })?;
+        let kinds = csv(self.kinds.as_ref(), memory_kind)?;
         let memory_ids = csv(self.memories.as_ref(), parse_memory_id)?;
 
         Ok(SubscribeRequest {
@@ -121,10 +99,7 @@ impl SubscribeQuery {
             // reconnect, where the original `?from_lsn=` is still in the URL
             // and would rewind the feed to where it started.
             from_lsn: resume_from.or(self.from_lsn),
-            max_inflight: self
-                .max_inflight
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_MAX_INFLIGHT, |n| n.min(MAX_MAX_INFLIGHT)),
+            max_inflight: self.max_inflight.unwrap_or(DEFAULT_MAX_INFLIGHT),
             act_as: None,
         })
     }
@@ -477,7 +452,9 @@ pub struct SubscriptionClosedDto {
 #[cfg(test)]
 mod subscribe_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{EntityCreatedEvent, StageAuditStatus, StageExtractorPayload};
+    use brain_db_sdk::wire::types::{
+        EntityCreatedEvent, MemoryKindWire, StageAuditStatus, StageExtractorPayload,
+    };
 
     fn query() -> SubscribeQuery {
         SubscribeQuery::default()
@@ -545,7 +522,7 @@ mod subscribe_tests {
     }
 
     #[test]
-    fn inflight_defaults_and_clamps() {
+    fn inflight_defaults_and_forwards() {
         assert_eq!(
             query().to_request([7u8; 16], None).unwrap().max_inflight,
             DEFAULT_MAX_INFLIGHT
@@ -558,7 +535,7 @@ mod subscribe_tests {
             .to_request([7u8; 16], None)
             .unwrap()
             .max_inflight,
-            MAX_MAX_INFLIGHT
+            1_000_000
         );
     }
 

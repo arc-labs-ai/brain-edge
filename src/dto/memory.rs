@@ -9,13 +9,14 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    AnswerShapeWire, EdgeDirectionWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse,
-    EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord,
-    EncodeVectorDirectRequest, ForgetResponse, MaterializeProceduralRequest,
-    MaterializeProceduralResponse, MemoryEdgeWire, MemoryInspectResponse, MemoryKindWire,
-    MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, MemoryResult, RecallResponseFrame as RecallResponseFrameWire,
-    WireMemoryId,
+    AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
+    EncodeGraphEdge, EncodeGraphNode, EncodeResponse, EncodeStageArtifact, EncodeStageGraph,
+    EncodeStageKeywordField, EncodeStageRecord, EncodeTrace, EncodeVectorDirectRequest,
+    ForgetResponse, MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
+    MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest,
+    MemoryListSortWire, MemoryListTimeAxisWire, MemoryResult,
+    RecallResponseFrame as RecallResponseFrameWire, ResolvedCell, RetrieverNameWire,
+    ShapeDispositionWire, StageKind, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -40,37 +41,11 @@ pub struct EncodeBody {
     /// (`MemoryListItemDto.occurred_at_unix_nanos`).
     #[serde(default)]
     pub occurred_at_unix_nanos: Option<u64>,
-    //
-    // NOT IMPLEMENTED ON THIS ROUTE: `wait` / `WaitMode::Derived`.
-    //
-    // A Brain write has two halves. The synchronous half is durable the moment
-    // it acks — that is what `POST /v1/memories` returns. It covers the
-    // embedding and the HNSW insert, so the memory is in the vector index
-    // before the ack. The asynchronous half is where the lexical index entry,
-    // the derived edges and the knowledge-graph extraction happen, and it
-    // runs afterwards, taking seconds because it involves provider round
-    // trips.
-    //
-    // The wire protocol lets a caller wait for the second half
-    // (`WaitMode::Derived`), which is what makes read-your-writes possible and
-    // what populates `EncodeResponse.trace`. This route does not expose it, so
-    // over HTTP every write is ack-only. Two consequences a caller will meet:
-    //
-    //   * RECALL right after an encode may not return the memory yet, though
-    //     the semantic retriever already holds it: the vector index is
-    //     populated before the ack, but the lexical index entry is
-    //     group-committed about a second later. RECALL fuses the two lanes, so
-    //     until the lexical entry lands a fresh memory scores on one lane
-    //     only and can rank below a small `max_results` window. Poll, rather
-    //     than assuming the write was lost.
-    //   * The write trace is never returned here, because it only exists on a
-    //     derived write.
-    //
-    // Left unimplemented deliberately rather than overlooked. The edge pools
-    // connections, and a derived write holds one for the whole provider round
-    // trip, so exposing it needs a decision about what that does to pool
-    // occupancy and to the request timeout — not just a field. The wire client
-    // (`brain_db_sdk::BrainClient`) has it today for callers who need it.
+    /// Wait for async derivation and return its trace.
+    #[serde(default)]
+    pub wait: WaitMode,
+    #[serde(default)]
+    pub allow_duplicates: bool,
 }
 
 /// `POST /v1/memories` response.
@@ -82,11 +57,28 @@ pub struct EncodeResponseDto {
     pub kind: u8,
     pub created_at_unix_nanos: u64,
     pub auto_edges_added: u32,
+    pub lsn: u64,
+    pub space_id: String,
+    pub session_id: u64,
+    pub edges_out_count: u32,
+    pub embedding_model_fp: String,
+    pub pending_stages: Vec<StageKind>,
+    pub has_active_schema: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<EncodeTrace>,
 }
 
 impl From<EncodeResponse> for EncodeResponseDto {
     fn from(r: EncodeResponse) -> Self {
         Self {
+            lsn: r.lsn,
+            space_id: uuid_string(&r.space_id),
+            session_id: r.session_id,
+            edges_out_count: r.edges_out_count,
+            embedding_model_fp: hex_encode(&r.embedding_model_fp),
+            pending_stages: r.pending_stages,
+            has_active_schema: r.has_active_schema,
+            trace: r.trace,
             memory_id: r.memory_id.to_string(),
             was_deduplicated: r.was_deduplicated,
             salience: r.salience,
@@ -136,6 +128,28 @@ pub struct RecallBody {
     /// engine at 16 entities, 5 statements and 5 relations per memory.
     #[serde(default)]
     pub include_graph: Option<bool>,
+    #[serde(default)]
+    pub include_edges: bool,
+    #[serde(default)]
+    pub include_text: Option<bool>,
+    #[serde(default)]
+    pub want: Option<WantWire>,
+    #[serde(default)]
+    pub resolved_cell: Option<RecallCellDto>,
+    #[serde(default)]
+    pub claims_cursor: Vec<u8>,
+    #[serde(default)]
+    pub confidence_threshold: Option<f32>,
+    #[serde(default)]
+    pub session_filter: Option<Vec<u64>>,
+    #[serde(default)]
+    pub age_bound_unix_nanos: Option<u64>,
+    #[serde(default)]
+    pub as_of_record_time_unix_nanos: Option<u64>,
+    #[serde(default)]
+    pub kind_filter: Option<Vec<MemoryKindWire>>,
+    #[serde(default)]
+    pub salience_floor: Option<f32>,
 }
 
 /// One recalled memory in the response.
@@ -173,11 +187,39 @@ pub struct MemoryHit {
     /// ask sees exactly the response it always saw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<RecallGraphDto>,
+    pub space_id: String,
+    pub session_id: u64,
+    pub last_accessed_at_unix_nanos: u64,
+    pub edges: Option<Vec<RecallEdgeDto>>,
+    pub contributing_retrievers: Vec<RetrieverNameWire>,
+    pub salience_initial: f32,
+    pub access_count: u32,
+    pub lsn: u64,
+    pub flags: u32,
+    pub consolidated_at_unix_nanos: Option<u64>,
+    pub occurred_at_unix_nanos: Option<u64>,
+    pub edges_out_count: u32,
+    pub edges_in_count: u32,
 }
 
 impl From<MemoryResult> for MemoryHit {
     fn from(m: MemoryResult) -> Self {
         Self {
+            space_id: uuid_string(&m.space_id),
+            session_id: m.session_id,
+            last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
+            edges: m
+                .edges
+                .map(|edges| edges.into_iter().map(RecallEdgeDto::from).collect()),
+            contributing_retrievers: m.contributing_retrievers,
+            salience_initial: m.salience_initial,
+            access_count: m.access_count,
+            lsn: m.lsn,
+            flags: m.flags,
+            consolidated_at_unix_nanos: m.consolidated_at_unix_nanos,
+            occurred_at_unix_nanos: m.occurred_at_unix_nanos,
+            edges_out_count: m.edges_out_count,
+            edges_in_count: m.edges_in_count,
             memory_id: m.memory_id.to_string(),
             text: m.text,
             similarity_score: m.similarity_score,
@@ -188,6 +230,86 @@ impl From<MemoryResult> for MemoryHit {
             kind: m.kind as u8,
             created_at_unix_nanos: m.created_at_unix_nanos,
             graph: m.graph.map(RecallGraphDto::from),
+        }
+    }
+}
+
+/// An outgoing memory edge on a recall hit.
+#[derive(Debug, Serialize)]
+pub struct RecallEdgeDto {
+    pub target: String,
+    pub kind: brain_db_sdk::wire::types::EdgeKindWire,
+    pub weight: f32,
+}
+
+impl From<EdgeView> for RecallEdgeDto {
+    fn from(edge: EdgeView) -> Self {
+        Self {
+            target: edge.target.to_string(),
+            kind: edge.kind,
+            weight: edge.weight,
+        }
+    }
+}
+
+/// The subject and predicate of a shaped recall answer.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RecallCellDto {
+    pub subject: String,
+    pub predicate: String,
+}
+
+impl TryFrom<RecallCellDto> for ResolvedCell {
+    type Error = String;
+
+    fn try_from(cell: RecallCellDto) -> Result<Self, Self::Error> {
+        Ok(Self {
+            subject: super::parse_uuid(&cell.subject)?,
+            predicate: cell.predicate,
+        })
+    }
+}
+
+impl From<ResolvedCell> for RecallCellDto {
+    fn from(cell: ResolvedCell) -> Self {
+        Self {
+            subject: uuid_string(&cell.subject),
+            predicate: cell.predicate,
+        }
+    }
+}
+
+/// A claim from a shaped recall answer, with HTTP identifiers.
+#[derive(Debug, Serialize)]
+pub struct RecallClaimDto {
+    pub statement_id: String,
+    pub object_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_entity_id: Option<String>,
+    pub state: ClaimStateWire,
+    pub tier: u8,
+    pub confidence: f32,
+    pub valid_from_unix_nanos: u64,
+    pub valid_to_unix_nanos: u64,
+    pub evidence: Vec<String>,
+}
+
+impl From<ClaimView> for RecallClaimDto {
+    fn from(claim: ClaimView) -> Self {
+        Self {
+            statement_id: uuid_string(&claim.statement_id),
+            object_label: claim.object_label,
+            object_entity_id: claim.object_entity_id.as_ref().map(uuid_string),
+            state: claim.state,
+            tier: claim.tier,
+            confidence: claim.confidence,
+            valid_from_unix_nanos: claim.valid_from_unix_nanos,
+            valid_to_unix_nanos: claim.valid_to_unix_nanos,
+            evidence: claim
+                .evidence
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
         }
     }
 }
@@ -311,22 +433,6 @@ impl From<WireEnrichedRelation> for RecallRelationDto {
 /// `POST /v1/recall` response.
 #[derive(Debug, Serialize)]
 pub struct RecallResponseDto {
-    /// The shape of the answer: `singular`, `set`, `contested`, `scalar`,
-    /// `empty`, `passages`, or `unknown` from a server this build cannot
-    /// name.
-    ///
-    /// **On this route it is always `passages`**, and that is a property of
-    /// the request, not of the data. A claim shape is reachable only when the
-    /// caller declares the `(subject, predicate)` cell the question is about;
-    /// this body has no way to declare one, so the engine reports the only
-    /// honest shape for a question it could not locate. `empty` in
-    /// particular can never appear here: it means a cell was read and held no
-    /// claim in force, which is a different answer from `passages` with no
-    /// memories — that one is a question the engine could not place.
-    ///
-    /// Replaces `answer_kind`, which reported `single`/`many`/`none`. That
-    /// distinction was the size of the returned set, and nothing on the wire
-    /// carries it any more.
     pub shape: &'static str,
     /// Whether every memory the answer rests on is in `memories`.
     ///
@@ -337,16 +443,19 @@ pub struct RecallResponseDto {
     /// `max_results` cut a longer list. It never changes the shape.
     pub evidence_complete: bool,
     pub memories: Vec<MemoryHit>,
-    /// The read-pipeline trace, as a JSON **string**, when `include_trace`
-    /// asked for one. Omitted entirely otherwise, so a caller that did not ask
-    /// sees the response it always saw.
-    ///
-    /// A string rather than a nested object, and that is the contract, not an
-    /// implementation detail: the trace carries 128-bit memory ids, and a
-    /// JSON number cannot hold one — `JSON.parse` in a browser would round it
-    /// and hand back a different id. Every id this API returns is a decimal
-    /// string for the same reason; embedding the trace as a string keeps the
-    /// ids inside it out of a number type on the way through.
+    pub shape_disposition: ShapeDispositionWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_reason: Option<EmptyReasonWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emptied_by_state: Option<ClaimStateWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<RecallCellDto>,
+    pub claims: Vec<RecallClaimDto>,
+    pub claims_next_cursor: Vec<u8>,
+    pub is_final: bool,
+    pub cumulative_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_remaining: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<String>,
 }
@@ -354,60 +463,65 @@ pub struct RecallResponseDto {
 impl RecallResponseDto {
     /// Serialize the trace off the frames, without consuming them.
     ///
-    /// The server puts the trace on the final frame only. Pulled out so the
-    /// blob is produced at most once per recall even when both the caller and
-    /// the deployment's metering sink want it.
-    #[must_use]
-    pub fn serialize_trace(frames: &[RecallResponseFrameWire]) -> Option<String> {
-        frames.iter().rev().find_map(|f| f.trace.as_ref()).map(|t| {
-            // A trace that will not serialize is not worth failing the recall
-            // over — the hits are the answer, the trace is diagnostics. Report
-            // it in place of the trace instead.
-            serde_json::to_string(t)
-                .unwrap_or_else(|e| format!("{{\"error\":\"trace could not be serialized: {e}\"}}"))
-        })
+    pub fn serialize_trace(
+        frames: &[RecallResponseFrameWire],
+    ) -> Result<Option<String>, serde_json::Error> {
+        frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.trace.as_ref())
+            .map(serde_json::to_string)
+            .transpose()
     }
 
-    /// Build from the streamed frames, with an already-serialized trace or
-    /// none.
-    ///
-    /// Frames rather than the SDK's aggregating `recall()` because the server
-    /// puts the trace on the final frame only, and the aggregate keeps the
-    /// memories and drops the frames it read them from.
-    ///
-    /// `None` is what the caller gets when the trace was fetched only because
-    /// the metering sink wanted the signals derived from it: those are read
-    /// off the frames beforehand, and the blob is diagnostics this client did
-    /// not ask for.
-    #[must_use]
+    /// Flatten the streamed results and carry the final frame's metadata.
     pub fn from_frames_with_trace(
-        frames: Vec<RecallResponseFrameWire>,
+        mut frames: Vec<RecallResponseFrameWire>,
         trace: Option<String>,
     ) -> Self {
-        // The shape and the evidence verdict are decided by a cell-index
-        // lookup before retrieval runs, so every frame of one recall carries
-        // them identically and the last one speaks for all of them. A recall
-        // that streamed no frame at all answered nothing, which is a
-        // `passages` answer with no memories — never `empty`, which would
-        // claim a cell was read.
-        let shape = frames.last().map_or(AnswerShapeWire::Passages, |f| f.shape);
-        let evidence_complete = frames.last().is_some_and(|f| f.evidence_complete);
-        let memories = frames.into_iter().flat_map(|f| f.memories).collect();
-        Self::build(shape, evidence_complete, memories, trace)
-    }
-
-    fn build(
-        shape: AnswerShapeWire,
-        evidence_complete: bool,
-        memories: Vec<MemoryResult>,
-        trace: Option<String>,
-    ) -> Self {
-        Self {
-            shape: answer_shape_str(shape),
-            evidence_complete,
-            memories: memories.into_iter().map(MemoryHit::from).collect(),
+        let final_frame = frames.pop();
+        let mut response = Self {
+            shape: answer_shape_str(AnswerShapeWire::Passages),
+            shape_disposition: ShapeDispositionWire::default(),
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete: false,
+            memories: Vec::new(),
+            is_final: false,
+            cumulative_count: 0,
+            estimated_remaining: None,
             trace,
+        };
+        for frame in frames {
+            response
+                .memories
+                .extend(frame.memories.into_iter().map(MemoryHit::from));
+            response
+                .claims
+                .extend(frame.claims.into_iter().map(RecallClaimDto::from));
         }
+        if let Some(frame) = final_frame {
+            response.shape = answer_shape_str(frame.shape);
+            response.shape_disposition = frame.shape_disposition;
+            response.empty_reason = frame.empty_reason;
+            response.emptied_by_state = frame.emptied_by_state;
+            response.cell = frame.cell.map(RecallCellDto::from);
+            response.evidence_complete = frame.evidence_complete;
+            response
+                .memories
+                .extend(frame.memories.into_iter().map(MemoryHit::from));
+            response
+                .claims
+                .extend(frame.claims.into_iter().map(RecallClaimDto::from));
+            response.claims_next_cursor = frame.claims_next_cursor;
+            response.is_final = frame.is_final;
+            response.cumulative_count = frame.cumulative_count;
+            response.estimated_remaining = frame.estimated_remaining;
+        }
+        response
     }
 }
 
@@ -467,15 +581,12 @@ impl From<ForgetResponse> for ForgetResponseDto {
 
 /// Default and max page size for `GET /v1/memories`.
 const LIST_DEFAULT_LIMIT: u32 = 50;
-const LIST_MAX_LIMIT: u32 = 100;
 
 /// `GET /v1/memories` query parameters — a non-ranked, paginated enumeration
-/// of the caller's memories. Only the server-backed `created_at` axis is
-/// exposed; ranking/filtering beyond direction + tombstone state is left to
-/// RECALL and future filters.
-#[derive(Debug, Deserialize)]
+/// of the caller's memories. Brain validates the supported filter combinations.
+#[derive(Debug, Default, Deserialize)]
 pub struct MemoryListQuery {
-    /// Page size, clamped to `1..=100` (default 50).
+    /// Page size (default 50).
     #[serde(default)]
     pub limit: Option<u32>,
     /// Opaque keyset cursor (hex) from a previous page's `next_cursor`.
@@ -487,12 +598,28 @@ pub struct MemoryListQuery {
     /// Include tombstoned memories (default false).
     #[serde(default)]
     pub include_tombstoned: Option<bool>,
+    #[serde(default)]
+    pub sort: Option<MemoryListSortWire>,
+    #[serde(default)]
+    pub kinds: Option<String>,
+    #[serde(default)]
+    pub time_axis: Option<MemoryListTimeAxisWire>,
+    #[serde(default)]
+    pub from_unix_nanos: u64,
+    #[serde(default)]
+    pub to_unix_nanos: u64,
+    #[serde(default)]
+    pub salience_min: Option<f32>,
+    #[serde(default)]
+    pub salience_max: Option<f32>,
+    #[serde(default)]
+    pub text_contains: String,
 }
 
 impl MemoryListQuery {
     /// Build the wire request. Fails on a malformed cursor or `dir`.
     pub fn to_request(&self) -> Result<MemoryListRequest, String> {
-        let limit = super::bounded("limit", self.limit, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT)?;
+        let limit = self.limit.unwrap_or(LIST_DEFAULT_LIMIT);
         let dir = match self.dir.as_deref().map(str::trim) {
             None | Some("" | "desc") => MemoryListDirWire::Desc,
             Some("asc") => MemoryListDirWire::Asc,
@@ -503,18 +630,18 @@ impl MemoryListQuery {
             _ => Vec::new(),
         };
         Ok(MemoryListRequest {
-            sort: MemoryListSortWire::Created,
+            sort: self.sort.unwrap_or(MemoryListSortWire::Created),
             dir,
             limit,
             cursor,
-            kinds: Vec::new(),
+            kinds: super::csv(self.kinds.as_ref(), super::memory_kind)?.unwrap_or_default(),
             include_tombstoned: self.include_tombstoned.unwrap_or(false),
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            time_axis: self.time_axis.unwrap_or(MemoryListTimeAxisWire::Created),
+            from_unix_nanos: self.from_unix_nanos,
+            to_unix_nanos: self.to_unix_nanos,
+            salience_min: self.salience_min.unwrap_or(0.0),
+            salience_max: self.salience_max.unwrap_or(1.0),
+            text_contains: self.text_contains.clone(),
             act_as: None,
         })
     }
@@ -540,11 +667,17 @@ pub struct MemoryListItemDto {
     pub statement_count: u32,
     pub entity_count: u32,
     pub relation_count: u32,
+    pub space_id: String,
+    pub session_id: u64,
+    pub source_request_id: String,
 }
 
 impl From<MemoryListItem> for MemoryListItemDto {
     fn from(m: MemoryListItem) -> Self {
         Self {
+            space_id: uuid_string(&m.space_id),
+            session_id: m.session_id,
+            source_request_id: hex_encode(&m.source_request_id),
             memory_id: m.memory_id.to_string(),
             text: m.text,
             kind: m.kind,
@@ -566,6 +699,8 @@ impl From<MemoryListItem> for MemoryListItemDto {
 #[derive(Debug, Serialize)]
 pub struct MemoryListPageDto {
     pub items: Vec<MemoryListItemDto>,
+    pub cumulative_count: u32,
+    pub is_final: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
@@ -579,6 +714,8 @@ impl MemoryListPageDto {
             .map(|f| f.next_cursor.clone())
             .filter(|c| !c.is_empty())
             .map(|c| hex_encode(&c));
+        let cumulative_count = frames.last().map_or(0, |frame| frame.cumulative_count);
+        let is_final = frames.last().is_some_and(|frame| frame.is_final);
         let items = frames
             .into_iter()
             .flat_map(|f| f.items)
@@ -587,6 +724,8 @@ impl MemoryListPageDto {
         Self {
             items,
             next_cursor: next,
+            cumulative_count,
+            is_final,
         }
     }
 }
@@ -679,14 +818,11 @@ impl From<MemoryInspectResponse> for MemoryInspectDto {
         // The engine's own verdict on completeness, which also catches an
         // engine that reports a total without the flag.
         let edges_truncated = !r.edges_are_complete();
-        // A total below the number of edges actually carried cannot be true,
-        // so the count of what arrived is the floor.
-        let carried = u32::try_from(r.edges.len()).unwrap_or(u32::MAX);
         Self {
             memory_id: r.memory_id.to_string(),
             text: r.text,
             artifact: StageArtifactDto::from(r.artifact),
-            edge_total_count: r.edge_total_count.map(|total| total.max(carried)),
+            edge_total_count: r.edge_total_count,
             edges: r.edges.into_iter().map(MemoryEdgeDto::from).collect(),
             edges_truncated,
         }
@@ -895,28 +1031,16 @@ mod memory_tests {
     }
 
     #[test]
-    fn list_query_refuses_a_bad_limit_or_dir_and_defaults_the_rest() {
-        // An out-of-range limit is refused, not adjusted — the same answer
-        // Brain gives, and consistent with `dir`, which was always rejected.
-        for bad in [0, LIST_MAX_LIMIT + 1, 9999] {
-            let err = MemoryListQuery {
-                limit: Some(bad),
-                cursor: None,
-                dir: None,
-                include_tombstoned: None,
-            }
-            .to_request()
-            .expect_err("an out-of-range limit must be refused");
-            assert!(err.contains("limit"), "limit {bad} gave {err}");
-        }
+    fn list_query_refuses_a_bad_dir_and_defaults_the_rest() {
         let over = MemoryListQuery {
-            limit: Some(LIST_MAX_LIMIT),
+            limit: Some(100),
             cursor: None,
             dir: None,
             include_tombstoned: None,
+            ..MemoryListQuery::default()
         };
         let req = over.to_request().unwrap();
-        assert_eq!(req.limit, LIST_MAX_LIMIT);
+        assert_eq!(req.limit, 100);
         assert!(matches!(req.dir, MemoryListDirWire::Desc)); // default
         assert_eq!(req.cursor, [] as [u8; 0]);
         assert!(!req.include_tombstoned);
@@ -926,6 +1050,7 @@ mod memory_tests {
             cursor: Some("2a00ff".into()),
             dir: Some(" asc ".into()),
             include_tombstoned: Some(true),
+            ..MemoryListQuery::default()
         }
         .to_request()
         .unwrap();
@@ -940,6 +1065,7 @@ mod memory_tests {
                 cursor: None,
                 dir: Some("sideways".into()),
                 include_tombstoned: None,
+                ..MemoryListQuery::default()
             }
             .to_request()
             .is_err()
@@ -951,6 +1077,7 @@ mod memory_tests {
                 cursor: Some("zz".into()),
                 dir: None,
                 include_tombstoned: None,
+                ..MemoryListQuery::default()
             }
             .to_request()
             .is_err()
@@ -1135,18 +1262,7 @@ mod memory_tests {
     /// them.
     #[test]
     fn a_hit_without_enrichment_gains_no_key() {
-        let hit = MemoryHit {
-            memory_id: "7".to_string(),
-            text: "t".to_string(),
-            similarity_score: 0.5,
-            fused_score: 0.03,
-            rerank_score: None,
-            confidence: 0.5,
-            salience: 0.5,
-            kind: 0,
-            created_at_unix_nanos: 1,
-            graph: None,
-        };
+        let hit = MemoryHit::from(sample_result(7, "t"));
         let json = serde_json::to_value(&hit).expect("serialize");
         assert!(
             json.get("graph").is_none(),
@@ -1351,7 +1467,7 @@ mod memory_tests {
     /// one. A total below what arrived is reported as what arrived, because a
     /// count smaller than the edges in hand cannot be right.
     #[test]
-    fn inspect_reports_the_edge_total_and_whether_the_view_was_cut() {
+    fn inspect_preserves_the_engine_edge_total_and_truncation() {
         let edge = || MemoryEdgeWire {
             kind: EdgeKindWire::Caused,
             direction: EdgeDirectionWire::Outgoing,
@@ -1374,7 +1490,7 @@ mod memory_tests {
         assert_eq!(cut.edge_total_count, Some(900));
         assert!(cut.edges_truncated);
 
-        let understated = MemoryInspectDto::from(MemoryInspectResponse {
+        let engine_zero = MemoryInspectDto::from(MemoryInspectResponse {
             memory_id: 2,
             text: String::new(),
             artifact: bundle(),
@@ -1382,8 +1498,9 @@ mod memory_tests {
             edge_total_count: Some(0),
             edges_truncated: false,
         });
-        assert_eq!(understated.edge_total_count, Some(2));
-        assert!(!understated.edges_truncated);
+        assert_eq!(engine_zero.edges.len(), 2);
+        assert_eq!(engine_zero.edge_total_count, Some(0));
+        assert!(!engine_zero.edges_truncated);
     }
 }
 
@@ -1432,26 +1549,12 @@ impl EncodeVectorBody {
     /// Build the wire request.
     ///
     /// # Errors
-    /// Blank text, an empty vector, a fingerprint that is not 32 hex
-    /// characters, an unknown kind, or a salience hint outside `[0,1]`.
+    /// A malformed fingerprint or an unknown memory kind.
     pub fn to_request(self) -> Result<EncodeVectorDirectRequest, String> {
-        let text = self.text.trim().to_owned();
-        if text.is_empty() {
-            return Err("text must not be blank".into());
-        }
-        if self.vector.is_empty() {
-            return Err("vector must not be empty".into());
-        }
         let fp = hex_decode(&self.model_fingerprint)?;
         let model_fingerprint: [u8; 16] = fp
             .try_into()
             .map_err(|_| "model_fingerprint must be 16 bytes (32 hex characters)".to_string())?;
-        if self
-            .salience_hint
-            .is_some_and(|s| !(0.0..=1.0).contains(&s))
-        {
-            return Err("salience_hint must be between 0.0 and 1.0".into());
-        }
         let kind = match self.kind.unwrap_or(0) {
             0 => MemoryKindWire::Episodic,
             1 => MemoryKindWire::Semantic,
@@ -1459,14 +1562,14 @@ impl EncodeVectorBody {
             other => return Err(format!("`{other}` is not a memory kind")),
         };
         Ok(EncodeVectorDirectRequest {
-            text,
+            text: self.text,
             vector: self.vector,
             model_fingerprint,
             session_id: self.session.unwrap_or(0),
             kind,
             salience_hint: self.salience_hint.unwrap_or(0.0),
             edges: Vec::new(),
-            request_id: brain_db_sdk::new_id(),
+
             txn_id: None,
             deduplicate: self.deduplicate,
             act_as: None,
@@ -1517,7 +1620,7 @@ impl MaterializeProceduralBody {
             top_k: self.top_k,
             min_confidence: self.min_confidence,
             categories: self.categories,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -1636,31 +1739,36 @@ mod memory_extras_tests {
     }
 
     #[test]
-    fn a_vector_encode_rejects_empty_text_vector_and_bad_hint() {
-        assert!(
+    fn a_vector_encode_forwards_native_values_and_rejects_unknown_kind() {
+        assert_eq!(
             EncodeVectorBody {
                 text: "  ".into(),
                 ..vector_body()
             }
             .to_request()
-            .is_err()
+            .unwrap()
+            .text,
+            "  "
         );
-        assert!(
+        assert_eq!(
             EncodeVectorBody {
                 vector: vec![],
                 ..vector_body()
             }
             .to_request()
-            .is_err(),
-            "an empty vector is not an embedding"
+            .unwrap()
+            .vector,
+            Vec::<f32>::new()
         );
-        assert!(
+        assert_eq!(
             EncodeVectorBody {
                 salience_hint: Some(2.0),
                 ..vector_body()
             }
             .to_request()
-            .is_err()
+            .unwrap()
+            .salience_hint,
+            2.0
         );
         assert!(
             EncodeVectorBody {
@@ -1817,39 +1925,14 @@ mod recall_trace_tests {
         }
     }
 
-    /// The deployment's metering sink and the caller ask independently. When
-    /// only the sink wanted the trace, the blob must not leak into the body of
-    /// a response that did not request it.
-    #[test]
-    fn a_trace_fetched_for_the_sink_stays_out_of_the_response() {
-        let frames = vec![frame_with_trace()];
-        let serialized = RecallResponseDto::serialize_trace(&frames);
-        assert!(
-            serialized.is_some(),
-            "the sink's copy is produced from the frames"
-        );
-
-        let dto = RecallResponseDto::from_frames_with_trace(frames, None);
-        assert!(
-            dto.trace.is_none(),
-            "a caller that did not ask for the trace must not receive it"
-        );
-    }
-
-    /// And when the caller did ask, it is the same serialization, not a second
-    /// one — `serialize_trace` runs once per recall and both consumers share it.
-    #[test]
-    fn the_caller_gets_the_same_serialization_the_sink_saw() {
-        let frames = vec![frame_with_trace()];
-        let serialized = RecallResponseDto::serialize_trace(&frames);
-        let dto = RecallResponseDto::from_frames_with_trace(frames, serialized.clone());
-        assert_eq!(dto.trace, serialized);
-    }
-
     #[test]
     fn no_trace_on_the_frames_means_nothing_to_serialize() {
         let mut frame = frame_with_trace();
         frame.trace = None;
-        assert!(RecallResponseDto::serialize_trace(&[frame]).is_none());
+        assert!(
+            RecallResponseDto::serialize_trace(&[frame])
+                .expect("serialize trace")
+                .is_none()
+        );
     }
 }

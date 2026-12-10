@@ -1,78 +1,43 @@
-//! HTTP error type — one JSON error envelope, mapped from Brain's taxonomy.
-//!
-//! A `5xx` body deliberately carries no internal detail. `BrainError` renders
-//! frame-codec faults, protocol violations and version mismatches into their
-//! `Display` text, and forwarding that to an HTTP caller tells them about the
-//! edge's conversation with its database rather than about their request. The
-//! detail carries the request's own correlation id, returned in `x-request-id`
-//! and `error.request_id`, and logged on the request's line.
+//! HTTP problem responses and native error translation.
 
+use crate::app::telemetry::set_request_id;
 use axum::Json;
 use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use brain_db_sdk::BrainError;
 use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire};
+use brain_db_sdk::{BrainError, Receipt, ServerRequestId};
 use serde::Serialize;
 
-/// A structured API error. Serializes to `{ "error": { code, message } }` with
-/// the matching HTTP status.
+/// A structured HTTP problem.
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
-    /// What the caller is told.
     message: String,
-    /// What the caller is NOT told: the underlying failure, logged instead.
-    ///
-    /// `Some` only for statuses that describe a fault on this side. A `4xx`
-    /// message is about the caller's own request and is safe to return.
     internal: Option<String>,
     retry_after_ms: Option<u32>,
-    field_errors: Vec<FieldError>,
     engine_code: Option<&'static str>,
+    details: Option<Box<brain_db_sdk::wire::types::ErrorDetails>>,
+    receipt: Option<Box<(ServerRequestId, Receipt)>>,
 }
 
 #[derive(Serialize)]
-struct ErrorBody<'a> {
-    error: ErrorInner<'a>,
-}
-
-#[derive(Serialize)]
-struct ErrorInner<'a> {
-    code: &'a str,
-    message: &'a str,
-    /// The engine's own code for this condition, when the caller can act on it.
-    /// `code` above stays the stable class a client switches on; this names the
-    /// exact refusal, so an idempotency conflict and a cardinality violation are
-    /// told apart without parsing the message.
+struct Problem<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    title: &'a str,
+    status: u16,
+    detail: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine_code: Option<&'a str>,
-    /// Per-field refusals, keyed by the request field the engine named.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    errors: &'a Vec<FieldError>,
-    /// Present only when detail was withheld. The request's id is also on the
-    /// response header and its request log line, so a caller can name the
-    /// request an operator has to find.
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<&'a str>,
-}
-
-/// One request field the engine refused, in the `errors` array of an error body.
-///
-/// The shape is the platform's: the cloud gateway serves RFC 9457 problem
-/// documents whose `errors[]` carries exactly these three members, and all
-/// three SDKs' HTTP clients already read that array. A self-hosted edge
-/// answering a different shape would make handling depend on the deployment.
-#[derive(Debug, Serialize)]
-pub struct FieldError {
-    /// The request field the engine named.
-    pub field: String,
-    /// The engine's code for the rule that refused it.
-    pub code: String,
-    /// Caller-facing detail for this field.
-    pub message: String,
+    expected: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<&'a Receipt>,
 }
 
 tokio::task_local! {
@@ -80,8 +45,7 @@ tokio::task_local! {
     static REQUEST_ID: String;
 }
 
-/// Carry the request's correlation id for the duration of the request, so an
-/// error body and the log line beside it quote the id the caller was handed.
+/// Carry the request's correlation id for the duration of the request, so error logs quote the id the caller was handed.
 pub async fn capture_request_id(req: Request, next: Next) -> axum::response::Response {
     let id = req
         .headers()
@@ -102,8 +66,8 @@ fn retry_after_secs(ms: u32) -> u32 {
     ms.div_ceil(1000).max(1)
 }
 
-fn engine_code_slug(code: ErrorCodeWire) -> Option<&'static str> {
-    Some(match code {
+fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
+    match code {
         ErrorCodeWire::InvalidArgument => "invalid_argument",
         ErrorCodeWire::SpaceRequired => "space_required",
         ErrorCodeWire::ExactSpaceUnsupported => "exact_space_unsupported",
@@ -135,8 +99,48 @@ fn engine_code_slug(code: ErrorCodeWire) -> Option<&'static str> {
         ErrorCodeWire::PermissionDenied => "permission_denied",
         ErrorCodeWire::AdminPermissionRequired => "admin_permission_required",
         ErrorCodeWire::ActAsDenied => "act_as_denied",
-        _ => return None,
-    })
+        ErrorCodeWire::BadMagic => "bad_magic",
+        ErrorCodeWire::BadHeaderCrc => "bad_header_crc",
+        ErrorCodeWire::BadPayloadCrc => "bad_payload_crc",
+        ErrorCodeWire::BadOpcode => "bad_opcode",
+        ErrorCodeWire::BadVersion => "bad_version",
+        ErrorCodeWire::BadFrame => "bad_frame",
+        ErrorCodeWire::OversizePayload => "oversize_payload",
+        ErrorCodeWire::ReservedFieldNonZero => "reserved_field_non_zero",
+        ErrorCodeWire::MalformedPayload => "malformed_payload",
+        ErrorCodeWire::VersionNotSupported => "version_not_supported",
+        ErrorCodeWire::NoSuchAuthMethod => "no_such_auth_method",
+        ErrorCodeWire::AuthBackendUnavailable => "auth_backend_unavailable",
+        ErrorCodeWire::WrongShard => "wrong_shard",
+        ErrorCodeWire::Internal => "internal",
+        ErrorCodeWire::StorageError => "storage_error",
+        ErrorCodeWire::IndexError => "index_error",
+        ErrorCodeWire::EmbeddingError => "embedding_error",
+        ErrorCodeWire::MetadataError => "metadata_error",
+        ErrorCodeWire::Cancelled => "cancelled",
+        ErrorCodeWire::ShardUnavailable => "shard_unavailable",
+        ErrorCodeWire::Overloaded => "overloaded",
+        ErrorCodeWire::Restarting => "restarting",
+        ErrorCodeWire::Maintenance => "maintenance",
+        ErrorCodeWire::RetrieverDegraded => "retriever_degraded",
+        ErrorCodeWire::LlmCredentialUnavailable => "llm_credential_unavailable",
+        ErrorCodeWire::ShardStorageFaulted => "shard_storage_faulted",
+        ErrorCodeWire::UnrecoverableInternal => "unrecoverable_internal",
+        ErrorCodeWire::SchemaMigrationRequired => "schema_migration_required",
+        ErrorCodeWire::EntityNotFound => "entity_not_found",
+        ErrorCodeWire::EntityTypeMismatch => "entity_type_mismatch",
+        ErrorCodeWire::EntityAmbiguous => "entity_ambiguous",
+        ErrorCodeWire::EntityMergeConflict => "entity_merge_conflict",
+        ErrorCodeWire::StatementNotFound => "statement_not_found",
+        ErrorCodeWire::StatementObjectTypeMismatch => "statement_object_type_mismatch",
+        ErrorCodeWire::StatementContradictsExisting => "statement_contradicts_existing",
+        ErrorCodeWire::QueryTimeout => "query_timeout",
+        ErrorCodeWire::QueryOverBudget => "query_over_budget",
+        ErrorCodeWire::ExtractorDisabled => "extractor_disabled",
+        ErrorCodeWire::ExtractorBudgetExceeded => "extractor_budget_exceeded",
+        ErrorCodeWire::ExtractionFailed => "extraction_failed",
+        ErrorCodeWire::Unknown => "unknown",
+    }
 }
 
 fn exhausted_status_and_code(wire_code: ErrorCodeWire) -> (StatusCode, &'static str) {
@@ -192,34 +196,6 @@ fn status_and_code(
     }
 }
 
-fn field_errors(
-    details: Option<&brain_db_sdk::wire::types::ErrorDetails>,
-    message: &str,
-    wire_code: ErrorCodeWire,
-    fallback_code: &'static str,
-) -> Vec<FieldError> {
-    details
-        .and_then(|details| details.field.as_ref().map(|field| (field, details)))
-        .map(|(field, details)| {
-            let mut detail = message.to_string();
-            if details.expected.is_some() || details.actual.is_some() {
-                detail.push_str(" (expected ");
-                detail.push_str(details.expected.as_deref().unwrap_or("-"));
-                detail.push_str(", actual ");
-                detail.push_str(details.actual.as_deref().unwrap_or("-"));
-                detail.push(')');
-            }
-            vec![FieldError {
-                field: field.clone(),
-                code: engine_code_slug(wire_code)
-                    .unwrap_or(fallback_code)
-                    .to_string(),
-                message: detail,
-            }]
-        })
-        .unwrap_or_default()
-}
-
 fn from_brain_server(
     category: ErrorCategoryWire,
     wire_code: ErrorCodeWire,
@@ -235,19 +211,6 @@ fn from_brain_server(
     } else {
         None
     };
-    // The message, exact code and field detail describe the
-    // caller-facing refusal only when there is no withheld detail;
-    // a 5xx keeps all three with the edge↔engine conversation.
-    let engine_code = if internal.is_none() {
-        engine_code_slug(wire_code)
-    } else {
-        None
-    };
-    let field_errors = if internal.is_none() {
-        field_errors(details, message, wire_code, code)
-    } else {
-        Vec::new()
-    };
     ApiError {
         status,
         code,
@@ -258,8 +221,9 @@ fn from_brain_server(
         },
         internal,
         retry_after_ms: None,
-        field_errors,
-        engine_code,
+        details: details.cloned().map(Box::new),
+        receipt: None,
+        engine_code: Some(engine_code_slug(wire_code)),
     }
 }
 
@@ -272,7 +236,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -291,7 +256,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -308,7 +274,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -325,7 +292,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -343,7 +311,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -361,7 +330,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -374,7 +344,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -391,7 +362,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -408,7 +380,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -421,7 +394,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -438,7 +412,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -459,7 +434,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -472,7 +448,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -491,7 +468,8 @@ impl ApiError {
             message: message.into(),
             internal: None,
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -513,7 +491,8 @@ impl ApiError {
                 message: "the memory engine is unavailable; retry shortly".to_string(),
                 internal: Some(format!("brain unavailable: {err}")),
                 retry_after_ms: None,
-                field_errors: Vec::new(),
+                details: None,
+                receipt: None,
                 engine_code: None,
             },
             // BYOK credential verdicts are matched on the CODE before the
@@ -535,7 +514,8 @@ impl ApiError {
                 message: message.clone(),
                 internal: None,
                 retry_after_ms: None,
-                field_errors: Vec::new(),
+                details: None,
+                receipt: None,
                 engine_code: Some("llm_credential_missing"),
             },
             BrainError::Server {
@@ -548,11 +528,12 @@ impl ApiError {
                 // permanently fail writes for a healthy tenant.
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "llm_credential.unavailable",
-                message: message.clone(),
-                internal: None,
+                message: "the LLM credential is temporarily unavailable".to_string(),
+                internal: Some(format!("brain credential unavailable: {message}")),
                 retry_after_ms: None,
-                field_errors: Vec::new(),
-                engine_code: None,
+                details: None,
+                receipt: None,
+                engine_code: Some("llm_credential_unavailable"),
             },
             BrainError::Server {
                 code: wire_code,
@@ -561,6 +542,14 @@ impl ApiError {
                 response,
                 ..
             } => from_brain_server(*category, *wire_code, message, response.details.as_ref()),
+            BrainError::AdminPermissionRequired {
+                message, response, ..
+            } => from_brain_server(
+                response.category,
+                response.code,
+                message,
+                response.details.as_ref(),
+            ),
             // Frame-codec faults, protocol violations, version mismatches: all
             // describe the edge's conversation with Brain, none describe the
             // caller's request.
@@ -570,11 +559,16 @@ impl ApiError {
                 message: "the memory engine returned an error".to_string(),
                 internal: Some(format!("brain error: {other}")),
                 retry_after_ms: None,
-                field_errors: Vec::new(),
+                details: None,
+                receipt: None,
                 engine_code: None,
             },
         };
-        mapped.with_retry_after_ms(hint)
+        let mapped = mapped.with_retry_after_ms(hint);
+        match (err.server_request_id(), err.receipt()) {
+            (Some(id), Some(receipt)) => mapped.with_receipt(id, receipt.clone()),
+            _ => mapped,
+        }
     }
 }
 
@@ -588,7 +582,8 @@ impl ApiError {
             message: "internal error".to_string(),
             internal: Some(detail.into()),
             retry_after_ms: None,
-            field_errors: Vec::new(),
+            details: None,
+            receipt: None,
             engine_code: None,
         }
     }
@@ -597,6 +592,13 @@ impl ApiError {
     #[must_use]
     pub fn with_retry_after_ms(mut self, ms: Option<u32>) -> Self {
         self.retry_after_ms = ms;
+        self
+    }
+
+    /// Attach the Brain operation receipt and its request id.
+    #[must_use]
+    pub fn with_receipt(mut self, id: ServerRequestId, receipt: Receipt) -> Self {
+        self.receipt = Some(Box::new((id, receipt)));
         self
     }
 
@@ -646,18 +648,26 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let request_id = current_request_id();
         let retry_after_ms = self.retry_after_ms;
-        let body_request_id = self.internal.as_ref().and(request_id.as_deref());
         self.log_internal(request_id.as_deref());
-        let body = ErrorBody {
-            error: ErrorInner {
-                code: self.code,
-                message: &self.message,
-                engine_code: self.engine_code,
-                errors: &self.field_errors,
-                request_id: body_request_id,
-            },
+        let details = self.details.as_deref();
+        let problem = Problem {
+            kind: self.code,
+            title: self.status.canonical_reason().unwrap_or(self.code),
+            status: self.status.as_u16(),
+            detail: &self.message,
+            engine_code: self.engine_code,
+            expected: details.and_then(|detail| detail.expected.as_deref()),
+            actual: details.and_then(|detail| detail.actual.as_deref()),
+            receipt: self.receipt.as_deref().map(|(_, receipt)| receipt),
         };
-        let mut response = (self.status, Json(body)).into_response();
+        let mut response = (self.status, Json(problem)).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        if let Some((id, _)) = self.receipt.as_deref() {
+            set_request_id(response.headers_mut(), *id);
+        }
         if let Some(ms) = retry_after_ms {
             let secs = retry_after_secs(ms);
             response
@@ -901,7 +911,7 @@ mod tests {
             assert_eq!(err.message(), message);
             assert_eq!(err.engine_code, Some("invalid_argument"), "{message}");
             assert!(err.internal.is_none(), "{message}: nothing is withheld");
-            assert!(err.field_errors.is_empty(), "{message}: no field named");
+            assert!(err.details.is_none(), "{message}: no field named");
         }
     }
 
@@ -948,7 +958,7 @@ mod tests {
         assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(err.code, "engine.error");
         assert_eq!(err.message(), "the memory engine returned an error");
-        assert_eq!(err.engine_code, None);
+        assert_eq!(err.engine_code, Some("invalid_argument"));
         assert!(
             err.internal
                 .as_deref()
@@ -960,8 +970,7 @@ mod tests {
 
     #[test]
     fn an_unknown_code_in_a_known_category_keeps_the_category_status() {
-        // The category decides the status; a code this build cannot name
-        // only loses the `engine_code` slug.
+        // The category decides the status even when the code is unknown.
         let err = ApiError::from_brain(&server_with_code(
             ErrorCodeWire::Unknown,
             ErrorCategoryWire::Validation,
@@ -970,7 +979,7 @@ mod tests {
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "bad_request");
         assert_eq!(err.message(), "refused for a reason this edge cannot name");
-        assert_eq!(err.engine_code, None);
+        assert_eq!(err.engine_code, Some("unknown"));
     }
 
     #[tokio::test]
@@ -986,11 +995,11 @@ mod tests {
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
-        assert_eq!(body["error"]["code"], "bad_request");
-        assert_eq!(body["error"]["message"], EXACT_SPACE_REFUSALS[0]);
-        assert_eq!(body["error"]["engine_code"], "invalid_argument");
-        assert!(body["error"].get("request_id").is_none(), "{body}");
-        assert!(body["error"].get("errors").is_none(), "{body}");
+        assert_eq!(body["type"], "bad_request");
+        assert_eq!(body["detail"], EXACT_SPACE_REFUSALS[0]);
+        assert_eq!(body["engine_code"], "invalid_argument");
+        assert!(body.get("request_id").is_none(), "{body}");
+        assert!(body.get("errors").is_none(), "{body}");
     }
 
     #[test]
@@ -1021,8 +1030,8 @@ mod tests {
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
-        assert_eq!(body["error"]["errors"][0]["field"], "text");
-        assert_eq!(body["error"]["errors"][0]["code"], "invalid_argument");
-        assert_eq!(body["error"]["engine_code"], "invalid_argument");
+        assert_eq!(body["expected"], "384");
+        assert_eq!(body["actual"], "768");
+        assert_eq!(body["engine_code"], "invalid_argument");
     }
 }

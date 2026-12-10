@@ -176,7 +176,7 @@ mod tests {
         let response = post_body(CAP + 1).await;
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], "payload_too_large");
+        assert_eq!(json["type"], "payload_too_large");
     }
 
     #[tokio::test]

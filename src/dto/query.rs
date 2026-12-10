@@ -27,8 +27,6 @@ use super::parse_uuid;
 
 /// Default row budget when the caller does not say.
 const DEFAULT_LIMIT: u32 = 50;
-/// Ceiling on that budget.
-const MAX_LIMIT: u32 = 1000;
 
 /// Per-query fusion weights.
 #[derive(Debug, Deserialize, Serialize)]
@@ -154,20 +152,9 @@ impl QueryBody {
     /// Build the wire query.
     ///
     /// # Errors
-    /// Blank text, an anchor that is not a UUID, an unknown kind or
-    /// retriever, a confidence floor outside `[0,1]`, or a session list past
+    /// An anchor that is not a UUID, an unknown kind or retriever, or a session list past
     /// `MAX_SESSION_FILTER`.
     pub fn to_request(self) -> Result<QueryRequest, String> {
-        let text = self.text.trim().to_owned();
-        if text.is_empty() {
-            return Err("text must not be blank".into());
-        }
-        if self
-            .confidence_min
-            .is_some_and(|c| !(0.0..=1.0).contains(&c))
-        {
-            return Err("confidence_min must be between 0.0 and 1.0".into());
-        }
         // Empty or an explicit "auto" both mean let Brain route; anything else
         // pins the list.
         let retrievers = if self.retrievers.is_empty()
@@ -187,7 +174,7 @@ impl QueryBody {
         };
 
         Ok(QueryRequest {
-            text,
+            text: self.text,
             entity_anchor: self.entity_anchor.as_deref().map(parse_uuid).transpose()?,
             kind_filter: self
                 .kinds
@@ -204,13 +191,9 @@ impl QueryBody {
             confidence_min: self.confidence_min,
             include_tombstoned: self.include_tombstoned,
             include_superseded: self.include_superseded,
-            limit: self
-                .limit
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_LIMIT, |n| n.min(MAX_LIMIT)),
+            limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             retrievers,
             fusion_config: self.fusion.map(Into::into),
-            request_id: brain_db_sdk::new_id(),
         })
     }
 
@@ -410,8 +393,8 @@ mod query_tests {
     }
 
     #[test]
-    fn blank_text_unknown_names_and_bad_confidence_are_rejected() {
-        assert!(body("   ").to_request().is_err(), "blank text");
+    fn native_values_are_forwarded_and_malformed_names_and_anchors_refused() {
+        assert_eq!(body("   ").to_request().unwrap().text, "   ");
         assert!(
             QueryBody {
                 kinds: vec!["nonsense".into()],
@@ -430,14 +413,15 @@ mod query_tests {
             .is_err(),
             "unknown retriever"
         );
-        assert!(
+        assert_eq!(
             QueryBody {
                 confidence_min: Some(1.5),
                 ..body("x")
             }
             .to_request()
-            .is_err(),
-            "confidence above 1.0"
+            .unwrap()
+            .confidence_min,
+            Some(1.5)
         );
         assert!(
             QueryBody {
@@ -451,7 +435,7 @@ mod query_tests {
     }
 
     #[test]
-    fn limit_defaults_and_clamps() {
+    fn limit_defaults_and_is_forwarded() {
         assert_eq!(body("x").to_request().unwrap().limit, DEFAULT_LIMIT);
         assert_eq!(
             QueryBody {
@@ -461,7 +445,7 @@ mod query_tests {
             .to_request()
             .unwrap()
             .limit,
-            DEFAULT_LIMIT
+            0
         );
         assert_eq!(
             QueryBody {
@@ -471,7 +455,7 @@ mod query_tests {
             .to_request()
             .unwrap()
             .limit,
-            MAX_LIMIT
+            99_999
         );
     }
 

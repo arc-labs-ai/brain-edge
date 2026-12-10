@@ -25,42 +25,35 @@
 //! persists it, and the confidentiality of that hop is the transport's job —
 //! Brain refuses a registration that is not TLS, mTLS or loopback.
 
-use std::time::Instant;
-
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::response::Json;
 use brain_db_sdk::wire::types::{
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
     LlmCredentialVerifyRequest, VerifyOutcome,
 };
 
 use crate::app::extract::{ApiJson, BodylessRoute, NoBody};
+use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::llm_credential::{
     DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, PutLlmCredentialRequest,
-    TestLlmCredentialRequest,
 };
 use crate::error::ApiError;
-use crate::port::{Op, Outcome};
-use crate::provider::{KeyCheck, Upstream, validate_key};
+use crate::provider::Upstream;
 use crate::state::EdgeState;
 
 /// `PUT /v1/llm-credential` — register (or replace) this tenant's provider key.
 ///
 /// # Errors
-/// `400` on a malformed body or a key the provider rejects, and whatever Brain
+/// `400` on a malformed body, and whatever Brain
 /// answers for the registration itself.
 pub async fn put(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PutLlmCredentialRequest>,
-) -> Result<Json<LlmCredentialDto>, ApiError> {
+) -> Result<ReceiptJson<LlmCredentialDto>, ApiError> {
     // Authenticate BEFORE anything else. Validation would answer 400 to a
-    // caller who has not proved who they are, and the probe below is an
-    // outbound call to a provider — neither belongs on an unauthenticated
-    // path.
+    // caller who has not proved who they are.
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::LlmCredentialPut, &ident).await?;
 
     let provider = body.validate().map_err(ApiError::bad_request)?;
     // `validate()` already proved this is a provider we serve, so the lookup
@@ -69,52 +62,23 @@ pub async fn put(
     let upstream = Upstream::from_name(provider)
         .ok_or_else(|| ApiError::internal("validated provider is not routable"))?;
 
-    // Check the key with the provider before handing it on. A typo'd key
-    // registered happily fails on every subsequent write with an opaque
-    // upstream 401, which reads like a Brain fault rather than a mistyped
-    // secret.
-    //
-    // Fails CLOSED on rejection, OPEN on an outage: "the provider says this
-    // key is bad" is actionable now, while "I could not reach the provider"
-    // says nothing about the key and must not block a tenant from onboarding
-    // during someone else's incident.
-    match validate_key(upstream, &body.api_key).await {
-        KeyCheck::Valid => {}
-        KeyCheck::Rejected(why) => return Err(ApiError::bad_request(why)),
-        KeyCheck::Unreachable(why) => tracing::warn!(
-            provider,
-            reason = %why,
-            "registering provider key without verification",
-        ),
-    }
-
     let mut req = LlmCredentialPutRequest {
         // `kind` is the wire dialect and `provider` is the tenant's own label
-        // for the credential. This surface offers one field, because it only
-        // accepts endpoints it can probe a key against, so the two agree.
+        // for the credential. The HTTP provider names both.
         kind: provider.to_string(),
         provider: provider.to_string(),
-        // The host the key was just verified against. Registering any other
-        // one would store a credential proved good somewhere it will not be
-        // used.
         base_url: upstream.base().to_string(),
-        model: body.model.trim().to_string(),
-        api_key: body.api_key.clone(),
-        request_id: brain_db_sdk::new_id(),
+        model: body.model,
+        api_key: body.api_key,
+
         act_as: None,
     };
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.put_llm_credential(&req).await;
-    state.record(
-        Op::LlmCredentialPut,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.put_llm_credential(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
 
     tracing::info!(
         provider = %resp.provider,
@@ -123,7 +87,7 @@ pub async fn put(
         replaced = resp.replaced,
         "BYOK provider key registered",
     );
-    Ok(Json(LlmCredentialDto::from(resp)))
+    Ok(metadata.json(LlmCredentialDto::from(resp)))
 }
 
 /// `GET /v1/llm-credential` — what is installed for this tenant.
@@ -133,27 +97,20 @@ pub async fn put(
 pub async fn get(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<Json<LlmCredentialDto>, ApiError> {
+) -> Result<ReceiptJson<LlmCredentialDto>, ApiError> {
     let mut req = LlmCredentialGetRequest { act_as: None };
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::LlmCredentialGet, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.get_llm_credential(&req).await;
-    state.record(
-        Op::LlmCredentialGet,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.get_llm_credential(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
 
     let view = resp.credential.ok_or_else(|| {
         ApiError::not_found("no LLM provider key is registered for this namespace")
     })?;
-    Ok(Json(LlmCredentialDto::from(view)))
+    Ok(metadata.json(LlmCredentialDto::from(view)))
 }
 
 /// The removal route, for the refusal of a body it cannot act on.
@@ -181,65 +138,22 @@ pub async fn delete(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     _: NoBody<RemoveOwnCredential>,
-) -> Result<Json<DeleteLlmCredentialDto>, ApiError> {
-    let mut req = LlmCredentialDeleteRequest {
-        request_id: brain_db_sdk::new_id(),
-        act_as: None,
-    };
+) -> Result<ReceiptJson<DeleteLlmCredentialDto>, ApiError> {
+    let mut req = LlmCredentialDeleteRequest { act_as: None };
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::LlmCredentialDelete, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.delete_llm_credential(&req).await;
-    state.record(
-        Op::LlmCredentialDelete,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.delete_llm_credential(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
 
     if resp.existed {
         tracing::info!("BYOK provider key removed");
     }
-    Ok(Json(DeleteLlmCredentialDto {
+    Ok(metadata.json(DeleteLlmCredentialDto {
         deleted: resp.existed,
     }))
-}
-
-/// `POST /v1/llm-credential/test` — check a key WITHOUT registering it.
-///
-/// For trying a key before committing to it. Nothing is written and nothing
-/// existing is touched, so this is safe to call against a namespace that
-/// already has a working credential. It is the one credential route that does
-/// not reach Brain: the key under test is the caller's, supplied in the body.
-///
-/// # Errors
-/// `400` on a malformed body.
-pub async fn test(
-    State(state): State<EdgeState>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<TestLlmCredentialRequest>,
-) -> Result<Json<LlmCredentialCheckDto>, ApiError> {
-    // Authenticated even though nothing is stored: this makes an outbound
-    // call to a provider, and an unauthenticated caller must not be able to
-    // spend this edge's network on one.
-    let ident = state.resolve(&headers).await?;
-    state.admit(Op::LlmCredentialTest, &ident).await?;
-
-    let provider = body.validate().map_err(ApiError::bad_request)?;
-    let upstream = Upstream::from_name(provider).ok_or_else(|| {
-        // A provider this build cannot route is version skew, not a bad key —
-        // reporting it as `rejected` would send an operator hunting for a
-        // typo that is not there.
-        ApiError::internal(format!(
-            "provider `{provider}` is not routable by this build"
-        ))
-    })?;
-    let check = validate_key(upstream, &body.api_key).await;
-    Ok(Json(LlmCredentialCheckDto::from_check(check, provider)))
 }
 
 /// `POST /v1/llm-credential/verify` — re-check the key already registered.
@@ -258,32 +172,22 @@ pub async fn test(
 pub async fn verify(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<Json<LlmCredentialCheckDto>, ApiError> {
-    let mut req = LlmCredentialVerifyRequest {
-        request_id: brain_db_sdk::new_id(),
-        act_as: None,
-    };
+) -> Result<ReceiptJson<LlmCredentialCheckDto>, ApiError> {
+    let mut req = LlmCredentialVerifyRequest { act_as: None };
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::LlmCredentialVerify, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.verify_llm_credential(&req).await;
-    state.record(
-        Op::LlmCredentialVerify,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.verify_llm_credential(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
 
     if matches!(resp.outcome, VerifyOutcome::NoCredential) {
-        return Err(ApiError::not_found(
+        return Err(metadata.refusal(ApiError::not_found(
             "no LLM provider key is registered for this namespace",
-        ));
+        )));
     }
-    Ok(Json(LlmCredentialCheckDto::from_verify(
+    Ok(metadata.json(LlmCredentialCheckDto::from_verify(
         resp.outcome,
         resp.provider,
         resp.detail,

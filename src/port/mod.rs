@@ -1,20 +1,10 @@
-//! The two seams that let one edge serve two deployments.
-//!
-//! `brain-edge` ships a self-host default: forward the caller's bearer token to
-//! Brain (which resolves the identity itself) and meter nothing. The hosted Arc
-//! gateway injects its own [`CredentialResolver`] (API key → tenant identity)
-//! and [`MeteringSink`] (usage analytics) without forking the translation layer.
-//!
-//! Both ports are trait objects held in [`crate::EdgeState`], so the router and
-//! handlers stay non-generic and the host app plugs in behavior at construction.
+//! Credential resolution and trusted request scope.
 
 pub mod op;
 pub mod scoped;
 
 pub use op::Op;
 pub use scoped::Scoped;
-
-use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderName, header};
 use brain_db_sdk::wire::types::ActAs;
@@ -98,8 +88,7 @@ pub fn subject_from_headers(headers: &HeaderMap) -> Result<String, ApiError> {
     Ok(bytes.iter().copied().map(char::from).collect())
 }
 
-/// The Brain wire credential the edge authenticates with, plus optional resolved
-/// metadata for metering and logging.
+/// The Brain wire credential the edge authenticates with, plus optional resolved scope.
 #[derive(Clone, Debug)]
 pub struct ResolvedCredential {
     /// Opaque token: the connection-pool cache key and — in the self-host
@@ -211,131 +200,6 @@ pub trait CredentialResolver: Send + Sync + 'static {
     }
 }
 
-/// The outcome of one data-plane operation, for metering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// The operation completed successfully.
-    Ok,
-    /// The operation failed (transport, engine, or validation).
-    Err,
-}
-
-impl Outcome {
-    /// Classify a verb `Result` without inspecting its payload.
-    #[must_use]
-    pub fn of<T, E>(result: &Result<T, E>) -> Self {
-        if result.is_ok() { Self::Ok } else { Self::Err }
-    }
-}
-
-/// Signals a RECALL carried back, for a sink that reports answer quality
-/// rather than just call counts.
-///
-/// Separate from the universal fields because only one verb produces them and
-/// a sink that does not care should not pay for an `Option` on every op.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RecallSignals {
-    /// Memories returned.
-    pub returned_n: u32,
-    /// Confidence of the top answer.
-    pub confidence: f32,
-    /// Whether the answer was grounded in retrieved memories.
-    pub grounded: bool,
-    /// Candidates the semantic lane contributed before fusion.
-    pub semantic_candidates: u32,
-    /// Candidates the lexical lane contributed before fusion.
-    pub lexical_candidates: u32,
-    /// Candidates the graph lane contributed before fusion.
-    pub graph_candidates: u32,
-    /// Candidates dropped for being stale — a suppressed wrong answer, which
-    /// is the one signal here that reports something that did *not* happen.
-    pub stale_prevented: u32,
-}
-
-/// One metered event: who ran which op, how it went, and how long it took.
-///
-/// Deliberately does **not** carry [`ResolvedCredential::credential`]. That is
-/// the Brain wire token; a usage sink has no business seeing it, and passing
-/// the whole credential would hand it to every implementation by default.
-#[derive(Debug)]
-pub struct MeterEvent<'a> {
-    /// The resolved tenant label, if the resolver knew it.
-    pub tenant: Option<&'a str>,
-    /// The identity the op ran as, for a deployment that carries one. Gives a
-    /// sink the effective namespace and space; `None` means the op ran as the
-    /// connection itself, which the sink already knows.
-    pub act_as: Option<&'a ActAs>,
-    /// The verb's label, from [`Op::as_str`].
-    ///
-    /// A string rather than an [`Op`] because the wire proxy also reports
-    /// through this sink, and it labels opcodes it never decodes. [`Op::ALL`]
-    /// is the HTTP surface's complete set, which is what a sink that bills per
-    /// op should walk.
-    pub op: &'a str,
-    /// Success or failure.
-    pub outcome: Outcome,
-    /// Engine round-trip time — the Brain call only, not the HTTP request.
-    /// A host that wants end-to-end latency measures that at its own edge.
-    ///
-    /// `None` where there is nothing to time: an op answered without touching
-    /// Brain, or the wire proxy, which splices frames without pairing request
-    /// to response. Deliberately not `Duration::ZERO` — a sink averaging these
-    /// would silently pull its own numbers down.
-    pub latency: Option<Duration>,
-    /// Set only for RECALL.
-    pub recall: Option<RecallSignals>,
-    /// RECALL's read-pipeline trace, serialized, when one was fetched.
-    ///
-    /// Borrowed: a sink that does not keep traces pays nothing for this. A
-    /// host that runs a trace explorer is the reason the blob is here at all —
-    /// [`RecallSignals`] is the derived summary, this is the detail behind it.
-    pub trace: Option<&'a str>,
-}
-
-/// Record usage. Called once per data-plane op; implementations must not block
-/// the response path (fire-and-forget).
-#[async_trait::async_trait]
-pub trait MeteringSink: Send + Sync + 'static {
-    /// Record one operation's outcome.
-    fn record(&self, event: &MeterEvent<'_>);
-
-    /// Decide whether an op may run, *before* it runs.
-    ///
-    /// [`Self::record`] reports what happened; this is the other half — the
-    /// chance to refuse. A host that bills by usage needs somewhere to say
-    /// "this tenant is over its plan", and the only place that knows both the
-    /// op and the caller before any work happens is here: the router sees a
-    /// path, not a verb, and the engine sees a request with no notion of a
-    /// plan.
-    ///
-    /// Called for every op, so an implementation that bills only some of them
-    /// should return early on the rest rather than pay for a lookup. The
-    /// default admits everything, which is what self-host wants: there is no
-    /// plan to be over.
-    ///
-    /// Returning `Err` fails the request with that error and nothing runs.
-    async fn admit(&self, op: &str, ident: &ResolvedCredential) -> Result<(), ApiError> {
-        let _ = (op, ident);
-        Ok(())
-    }
-
-    /// Whether RECALL should ask Brain for its read-pipeline trace even when
-    /// the caller did not.
-    ///
-    /// The trace is what [`MeterEvent::recall`]'s candidate and
-    /// stale-prevented counts are derived from, so a sink that reports answer
-    /// quality needs it on every call rather than only when a client opts in.
-    /// It is not free — Brain computes it and it rides the wire — so this is
-    /// off by default and self-host pays nothing. A hosted deployment that
-    /// feeds an analytics pipeline turns it on.
-    ///
-    /// Turning it on does not put the trace in the HTTP response; that still
-    /// follows the request's own `include_trace`.
-    fn wants_recall_trace(&self) -> bool {
-        false
-    }
-}
-
 /// The self-host default resolver: forward `Authorization: Bearer <key>` (or
 /// `X-API-Key`) to Brain, which resolves the identity itself.
 ///
@@ -356,14 +220,6 @@ impl CredentialResolver for BearerResolver {
             act_as: None,
         })
     }
-}
-
-/// The self-host default sink: record nothing.
-#[derive(Debug)]
-pub struct NoopMeter;
-
-impl MeteringSink for NoopMeter {
-    fn record(&self, _event: &MeterEvent<'_>) {}
 }
 
 /// Read the API key from `Authorization: Bearer …` or `X-API-Key`.

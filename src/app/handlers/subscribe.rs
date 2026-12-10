@@ -40,8 +40,6 @@
 //! Together with per-event `id:`/`Last-Event-ID` resumption, a dropped feed
 //! resumes exactly rather than guessing.
 
-use std::time::Instant;
-
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -50,14 +48,15 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
+use brain_db_sdk::CallOptions;
 use futures_core::Stream;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use crate::app::extract::ApiQuery;
+use crate::app::telemetry::{call_options, split_answer};
 use crate::dto::subscribe::{SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto};
 use crate::error::ApiError;
-use crate::port::{Op, Outcome};
 use crate::state::EdgeState;
 
 /// How many events may sit between Brain and a slow HTTP reader before the
@@ -107,6 +106,11 @@ impl<T> Stream for SseStream<T> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct OpeningReceipt<'a> {
+    receipt: &'a brain_db_sdk::Receipt,
+}
+
 /// `GET /v1/subscribe` — the caller's change feed, as Server-Sent Events.
 ///
 /// Each event's SSE `id:` is its LSN, so a client reconnecting with
@@ -116,7 +120,7 @@ pub async fn subscribe(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<SubscribeQuery>,
-) -> Result<Sse<SseStream<SubscriptionEventDto>>, ApiError> {
+) -> Result<(HeaderMap, Sse<SseStream<SubscriptionEventDto>>), ApiError> {
     // An automatic browser reconnect resends the last id it saw; the original
     // `?from_lsn=` is still in the URL and would rewind the feed, so the
     // header wins.
@@ -126,7 +130,6 @@ pub async fn subscribe(
         .and_then(|v| v.trim().parse::<u64>().ok());
 
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::Subscribe, &ident).await?;
     let client = state.client_for(&ident.credential).await?;
 
     // The space the feed is scoped to. Read here rather than in the DTO
@@ -139,87 +142,105 @@ pub async fn subscribe(
         .map_err(ApiError::bad_request)?;
     ident.scope(&mut req);
 
-    let started = Instant::now();
-    let out = client.subscribe(&req).await;
-    state.record(Op::Subscribe, &ident, Outcome::of(&out), started.elapsed());
-    let mut subscription = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.subscribe(&req, &options).await;
+    let (mut subscription, metadata) = split_answer(out)?;
+    let receipt_event = match Event::default().event("receipt").json_data(OpeningReceipt {
+        receipt: metadata.receipt(),
+    }) {
+        Ok(event) => event,
+        Err(error) => {
+            if let Err(teardown) = subscription.unsubscribe(&CallOptions::default()).await {
+                debug!(error = %teardown, "unsubscribe on teardown did not complete");
+            }
+            return Err(metadata.refusal(ApiError::internal(error.to_string())));
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(CHANNEL_DEPTH);
 
     // The task owns the subscription for exactly as long as someone is
     // reading. `client` is moved in with it so the pooled connection the
     // stream lives on cannot be reclaimed underneath it.
-    tokio::spawn(async move {
-        let _client = client;
-        let mut reason = "ended";
+    tokio::spawn(
+        async move {
+            let _client = client;
+            let connected = tx.send(Ok(receipt_event)).await.is_ok();
+            let mut reason = "ended";
 
-        let mut ticker = tokio::time::interval(KEEPALIVE);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick is immediate; a comment before any event is noise.
-        ticker.tick().await;
+            let mut ticker = tokio::time::interval(KEEPALIVE);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is immediate; a comment before any event is noise.
+            ticker.tick().await;
 
-        loop {
-            let next = tokio::select! {
-                // A quiet feed still has to prove the connection is alive, or
-                // an intermediary reaps it and the client sees a silent drop.
-                _ = ticker.tick() => {
-                    if tx.send(Ok(Event::default().comment("keepalive"))).await.is_err() {
+            if connected {
+                loop {
+                    let next = tokio::select! {
+                        // A quiet feed still has to prove the connection is alive, or
+                        // an intermediary reaps it and the client sees a silent drop.
+                        _ = ticker.tick() => {
+                            if tx.send(Ok(Event::default().comment("keepalive"))).await.is_err() {
+                                reason = "unsubscribed";
+                                break;
+                            }
+                            continue;
+                        }
+                        next = subscription.next() => next,
+                    };
+                    let Some(next) = next else { break };
+                    let event = match next {
+                        Ok(e) => e,
+                        Err(e) => {
+                            warn!(error = %e, "subscription stream failed");
+                            reason = "error";
+                            break;
+                        }
+                    };
+                    let dto = SubscriptionEventDto::from(event);
+                    let lsn = dto.lsn;
+                    let frame = match Event::default().id(lsn.to_string()).json_data(&dto) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            // Serializing our own DTO cannot normally fail; treat it
+                            // as fatal for this feed rather than silently skipping an
+                            // event and leaving a hole in the LSN sequence.
+                            warn!(error = %e, "could not serialize a subscription event");
+                            reason = "error";
+                            break;
+                        }
+                    };
+                    // The only exit that matters: the receiver is gone, so the HTTP
+                    // client disconnected. Fall through to the teardown below.
+                    if tx.send(Ok(frame)).await.is_err() {
                         reason = "unsubscribed";
                         break;
                     }
-                    continue;
                 }
-                next = subscription.next() => next,
-            };
-            let Some(next) = next else { break };
-            let event = match next {
-                Ok(e) => e,
+            }
+
+            // The async teardown `Drop` cannot do. Best-effort: a feed that ended
+            // because Brain closed it has nothing left to unsubscribe from, and a
+            // dead connection cannot carry the request either.
+            let final_lsn = match subscription.unsubscribe(&CallOptions::default()).await {
+                Ok(resp) => resp.value.final_lsn,
                 Err(e) => {
-                    warn!(error = %e, "subscription stream failed");
-                    reason = "error";
-                    break;
+                    debug!(error = %e, "unsubscribe on teardown did not complete");
+                    0
                 }
             };
-            let dto = SubscriptionEventDto::from(event);
-            let lsn = dto.lsn;
-            let frame = match Event::default().id(lsn.to_string()).json_data(&dto) {
-                Ok(f) => f,
-                Err(e) => {
-                    // Serializing our own DTO cannot normally fail; treat it
-                    // as fatal for this feed rather than silently skipping an
-                    // event and leaving a hole in the LSN sequence.
-                    warn!(error = %e, "could not serialize a subscription event");
-                    reason = "error";
-                    break;
-                }
-            };
-            // The only exit that matters: the receiver is gone, so the HTTP
-            // client disconnected. Fall through to the teardown below.
-            if tx.send(Ok(frame)).await.is_err() {
-                reason = "unsubscribed";
-                break;
+
+            // Best-effort: on a client disconnect there is nobody to receive it.
+            if let Ok(frame) = Event::default()
+                .event("closed")
+                .json_data(&SubscriptionClosedDto { final_lsn, reason })
+            {
+                let _ = tx.send(Ok(frame)).await;
             }
         }
+        .in_current_span(),
+    );
 
-        // The async teardown `Drop` cannot do. Best-effort: a feed that ended
-        // because Brain closed it has nothing left to unsubscribe from, and a
-        // dead connection cannot carry the request either.
-        let final_lsn = match subscription.unsubscribe().await {
-            Ok(resp) => resp.final_lsn,
-            Err(e) => {
-                debug!(error = %e, "unsubscribe on teardown did not complete");
-                0
-            }
-        };
-
-        // Best-effort: on a client disconnect there is nobody to receive it.
-        if let Ok(frame) = Event::default()
-            .event("closed")
-            .json_data(&SubscriptionClosedDto { final_lsn, reason })
-        {
-            let _ = tx.send(Ok(frame)).await;
-        }
-    });
-
-    Ok(Sse::new(SseStream::new(rx)))
+    let mut headers = HeaderMap::new();
+    metadata.apply_headers(&mut headers);
+    Ok((headers, Sse::new(SseStream::new(rx))))
 }

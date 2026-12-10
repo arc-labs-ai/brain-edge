@@ -1,11 +1,8 @@
 //! Entity-graph handlers: create / resolve / get / list / traverse, and the
 //! authoring half — update / rename / merge / unmerge / tombstone.
 
-use std::time::Instant;
-
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::Json;
 
 use crate::app::extract::{ApiJson, ApiQuery};
 use crate::dto::entity::{
@@ -17,8 +14,8 @@ use crate::dto::entity::{
 };
 use brain_db_sdk::wire::types::EntityTypeListRequest;
 
+use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::error::ApiError;
-use crate::port::{Op, Outcome};
 use crate::state::EdgeState;
 
 /// `POST /v1/entities` — create a typed entity.
@@ -29,23 +26,16 @@ pub async fn create(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateEntityBody>,
-) -> Result<Json<CreateEntityResponseDto>, ApiError> {
+) -> Result<ReceiptJson<CreateEntityResponseDto>, ApiError> {
     let mut req = body.to_request().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::CreateEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.create_entity(&req).await;
-    state.record(
-        Op::CreateEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(CreateEntityResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.create_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(CreateEntityResponseDto::from(resp)))
 }
 
 /// `POST /v1/entities/resolve` — resolve a candidate name to an entity.
@@ -53,23 +43,16 @@ pub async fn resolve(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<ResolveEntityBody>,
-) -> Result<Json<ResolveEntityResponseDto>, ApiError> {
+) -> Result<ReceiptJson<ResolveEntityResponseDto>, ApiError> {
     let mut req = body.to_request().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ResolveEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.resolve_entity(&req).await;
-    state.record(
-        Op::ResolveEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ResolveEntityResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.resolve_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(ResolveEntityResponseDto::from(resp)))
 }
 
 /// `GET /v1/entities` — enumerate entities in the caller's graph.
@@ -77,26 +60,19 @@ pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<ListEntitiesQuery>,
-) -> Result<Json<ListEntitiesResponseDto>, ApiError> {
+) -> Result<ReceiptJson<ListEntitiesResponseDto>, ApiError> {
     let mut req = query.to_request().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ListEntities, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
     // The streamed frames rather than the flattened items: the resume cursor
     // only exists on a frame, and without it a page past the first is
     // unreachable.
-    let started = Instant::now();
-    let out = client.list_entities_frames(&req).await;
-    state.record(
-        Op::ListEntities,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let frames = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListEntitiesResponseDto::from_frames(frames)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.list_entities_frames(&req, &options).await;
+    let (frames, metadata) = split_answer(out)?;
+    Ok(metadata.json(ListEntitiesResponseDto::from_frames(frames)))
 }
 
 /// `GET /v1/entities/{id}` — fetch one entity by id.
@@ -104,18 +80,16 @@ pub async fn get(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<EntityDetailDto>, ApiError> {
+) -> Result<ReceiptJson<EntityDetailDto>, ApiError> {
     let mut req = get_request_from_id(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::GetEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.get_entity(&req).await;
-    state.record(Op::GetEntity, &ident, Outcome::of(&out), started.elapsed());
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(EntityDetailDto::from_get_response(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.get_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(EntityDetailDto::from_get_response(resp)))
 }
 
 /// `POST /v1/entities/{id}/traverse` — walk the relation graph from an anchor
@@ -125,18 +99,16 @@ pub async fn traverse(
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<TraverseBody>,
-) -> Result<Json<TraverseResponseDto>, ApiError> {
+) -> Result<ReceiptJson<TraverseResponseDto>, ApiError> {
     let mut req = body.to_request(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::Traverse, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.traverse_relations_frames(&req).await;
-    state.record(Op::Traverse, &ident, Outcome::of(&out), started.elapsed());
-    let frames = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(TraverseResponseDto::from_frames(frames)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.traverse_relations_frames(&req, &options).await;
+    let (frames, metadata) = split_answer(out)?;
+    Ok(metadata.json(TraverseResponseDto::from_frames(frames)))
 }
 
 /// `PUT /v1/entities/{id}` — replace an entity's name, aliases and attribute
@@ -153,23 +125,16 @@ pub async fn update(
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<UpdateEntityBody>,
-) -> Result<Json<EntityDetailDto>, ApiError> {
+) -> Result<ReceiptJson<EntityDetailDto>, ApiError> {
     let mut req = body.to_request(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::UpdateEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.update_entity(&req).await;
-    state.record(
-        Op::UpdateEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(EntityDetailDto::from(resp.entity)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.update_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(EntityDetailDto::from(resp.entity)))
 }
 
 /// `POST /v1/entities/{id}/rename` — change the canonical name
@@ -182,23 +147,16 @@ pub async fn rename(
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<RenameEntityBody>,
-) -> Result<Json<EntityDetailDto>, ApiError> {
+) -> Result<ReceiptJson<EntityDetailDto>, ApiError> {
     let mut req = body.to_request(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::RenameEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.rename_entity(&req).await;
-    state.record(
-        Op::RenameEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(EntityDetailDto::from(resp.entity)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.rename_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(EntityDetailDto::from(resp.entity)))
 }
 
 /// `POST /v1/entities/{id}/merge` — fold another entity into this one
@@ -215,23 +173,16 @@ pub async fn merge(
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<MergeEntityBody>,
-) -> Result<Json<MergeEntityResponseDto>, ApiError> {
+) -> Result<ReceiptJson<MergeEntityResponseDto>, ApiError> {
     let mut req = body.to_request(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::MergeEntities, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.merge_entities(&req).await;
-    state.record(
-        Op::MergeEntities,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(MergeEntityResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.merge_entities(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(MergeEntityResponseDto::from(resp)))
 }
 
 /// `POST /v1/entities/{id}/unmerge` — undo a merge (`ENTITY_UNMERGE`). The
@@ -243,23 +194,16 @@ pub async fn unmerge(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<UnmergeEntityResponseDto>, ApiError> {
+) -> Result<ReceiptJson<UnmergeEntityResponseDto>, ApiError> {
     let mut req = unmerge_request(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::UnmergeEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.unmerge_entity(&req).await;
-    state.record(
-        Op::UnmergeEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(UnmergeEntityResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.unmerge_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(UnmergeEntityResponseDto::from(resp)))
 }
 
 /// `DELETE /v1/entities/{id}` — tombstone an entity (`ENTITY_TOMBSTONE`).
@@ -274,23 +218,16 @@ pub async fn tombstone(
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiQuery(query): ApiQuery<TombstoneEntityQuery>,
-) -> Result<Json<TombstoneEntityResponseDto>, ApiError> {
+) -> Result<ReceiptJson<TombstoneEntityResponseDto>, ApiError> {
     let mut req = tombstone_request(&id, &query).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::TombstoneEntity, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.tombstone_entity(&req).await;
-    state.record(
-        Op::TombstoneEntity,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(TombstoneEntityResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.tombstone_entity(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(TombstoneEntityResponseDto::from(resp)))
 }
 
 /// `GET /v1/entity-types` — the entity types this caller can use, with the
@@ -305,21 +242,14 @@ pub async fn tombstone(
 pub async fn entity_types(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<Json<ListEntityTypesResponseDto>, ApiError> {
+) -> Result<ReceiptJson<ListEntityTypesResponseDto>, ApiError> {
     let mut req = EntityTypeListRequest::default();
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::EntityTypeList, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.entity_type_list(&req).await;
-    state.record(
-        Op::EntityTypeList,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListEntityTypesResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.entity_type_list(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(ListEntityTypesResponseDto::from(resp)))
 }

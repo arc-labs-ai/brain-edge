@@ -1,23 +1,20 @@
-//! Space-lifecycle handlers: provision / list / erase.
+//! Space lifecycle and state handlers.
 //!
-//! None of them takes a path parameter. All three act on the caller's
-//! effective space, which Brain resolves from `act_as` before its handler runs
-//! and never takes from the client — a credential cannot address a space it is
-//! not bound to, so there is nothing for a path to name.
+//! The resolved credential selects the effective space. The state route
+//! checks its path against that space before forwarding the request.
 
-use std::time::Instant;
-
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
+use brain_db_sdk::wire::types::SpaceStateRequest;
 
 use crate::app::extract::{ApiQuery, BodylessRoute, NoBody};
+use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::space::{
     CreateSpaceBody, ListSpacesQuery, ListSpacesResponseDto, SpaceErasedDto, SpaceProvisionDto,
-    delete_space_request,
+    SpaceStateDto, delete_space_request,
 };
 use crate::error::ApiError;
-use crate::port::{Op, Outcome};
 use crate::state::EdgeState;
 
 /// `POST /v1/spaces` — provision the caller's space (`SPACE_CREATE`).
@@ -29,53 +26,44 @@ use crate::state::EdgeState;
 /// memory, statement, entity, relation and graph reads answer `400`
 /// `space not found`.
 pub async fn create(
-    State(state): State<EdgeState>,
+    State(edge): State<EdgeState>,
     headers: HeaderMap,
     body: Option<Json<CreateSpaceBody>>,
-) -> Result<(StatusCode, Json<SpaceProvisionDto>), ApiError> {
+) -> Result<(StatusCode, ReceiptJson<SpaceProvisionDto>), ApiError> {
     // The body is optional: there is nothing required in it, and making a
     // provision call carry `{}` to succeed is friction for no gain.
     let body = body.map_or_else(CreateSpaceBody::default, |Json(b)| b);
     let mut req = body.to_request();
-    let ident = state.resolve(&headers).await?;
-    state.admit(Op::CreateSpace, &ident).await?;
+    let ident = edge.resolve(&headers).await?;
     ident.scope(&mut req);
-    let client = state.client_for(&ident.credential).await?;
+    let client = edge.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.create_space(&req).await;
-    state.record(
-        Op::CreateSpace,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.create_space(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
     let status = if resp.created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(SpaceProvisionDto::from(resp))))
+    Ok((status, metadata.json(SpaceProvisionDto::from(resp))))
 }
 
 /// `GET /v1/spaces` — the caller's namespace's spaces (`SPACE_LIST`).
 pub async fn list(
-    State(state): State<EdgeState>,
+    State(edge): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<ListSpacesQuery>,
-) -> Result<Json<ListSpacesResponseDto>, ApiError> {
+) -> Result<ReceiptJson<ListSpacesResponseDto>, ApiError> {
     let mut req = query.to_request();
-    let ident = state.resolve(&headers).await?;
-    state.admit(Op::ListSpaces, &ident).await?;
+    let ident = edge.resolve(&headers).await?;
     ident.scope(&mut req);
-    let client = state.client_for(&ident.credential).await?;
+    let client = edge.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.list_spaces(&req).await;
-    state.record(Op::ListSpaces, &ident, Outcome::of(&out), started.elapsed());
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListSpacesResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.list_spaces(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(ListSpacesResponseDto::from(resp)))
 }
 
 /// The erasure route, for the refusal of a body it cannot act on.
@@ -93,24 +81,36 @@ impl BodylessRoute for EraseOwnSpace {
 /// Refuses a request carrying a body: the space erased is the caller's own,
 /// so a body naming a space would be acted on as if it named this one.
 pub async fn delete(
-    State(state): State<EdgeState>,
+    State(edge): State<EdgeState>,
     headers: HeaderMap,
     _: NoBody<EraseOwnSpace>,
-) -> Result<Json<SpaceErasedDto>, ApiError> {
+) -> Result<ReceiptJson<SpaceErasedDto>, ApiError> {
     let mut req = delete_space_request();
-    let ident = state.resolve(&headers).await?;
-    state.admit(Op::DeleteSpace, &ident).await?;
+    let ident = edge.resolve(&headers).await?;
     ident.scope(&mut req);
-    let client = state.client_for(&ident.credential).await?;
+    let client = edge.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.delete_space(&req).await;
-    state.record(
-        Op::DeleteSpace,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(SpaceErasedDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.delete_space(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(SpaceErasedDto::from(resp)))
+}
+
+/// `GET /v1/spaces/{space}/state` — current counts, logical bytes and statistics epoch.
+pub async fn state(
+    State(edge): State<EdgeState>,
+    headers: HeaderMap,
+    Path(space): Path<String>,
+) -> Result<ReceiptJson<SpaceStateDto>, ApiError> {
+    let identity = edge.resolve(&headers).await?;
+    let client = edge.client_for(&identity.credential).await?;
+    let storage_id = crate::dto::uuid_string(&identity.space_id(client.connection()));
+    if space != storage_id && identity.space_name() != Some(space.as_str()) {
+        return Err(ApiError::not_found("space not found"));
+    }
+    let mut request = SpaceStateRequest { act_as: None };
+    identity.scope(&mut request);
+    let options = call_options(&headers, &identity, client.connection())?;
+    let (value, metadata) = split_answer(client.space_state(&request, &options).await)?;
+    Ok(metadata.json(SpaceStateDto::from(value)))
 }

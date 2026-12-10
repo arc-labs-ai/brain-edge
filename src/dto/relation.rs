@@ -9,10 +9,9 @@ use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
     RelationListFromRequest, RelationListFromResponseFrame, RelationListToRequest,
     RelationListToResponseFrame, RelationSupersedeRequest, RelationSupersedeResponse,
-    RelationTombstoneRequest, RelationTombstoneResponse, RelationView, WireUuid,
+    RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
 
@@ -74,33 +73,6 @@ pub struct RelationDetailDto {
     pub tombstoned_at_unix_nanos: u64,
     /// Whether the relation is tombstoned.
     pub tombstoned: bool,
-
-    // --- resolved display names -------------------------------------------
-    //
-    // Both endpoints are entity ids. Same reason as on a statement: without
-    // the names a client re-queries each endpoint just to label an edge it
-    // already has. The hosted gateway resolved these and a self-hosted edge
-    // did not, so the SDK field was populated against one and null against
-    // the other.
-    /// The `from` endpoint's display name, when it resolves; `null` otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from_name: Option<String>,
-    /// The `to` endpoint's display name, when it resolves; `null` otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub to_name: Option<String>,
-}
-
-impl RelationDetailDto {
-    /// Both endpoint ids, for name resolution.
-    pub fn entity_ids(view: &RelationView) -> [WireUuid; 2] {
-        [view.from_entity, view.to_entity]
-    }
-
-    /// Fill the endpoint names from a resolved map.
-    pub fn apply_names(&mut self, view: &RelationView, names: &HashMap<WireUuid, String>) {
-        self.from_name = names.get(&view.from_entity).cloned();
-        self.to_name = names.get(&view.to_entity).cloned();
-    }
 }
 
 impl From<RelationView> for RelationDetailDto {
@@ -123,9 +95,6 @@ impl From<RelationView> for RelationDetailDto {
             extractor_id: v.extractor_id,
             extracted_at_unix_nanos: v.extracted_at_unix_nanos,
             tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
-            // Unresolved here; the handler fills these via `apply_names`.
-            from_name: None,
-            to_name: None,
         }
     }
 }
@@ -304,28 +273,6 @@ impl ListRelationsResponseDto {
     pub fn from_views(views: Vec<RelationView>, next_cursor: Option<String>) -> Self {
         let relations: Vec<RelationDetailDto> =
             views.into_iter().map(RelationDetailDto::from).collect();
-        let count = relations.len();
-        Self {
-            relations,
-            count,
-            next_cursor,
-        }
-    }
-
-    /// Assemble and fill the resolved endpoint names.
-    pub fn from_views_named(
-        views: Vec<RelationView>,
-        names: &HashMap<WireUuid, String>,
-        next_cursor: Option<String>,
-    ) -> Self {
-        let relations: Vec<RelationDetailDto> = views
-            .iter()
-            .map(|v| {
-                let mut dto = RelationDetailDto::from(v.clone());
-                dto.apply_names(v, names);
-                dto
-            })
-            .collect();
         let count = relations.len();
         Self {
             relations,
@@ -581,7 +528,7 @@ impl CreateRelationBody {
             valid_from_unix_nanos: self.valid_from_unix_nanos,
             valid_to_unix_nanos: self.valid_to_unix_nanos,
             session_id: self.session_id,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -605,7 +552,7 @@ impl SupersedeRelationBody {
         Ok(RelationSupersedeRequest {
             old_relation_id: parse_uuid(old_id)?,
             new_relation: self.relation.to_request()?,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -654,7 +601,7 @@ impl TombstoneRelationQuery {
             relation_id: parse_uuid(id)?,
             reason: self.reason,
             reason_message: self.message.clone().unwrap_or_default(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }

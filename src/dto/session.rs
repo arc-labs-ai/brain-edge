@@ -29,8 +29,6 @@ use crate::port::ResolvedCredential;
 
 /// Default page size for `GET /v1/sessions` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
-/// Hard ceiling on the page size.
-const MAX_LIST_LIMIT: u32 = 500;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionBody {
@@ -50,7 +48,7 @@ impl CreateSessionBody {
         SessionCreateRequest {
             session_id: self.session_id,
             title: self.title.clone(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         }
     }
@@ -58,7 +56,7 @@ impl CreateSessionBody {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListSessionsQuery {
-    /// Page size. Clamped rather than rejected.
+    /// Requested page size, forwarded to Brain.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -67,10 +65,7 @@ impl ListSessionsQuery {
     #[must_use]
     pub fn to_request(&self) -> SessionListRequest {
         SessionListRequest {
-            limit: self
-                .limit
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_LIST_LIMIT, |n| n.min(MAX_LIST_LIMIT)),
+            limit: self.limit.unwrap_or(DEFAULT_LIST_LIMIT),
             act_as: None,
         }
     }
@@ -90,7 +85,7 @@ pub fn delete_session_request(id: u64, query: &DeleteSessionQuery) -> SessionDel
     SessionDeleteRequest {
         session_id: id,
         hard: query.hard,
-        request_id: brain_db_sdk::new_id(),
+
         act_as: None,
     }
 }
@@ -212,7 +207,7 @@ mod session_tests {
     }
 
     #[test]
-    fn list_limit_defaults_and_clamps() {
+    fn list_limit_defaults_and_forwards() {
         assert_eq!(
             ListSessionsQuery { limit: None }.to_request().limit,
             DEFAULT_LIST_LIMIT
@@ -223,7 +218,7 @@ mod session_tests {
             }
             .to_request()
             .limit,
-            MAX_LIST_LIMIT
+            100_000
         );
     }
 

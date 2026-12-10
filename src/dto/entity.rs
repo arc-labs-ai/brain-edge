@@ -65,7 +65,7 @@ impl ResolveEntityBody {
             resolution_context: self.resolution_context.clone(),
             entity_type_hint: self.type_hint,
             allow_create: self.allow_create,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -148,7 +148,7 @@ impl CreateEntityBody {
             aliases: self.aliases.clone(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -432,7 +432,7 @@ impl TraverseBody {
             max_nodes,
             time_at_unix_nanos: 0,
             include_superseded: self.include_superseded,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -895,7 +895,7 @@ impl UpdateEntityBody {
                 Some(hex) => hex_decode(hex)?,
                 None => Vec::new(),
             },
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -934,7 +934,7 @@ impl RenameEntityBody {
             entity_id: parse_uuid(id)?,
             new_canonical_name,
             move_to_alias: self.move_to_alias,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -978,7 +978,7 @@ impl MergeEntityBody {
             merged: merged_id,
             confidence: self.confidence,
             reason: self.reason.clone(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -991,7 +991,7 @@ impl MergeEntityBody {
 pub fn unmerge_request(id: &str) -> Result<EntityUnmergeRequest, String> {
     Ok(EntityUnmergeRequest {
         merged_entity: parse_uuid(id)?,
-        request_id: brain_db_sdk::new_id(),
+
         act_as: None,
     })
 }
@@ -1016,7 +1016,7 @@ pub fn tombstone_request(
     Ok(EntityTombstoneRequest {
         entity_id: parse_uuid(id)?,
         reason: query.reason.clone().unwrap_or_default(),
-        request_id: brain_db_sdk::new_id(),
+
         act_as: None,
     })
 }

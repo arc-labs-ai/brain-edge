@@ -22,6 +22,32 @@ pub mod subscribe;
 
 use brain_db_sdk::wire::types::WireMemoryId;
 
+/// Parse a comma-separated list, skipping empty items.
+pub fn csv<T, F>(raw: Option<&String>, parse: F) -> Result<Option<Vec<T>>, String>
+where
+    F: Fn(&str) -> Result<T, String>,
+{
+    let Some(raw) = raw else { return Ok(None) };
+    let items = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(if items.is_empty() { None } else { Some(items) })
+}
+
+/// Decode an HTTP memory kind selector.
+pub fn memory_kind(raw: &str) -> Result<brain_db_sdk::wire::types::MemoryKindWire, String> {
+    use brain_db_sdk::wire::types::MemoryKindWire;
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "episodic" => Ok(MemoryKindWire::Episodic),
+        "1" | "semantic" => Ok(MemoryKindWire::Semantic),
+        "2" | "consolidated" => Ok(MemoryKindWire::Consolidated),
+        _ => Err(format!("`{raw}` is not a memory kind")),
+    }
+}
+
 /// Resolve a caller-supplied numeric bound, or the default when it is omitted.
 ///
 /// An omitted value is the caller declining to choose, so the default stands.
