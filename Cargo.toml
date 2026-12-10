@@ -51,6 +51,7 @@ tower-http = { version = "0.6", features = [
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 
 # The `Stream` trait the SSE change-feed body is written against
 # (`axum::response::sse::Sse` takes any `Stream<Item = Result<Event, E>>`).

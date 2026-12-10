@@ -8,6 +8,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire};
 use brain_db_sdk::{BrainError, Receipt, ServerRequestId};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::Serialize;
 
 /// A structured HTTP problem.
@@ -21,6 +22,7 @@ pub struct ApiError {
     engine_code: Option<&'static str>,
     details: Option<Box<brain_db_sdk::wire::types::ErrorDetails>>,
     receipt: Option<Box<(ServerRequestId, Receipt)>>,
+    quota_reset_at: Option<Box<DateTime<Utc>>>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +40,15 @@ struct Problem<'a> {
     actual: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<&'a Receipt>,
+    #[serde(flatten)]
+    quota_reset: Option<QuotaResetBody>,
+}
+
+/// The monthly allowance's reset instant on a `quota.exceeded` problem:
+/// `null` when the reset is unknown.
+#[derive(Serialize)]
+struct QuotaResetBody {
+    resets_at: Option<String>,
 }
 
 tokio::task_local! {
@@ -216,6 +227,7 @@ fn from_brain_server(
         retry_after_ms: None,
         details: details.cloned().map(Box::new),
         receipt: None,
+        quota_reset_at: None,
         engine_code: Some(engine_code_slug(wire_code)),
     }
 }
@@ -231,17 +243,15 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
 
-    /// A `429` for a tenant that has spent its plan's allowance.
+    /// A `429` for a spent monthly allowance with an unknown reset instant.
     ///
-    /// Same status as a rate limit, a different code, and the distinction
-    /// matters to the caller: a rate limit says "slower" and clears in
-    /// seconds, this says "you have used the month" and clears by upgrading or
-    /// waiting for the period. A client that cannot tell them apart backs off
-    /// and retries forever against a ceiling that will not move.
+    /// Same status as a rate limit, a different code: a rate limit clears in
+    /// seconds, this clears by upgrading or waiting for the period.
     pub fn quota_exceeded(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -251,8 +261,19 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
+    }
+
+    /// A `429` for a spent monthly allowance with a known UTC reset instant.
+    /// An instant outside the RFC 3339 year range is rendered as unknown.
+    pub fn quota_exceeded_at(message: impl Into<String>, reset_at: DateTime<Utc>) -> Self {
+        let mut error = Self::quota_exceeded(message);
+        if (0..=9999).contains(&reset_at.year()) {
+            error.quota_reset_at = Some(Box::new(reset_at));
+        }
+        error
     }
 
     /// A `429` for a caller the engine is throttling.
@@ -269,6 +290,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -287,6 +309,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -306,6 +329,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -325,6 +349,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -339,6 +364,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -357,6 +383,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -375,6 +402,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -389,6 +417,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -407,6 +436,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -429,6 +459,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -443,6 +474,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -463,6 +495,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -502,6 +535,7 @@ impl ApiError {
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
+                quota_reset_at: None,
                 engine_code: None,
             },
             // BYOK credential verdicts are matched on the CODE before the
@@ -525,6 +559,7 @@ impl ApiError {
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
+                quota_reset_at: None,
                 engine_code: Some("llm_credential_missing"),
             },
             BrainError::Server {
@@ -542,6 +577,7 @@ impl ApiError {
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
+                quota_reset_at: None,
                 engine_code: Some("llm_credential_unavailable"),
             },
             BrainError::Server {
@@ -570,6 +606,7 @@ impl ApiError {
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
+                quota_reset_at: None,
                 engine_code: None,
             },
         };
@@ -593,6 +630,7 @@ impl ApiError {
             retry_after_ms: None,
             details: None,
             receipt: None,
+            quota_reset_at: None,
             engine_code: None,
         }
     }
@@ -656,7 +694,29 @@ impl std::error::Error for ApiError {}
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let request_id = current_request_id();
-        let retry_after_ms = self.retry_after_ms;
+        let (quota_reset, retry_after) = if self.code == "quota.exceeded" {
+            match self.quota_reset_at.as_deref() {
+                Some(reset_at) => {
+                    let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+                    let remaining = reset_at.signed_duration_since(now);
+                    let seconds =
+                        (remaining.num_seconds() + i64::from(remaining.subsec_nanos() > 0)).max(0);
+                    (
+                        Some(QuotaResetBody {
+                            resets_at: Some(reset_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+                        }),
+                        Some(HeaderValue::from(seconds)),
+                    )
+                }
+                None => (Some(QuotaResetBody { resets_at: None }), None),
+            }
+        } else {
+            (
+                None,
+                self.retry_after_ms
+                    .map(|ms| HeaderValue::from(retry_after_secs(ms))),
+            )
+        };
         self.log_internal(request_id.as_deref());
         let details = self.details.as_deref();
         let problem = Problem {
@@ -668,6 +728,7 @@ impl IntoResponse for ApiError {
             expected: details.and_then(|detail| detail.expected.as_deref()),
             actual: details.and_then(|detail| detail.actual.as_deref()),
             receipt: self.receipt.as_deref().map(|(_, receipt)| receipt),
+            quota_reset,
         };
         let mut response = (self.status, Json(problem)).into_response();
         response.headers_mut().insert(
@@ -677,11 +738,8 @@ impl IntoResponse for ApiError {
         if let Some((id, _)) = self.receipt.as_deref() {
             set_request_id(response.headers_mut(), *id);
         }
-        if let Some(ms) = retry_after_ms {
-            let secs = retry_after_secs(ms);
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        if let Some(value) = retry_after {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         response
     }

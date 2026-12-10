@@ -3083,6 +3083,90 @@ async fn native_exhaustion_uses_the_resource_code() {
     }
 }
 
+struct MonthlyAllowanceRefusal(Option<chrono::DateTime<chrono::Utc>>);
+
+#[async_trait::async_trait]
+impl MeteringSink for MonthlyAllowanceRefusal {
+    fn record(&self, _event: &MeterEvent<'_>) {}
+
+    async fn admit(&self, _op: &str, _ident: &ResolvedCredential) -> Result<(), ApiError> {
+        let message = "monthly allowance spent";
+        Err(match self.0 {
+            Some(reset_at) => ApiError::quota_exceeded_at(message, reset_at),
+            None => ApiError::quota_exceeded(message),
+        })
+    }
+}
+
+#[tokio::test]
+async fn monthly_quota_reset_body_and_header_describe_the_same_instant() {
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    for offset in [
+        TimeDelta::days(30) + TimeDelta::milliseconds(500),
+        TimeDelta::days(-1),
+    ] {
+        let (addr, script) = spawn_scripted_mock(Script::default()).await;
+        let reset_at = DateTime::<Utc>::from(std::time::SystemTime::now()) + offset;
+        let state = EdgeState::with_ports(
+            config(addr),
+            Arc::new(AcceptingResolver),
+            Arc::new(MonthlyAllowanceRefusal(Some(reset_at))),
+        );
+
+        let before = DateTime::<Utc>::from(std::time::SystemTime::now());
+        let (status, headers, body) = send_with_headers(state, "GET", "/v1/statements", None).await;
+        let after = DateTime::<Utc>::from(std::time::SystemTime::now());
+
+        assert_eq!(script.opcodes(), [] as [u16; 0]);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "quota.exceeded");
+        let parsed = DateTime::parse_from_rfc3339(
+            body["error"]["resets_at"]
+                .as_str()
+                .expect("reset time string"),
+        )
+        .expect("RFC 3339 reset")
+        .to_utc();
+        assert_eq!(parsed, reset_at);
+        let seconds: i64 = headers[axum::http::header::RETRY_AFTER]
+            .to_str()
+            .expect("retry header text")
+            .parse()
+            .expect("integer retry seconds");
+        let expected_at = |now: DateTime<Utc>| {
+            let nanos = (parsed - now)
+                .num_nanoseconds()
+                .expect("fixture offset fits in nanoseconds")
+                .max(0);
+            (nanos + 999_999_999) / 1_000_000_000
+        };
+        assert!((expected_at(after)..=expected_at(before)).contains(&seconds));
+    }
+}
+
+#[tokio::test]
+async fn monthly_quota_reset_omits_the_header_when_the_reset_is_unknown() {
+    for reset_at in [None, Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)] {
+        let (addr, script) = spawn_scripted_mock(Script::default()).await;
+        let state = EdgeState::with_ports(
+            config(addr),
+            Arc::new(AcceptingResolver),
+            Arc::new(MonthlyAllowanceRefusal(reset_at)),
+        );
+        let (status, headers, body) = send_with_headers(state, "GET", "/v1/statements", None).await;
+
+        assert_eq!(script.opcodes(), [] as [u16; 0]);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "quota.exceeded");
+        assert_eq!(
+            body["error"].get("resets_at"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(!headers.contains_key(axum::http::header::RETRY_AFTER));
+    }
+}
+
 /// A category from a newer Brain is answered, not panicked on: a 502
 /// `engine.error` whose engine detail is withheld, on a write and a read.
 #[tokio::test]
