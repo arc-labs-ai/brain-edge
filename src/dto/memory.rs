@@ -457,28 +457,13 @@ pub struct RecallResponseDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_remaining: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trace: Option<String>,
+    pub trace: Option<Box<brain_db_sdk::wire::types::RecallTrace>>,
 }
 
 impl RecallResponseDto {
-    /// Serialize the trace off the frames, without consuming them.
-    ///
-    pub fn serialize_trace(
-        frames: &[RecallResponseFrameWire],
-    ) -> Result<Option<String>, serde_json::Error> {
-        frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.trace.as_ref())
-            .map(serde_json::to_string)
-            .transpose()
-    }
-
     /// Flatten the streamed results and carry the final frame's metadata.
-    pub fn from_frames_with_trace(
-        mut frames: Vec<RecallResponseFrameWire>,
-        trace: Option<String>,
-    ) -> Self {
+    pub fn from_frames(mut frames: Vec<RecallResponseFrameWire>) -> Self {
+        let trace = frames.iter_mut().rev().find_map(|frame| frame.trace.take());
         let final_frame = frames.pop();
         let mut response = Self {
             shape: answer_shape_str(AnswerShapeWire::Passages),
@@ -1144,10 +1129,11 @@ mod memory_tests {
             (AnswerShapeWire::Unknown, "unknown"),
         ];
         for (shape, expected) in cases {
-            let dto = RecallResponseDto::from_frames_with_trace(
-                vec![recall_frame(shape, true, vec![sample_result(0xAA, "hit")])],
-                None,
-            );
+            let dto = RecallResponseDto::from_frames(vec![recall_frame(
+                shape,
+                true,
+                vec![sample_result(0xAA, "hit")],
+            )]);
             assert_eq!(dto.shape, expected);
             assert_eq!(dto.memories.len(), 1);
             assert_eq!(dto.memories[0].memory_id, "170"); // 0xAA decimal
@@ -1162,21 +1148,18 @@ mod memory_tests {
     /// *this is the answer and I could not show you all of it*.
     #[test]
     fn the_evidence_verdict_survives_the_fold_across_frames() {
-        let dto = RecallResponseDto::from_frames_with_trace(
-            vec![
-                recall_frame(
-                    AnswerShapeWire::Passages,
-                    false,
-                    vec![sample_result(0xAA, "first")],
-                ),
-                recall_frame(
-                    AnswerShapeWire::Passages,
-                    false,
-                    vec![sample_result(0xBB, "second")],
-                ),
-            ],
-            None,
-        );
+        let dto = RecallResponseDto::from_frames(vec![
+            recall_frame(
+                AnswerShapeWire::Passages,
+                false,
+                vec![sample_result(0xAA, "first")],
+            ),
+            recall_frame(
+                AnswerShapeWire::Passages,
+                false,
+                vec![sample_result(0xBB, "second")],
+            ),
+        ]);
         assert!(!dto.evidence_complete);
         assert_eq!(dto.memories.len(), 2, "frames are flattened");
     }
@@ -1186,7 +1169,7 @@ mod memory_tests {
     /// and found to hold no claim in force.
     #[test]
     fn a_recall_that_streamed_no_frame_is_passages_and_not_empty() {
-        let dto = RecallResponseDto::from_frames_with_trace(Vec::new(), None);
+        let dto = RecallResponseDto::from_frames(Vec::new());
         assert_eq!(dto.shape, "passages");
         assert!(!dto.evidence_complete);
         assert!(dto.memories.is_empty());
@@ -1929,10 +1912,6 @@ mod recall_trace_tests {
     fn no_trace_on_the_frames_means_nothing_to_serialize() {
         let mut frame = frame_with_trace();
         frame.trace = None;
-        assert!(
-            RecallResponseDto::serialize_trace(&[frame])
-                .expect("serialize trace")
-                .is_none()
-        );
+        assert!(RecallResponseDto::from_frames(vec![frame]).trace.is_none());
     }
 }

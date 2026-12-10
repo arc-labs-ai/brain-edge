@@ -19,13 +19,11 @@ pub fn call_options(
     let idempotency_key = if let Some(key) = headers.get("idempotency-key") {
         let bytes = key.as_bytes();
         if bytes.is_empty() || bytes.len() > 255 || !bytes.iter().all(u8::is_ascii_graphic) {
-            return Err(ApiError::bad_request(
-                "Idempotency-Key must contain 1–255 visible ASCII bytes",
-            ));
+            return Err(ApiError::invalid_idempotency_key());
         }
         let key = key
             .to_str()
-            .map_err(|_| ApiError::bad_request("invalid Idempotency-Key"))?;
+            .map_err(|_| ApiError::invalid_idempotency_key())?;
         let storage_id = crate::dto::uuid_string(&identity.space_id(connection));
         Some(brain_db_sdk::idempotency::native_key(
             identity.namespace(connection),
@@ -35,27 +33,56 @@ pub fn call_options(
     } else {
         None
     };
-    let trace_context = headers.get("traceparent").map(|parent| {
-        let bytes = parent.as_bytes();
-        let traceparent = if bytes.is_ascii() {
-            bytes.try_into().unwrap_or([b'0'; 55])
-        } else {
-            [b'0'; 55]
-        };
-        let tracestate = headers
-            .get("tracestate")
-            .filter(|state| state.as_bytes().len() <= 512)
-            .and_then(|state| state.to_str().ok())
-            .map(str::to_owned);
-        TraceContext {
-            traceparent,
-            tracestate,
-        }
-    });
+    let trace_context = trace_context(headers)?;
     Ok(CallOptions {
         idempotency_key,
         trace_context,
     })
+}
+
+fn trace_context(headers: &HeaderMap) -> Result<Option<TraceContext>, ApiError> {
+    let state = headers.get("tracestate");
+    let Some(parent) = headers.get("traceparent") else {
+        return if state.is_some() {
+            Err(ApiError::invalid_trace_context())
+        } else {
+            Ok(None)
+        };
+    };
+    let traceparent: [u8; 55] = parent
+        .as_bytes()
+        .try_into()
+        .map_err(|_| ApiError::invalid_trace_context())?;
+    let trace_id = &traceparent[3..35];
+    let parent_id = &traceparent[36..52];
+    let flags = &traceparent[53..];
+    if &traceparent[..3] != b"00-"
+        || traceparent[35] != b'-'
+        || traceparent[52] != b'-'
+        || trace_id == b"00000000000000000000000000000000"
+        || parent_id == b"0000000000000000"
+        || ![trace_id, parent_id, flags]
+            .into_iter()
+            .flatten()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(ApiError::invalid_trace_context());
+    }
+    let tracestate = state
+        .map(|value| {
+            let value = value
+                .to_str()
+                .map_err(|_| ApiError::invalid_trace_context())?;
+            if value.len() > 512 {
+                return Err(ApiError::invalid_trace_context());
+            }
+            Ok(value.to_owned())
+        })
+        .transpose()?;
+    Ok(Some(TraceContext {
+        traceparent,
+        tracestate,
+    }))
 }
 
 /// The operation metadata emitted alongside the translated body.

@@ -466,9 +466,26 @@ impl ApiError {
 
     /// A `400` for a malformed request the edge itself rejects.
     pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::local_bad_request("bad_request", message)
+    }
+
+    /// A malformed HTTP idempotency key.
+    pub fn invalid_idempotency_key() -> Self {
+        Self::local_bad_request(
+            "idempotency_key.invalid",
+            "Idempotency-Key must contain 1–255 visible ASCII bytes",
+        )
+    }
+
+    /// A malformed HTTP trace context.
+    pub fn invalid_trace_context() -> Self {
+        Self::local_bad_request("trace_context.invalid", "Invalid trace context")
+    }
+
+    fn local_bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            code: "bad_request",
+            code,
             message: message.into(),
             internal: None,
             retry_after_ms: None,

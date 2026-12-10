@@ -50,6 +50,8 @@ use brain_db_sdk::wire::types::{
     StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
     TraversalStepWire, UnlinkResponse, WelcomePayload,
 };
+use serde_json::json;
+
 use brain_edge::port::{CredentialResolver, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
 
@@ -510,6 +512,7 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::EncodeReq.as_u16() {
+        let request: EncodeRequest = from_cbor_bytes(request_body(f)).expect("decode encode");
         send_frame(
             sock,
             Opcode::EncodeResp,
@@ -520,15 +523,15 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 salience: 0.42,
                 auto_edges_added: 2,
                 lsn: 1,
-                space_id: [0; 16],
-                session_id: 0,
+                space_id: id16(0x31),
+                session_id: 17,
                 kind: MemoryKindWire::Semantic,
                 created_at_unix_nanos: 1_700_000_000,
                 edges_out_count: 2,
-                embedding_model_fp: [0; 16],
-                pending_stages: vec![],
+                embedding_model_fp: id16(0x42),
+                pending_stages: vec![brain_db_sdk::wire::types::StageKind::Extractor],
                 has_active_schema: true,
-                trace: None,
+                trace: (!request.wait.is_ack()).then(sample_encode_trace),
             },
         )
         .await;
@@ -567,7 +570,10 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 is_final: true,
                 cumulative_count: 2,
                 estimated_remaining: Some(0),
-                trace: None,
+                trace: from_cbor_bytes::<RecallRequest>(request_body(f))
+                    .expect("decode recall")
+                    .trace
+                    .then(|| Box::new(sample_recall_trace())),
             },
         )
         .await;
@@ -1649,7 +1655,7 @@ async fn capabilities_maps_shard_flags() {
 }
 
 #[tokio::test]
-async fn encode_returns_memory_id_and_receipt() {
+async fn passthrough_receipt_in_body_and_header() {
     let state = mock_state().await;
     let (status, headers, body) = send_with_headers(
         state,
@@ -1675,6 +1681,20 @@ async fn encode_returns_memory_id_and_receipt() {
     assert_eq!(receipt["stages_us"], serde_json::json!({"respond": 4}));
     assert_eq!(receipt["outcome"], serde_json::json!({"kind": "ok"}));
     assert!(receipt.get("rows_scanned").is_none(), "{receipt}");
+
+    for (method, path, request, opcode) in [
+        ("POST", "/v1/recall", Some(RECALL_BODY), Opcode::RecallReq),
+        ("GET", "/v1/memories", None, Opcode::MemoryListReq),
+    ] {
+        let (status, headers, body) =
+            send_with_headers(mock_state().await, method, path, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let id = headers["brain-server-request-id"].to_str().unwrap();
+        assert_eq!(id.len(), 32);
+        assert_eq!(body["receipt"]["server_request_id"], id);
+        assert_eq!(body["receipt"]["op"], opcode.as_u16());
+        assert_eq!(body["receipt"]["outcome"], json!({"kind": "ok"}));
+    }
 }
 
 /// Drive a recall through the real router and return what Brain was sent.
@@ -1908,7 +1928,7 @@ async fn relation_list_to_side() {
 }
 
 #[tokio::test]
-async fn memory_list_flattens_frames_and_surfaces_cursor() {
+async fn passthrough_list_keeps_every_field() {
     // Two streamed frames; the client flattens both items and the tail cursor
     // is surfaced as hex.
     let state = mock_state().await;
@@ -1918,6 +1938,22 @@ async fn memory_list_flattens_frames_and_surfaces_cursor() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["relation_count"], 3);
     assert_eq!(body["next_cursor"], "2aff");
+    assert_eq!(body["cumulative_count"], 2);
+    assert_eq!(body["is_final"], true);
+    for (row, tag) in items.iter().zip([0xc1, 0xc2]) {
+        assert_eq!(
+            *row,
+            json!({
+                "memory_id": u128::from_be_bytes([tag; 16]).to_string(),
+                "space_id": "00000000-0000-0000-0000-000000000000",
+                "session_id": 0, "text": "row", "kind": 1, "state": 0,
+                "created_at_unix_nanos": 10, "occurred_at_unix_nanos": 0,
+                "last_accessed_at_unix_nanos": 11, "salience": 0.5, "access_count": 2,
+                "source_request_id": "00000000000000000000000000000000",
+                "statement_count": 1, "entity_count": 2, "relation_count": 3
+            })
+        );
+    }
 }
 
 #[tokio::test]
@@ -3120,7 +3156,7 @@ async fn native_exhaustion_uses_the_resource_code() {
 /// A category from a newer Brain is answered, not panicked on: a 502
 /// `engine.error` whose engine detail is withheld, on a write and a read.
 #[tokio::test]
-async fn an_unknown_error_category_is_a_502_with_the_detail_withheld() {
+async fn passthrough_engine_code_on_5xx() {
     let raw = RawErrorResponse {
         code: ErrorCodeWire::InvalidArgument as u16,
         category: 42,
@@ -3146,5 +3182,296 @@ async fn an_unknown_error_category_is_a_502_with_the_detail_withheld() {
             "the engine's text must not reach the caller: {message}"
         );
         assert_eq!(json["engine_code"], "invalid_argument", "{json}");
+    }
+
+    for (category, code, status, problem_type, engine_code) in [
+        (
+            ErrorCategoryWire::Internal,
+            ErrorCodeWire::StorageError,
+            StatusCode::BAD_GATEWAY,
+            "engine.error",
+            "storage_error",
+        ),
+        (
+            ErrorCategoryWire::Protocol,
+            ErrorCodeWire::MalformedPayload,
+            StatusCode::BAD_GATEWAY,
+            "engine.error",
+            "malformed_payload",
+        ),
+        (
+            ErrorCategoryWire::Unavailable,
+            ErrorCodeWire::ShardUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine.unavailable",
+            "shard_unavailable",
+        ),
+        (
+            ErrorCategoryWire::OperatorIntervention,
+            ErrorCodeWire::ShardStorageFaulted,
+            StatusCode::BAD_GATEWAY,
+            "engine.operator_intervention",
+            "shard_storage_faulted",
+        ),
+        (
+            ErrorCategoryWire::ResourceExhausted,
+            ErrorCodeWire::OutOfDisk,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine.unavailable",
+            "out_of_disk",
+        ),
+    ] {
+        let refusal = ErrorResponse {
+            code,
+            category,
+            message: "private engine detail".into(),
+            details: None,
+            retry_after_ms: None,
+        };
+        let (actual, body, mock) = scripted(
+            Script::refusing(&refusal),
+            "POST",
+            "/v1/memories",
+            Some(ENCODE_BODY),
+        )
+        .await;
+        assert_eq!(actual, status, "{body}");
+        assert_eq!(body["type"], problem_type);
+        assert_eq!(body["engine_code"], engine_code);
+        assert!(
+            !body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("private engine detail")
+        );
+        assert_eq!(mock.opcodes(), [Opcode::EncodeReq.as_u16()]);
+    }
+}
+
+const ENCODE_BODY: &str = r#"{"text":"remember this"}"#;
+const RECALL_BODY: &str = r#"{"query":"dark mode"}"#;
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+fn captured_options(handle: &Script, opcode: Opcode) -> Vec<RequestEnvelope> {
+    handle
+        .frames()
+        .iter()
+        .filter(|frame| frame.opcode == opcode.as_u16())
+        .map(|frame| {
+            from_cbor_prefix(&frame.payload)
+                .expect("decode request envelope")
+                .0
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn passthrough_idempotency_key_forwarded() {
+    let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let ordinary = mock_state_for(addr);
+    let delegated = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    for state in [ordinary.clone(), ordinary, delegated] {
+        let response = brain_edge::app::router(state)
+            .oneshot(
+                Request::post("/v1/memories")
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "caller-key")
+                    .body(Body::from(ENCODE_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let options = captured_options(&handle, Opcode::EncodeReq);
+    let bound = brain_db_sdk::idempotency::native_key(
+        "acme",
+        "11000000-0000-0000-0000-00000000002a",
+        "caller-key",
+    );
+    let delegated = brain_db_sdk::idempotency::native_key("acme", "support-bot", "caller-key");
+    assert_ne!(bound, delegated);
+    assert_eq!(
+        options
+            .iter()
+            .map(|envelope| envelope.idempotency_key)
+            .collect::<Vec<_>>(),
+        [Some(bound), Some(bound), Some(delegated)]
+    );
+}
+
+#[tokio::test]
+async fn passthrough_idempotency_key_invalid() {
+    for value in [String::new(), "has space".into(), "a".repeat(256)] {
+        let (status, body, mock) = delegated(
+            Script::default(),
+            "/v1/memories",
+            ENCODE_BODY,
+            &[("idempotency-key", &value)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["type"], "idempotency_key.invalid");
+        assert_eq!(mock.opcodes().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn passthrough_traceparent_forwarded() {
+    let (status, body, mock) = delegated(
+        Script::default(),
+        "/v1/recall",
+        RECALL_BODY,
+        &[("traceparent", TRACEPARENT), ("tracestate", "vendor=value")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let options = captured_options(&mock, Opcode::RecallReq);
+    let [options] = options.as_slice() else {
+        panic!("expected one native recall")
+    };
+    let context = options
+        .trace_context
+        .as_ref()
+        .expect("native trace context");
+    assert_eq!(&context.traceparent, TRACEPARENT.as_bytes());
+    assert_eq!(context.tracestate.as_deref(), Some("vendor=value"));
+}
+
+#[tokio::test]
+async fn passthrough_malformed_traceparent() {
+    let bad_state = "a".repeat(513);
+    for headers in [
+        &[("traceparent", "short")][..],
+        &[(
+            "traceparent",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )],
+        &[(
+            "traceparent",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        )],
+        &[(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        )],
+        &[(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0G",
+        )],
+        &[("traceparent", TRACEPARENT), ("tracestate", &bad_state)],
+        &[("tracestate", "vendor=value")],
+    ] {
+        let (status, body, mock) =
+            delegated(Script::default(), "/v1/recall", RECALL_BODY, headers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{headers:?}: {body}");
+        assert_eq!(body["type"], "trace_context.invalid");
+        assert_eq!(mock.opcodes().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn passthrough_encode_keeps_every_field() {
+    let (status, mut body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/memories",
+        Some(r#"{"text":"remember this","wait":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body.as_object_mut()
+        .unwrap()
+        .remove("receipt")
+        .expect("receipt");
+    assert_eq!(
+        body,
+        json!({
+            "memory_id": "12345", "was_deduplicated": false, "salience": 0.42,
+            "kind": 1, "created_at_unix_nanos": 1_700_000_000, "auto_edges_added": 2,
+            "lsn": 1, "space_id": "31313131-3131-3131-3131-313131313131", "session_id": 17,
+            "edges_out_count": 2, "embedding_model_fp": "42424242424242424242424242424242",
+            "pending_stages": [2], "has_active_schema": true, "trace": sample_encode_trace()
+        })
+    );
+}
+
+#[tokio::test]
+async fn passthrough_recall_keeps_every_field() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","include_trace":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["shape"], "passages");
+    assert_eq!(
+        body["shape_disposition"],
+        json!(brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared)
+    );
+    assert_eq!(body["claims"], json!([]));
+    assert_eq!(body["claims_next_cursor"], json!([]));
+    assert_eq!(body["evidence_complete"], true);
+    assert_eq!(body["is_final"], true);
+    assert_eq!(body["cumulative_count"], 2);
+    assert_eq!(body["estimated_remaining"], 0);
+    assert_eq!(body["trace"]["total_latency_ms"], 1.5);
+    assert!(body["trace"].is_object());
+    assert_eq!(
+        body["memories"][0],
+        json!({
+            "memory_id": "170", "text": "first hit", "similarity_score": 0.0,
+            "confidence": 0.8, "salience": 0.5, "kind": 1,
+            "space_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "session_id": 0,
+            "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
+            "edges": null, "contributing_retrievers": [], "fused_score": 0.0635,
+            "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
+            "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
+            "occurred_at_unix_nanos": null, "edges_out_count": 0, "edges_in_count": 0
+        })
+    );
+}
+
+fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
+    serde_json::from_value(json!({
+        "retrievers": [], "space_reads": [],
+        "filter_chain": {
+            "before": 2, "after_type": 2, "after_temporal": 2, "after_confidence": 2,
+            "after_tombstone": 2, "after_supersession": 2, "after_as_of": 2, "after_limit": 2,
+            "dropped_by_type": [], "dropped_by_temporal": [], "dropped_by_confidence": [],
+            "dropped_by_tombstone": [], "dropped_by_supersession": [],
+            "dropped_by_as_of": [], "dropped_by_limit": []
+        },
+        "rerank": null, "total_latency_ms": 1.5, "fusion": null,
+        "assembly": {
+            "graph_only_demoted": [], "statement_sourced": [],
+            "projector_dropped": [], "order_into_resolution": []
+        },
+        "resolution": {
+            "outcome": brain_db_sdk::wire::types::RecallTraceResolutionOutcome::NotDeclared,
+            "gaps": []
+        },
+        "embed": {"cue_latency_ms": 1.25, "query_latency_ms": 0.0, "query_reused_cue": true}
+    }))
+    .expect("recall trace fixture")
+}
+
+fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
+    use brain_db_sdk::wire::types::{EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup};
+    EncodeTrace {
+        stages: Vec::new(),
+        artifacts: EncodeTraceArtifacts {
+            entities: Vec::new(),
+            statements: Vec::new(),
+            relations: Vec::new(),
+            indexes: Vec::new(),
+            dedup: EncodeTraceDedup {
+                was_deduplicated: false,
+                matched_memory_id: None,
+            },
+        },
+        total_latency_us: 22,
     }
 }

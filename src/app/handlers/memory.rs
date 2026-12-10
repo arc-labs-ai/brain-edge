@@ -94,13 +94,7 @@ pub async fn recall(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.recall_frames(&req, &options).await;
     let (frames, metadata) = split_answer(out)?;
-    let trace = RecallResponseDto::serialize_trace(&frames)
-        .map_err(|error| ApiError::internal(error.to_string()));
-    let trace = match trace {
-        Ok(trace) => trace,
-        Err(error) => return Err(metadata.refusal(error)),
-    };
-    Ok(metadata.json(RecallResponseDto::from_frames_with_trace(frames, trace)))
+    Ok(metadata.json(RecallResponseDto::from_frames(frames)))
 }
 
 /// `GET /v1/memories` — paginated enumeration of the caller's memories.
