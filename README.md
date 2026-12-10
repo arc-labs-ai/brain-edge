@@ -311,6 +311,12 @@ These status/code pairs are worth knowing before the first write:
 | `400` | `scope.space_required` | The forwarded memory request has no resolved space. `engine_code` is `space_required` |
 | `400` | `bad_request` | Message begins `space not found`: a read named a space that was never created. `POST /v1/spaces` creates it |
 
+On an exact space, a nonempty `properties` blob in `POST /v1/relations`
+or `POST /v1/relations/{id}/supersede` yields `400` `bad_request` with
+`engine_code` `exact_space_unsupported`. Ordinary engine input validation,
+such as invalid evidence on relation creation, yields `400` `bad_request` with
+`engine_code` `invalid_argument`.
+
 Authentication and permission refusals take precedence over these space refusals.
 
 **The wire proxy** is opt-in and separate from the HTTP surface. With

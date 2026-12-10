@@ -37,14 +37,14 @@ use brain_db_sdk::wire::types::{
     MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
     PingRequest, PlanResponseFrame, PlanStatus, PlanStep, PongResponse, ReasonResponseFrame,
     ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
-    RelationListFromResponseFrame, RelationListToResponseFrame, RelationTraverseResponseFrame,
-    RelationView, ResolutionOutcomeWire, SchemaGetResponse, SchemaReplaceResponse,
-    SchemaUploadResponse, SchemaValidateResponse, ServerFeatures, SessionCreateResponse,
-    SessionDeleteResponse, SessionListResponse, SessionView, SpaceCreateResponse,
-    SpaceDeleteResponse, SpacePermissions, StatementCreateRequest, StatementCreateResponse,
-    StatementGetResponse, StatementKindWire, StatementListResponseFrame, StatementObjectWire,
-    StatementValueWire, StatementView, TransitionKind, TraversalPathWire, TraversalStepWire,
-    UnlinkResponse, WelcomePayload,
+    RelationListFromResponseFrame, RelationListToResponseFrame, RelationSupersedeRequest,
+    RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, SchemaGetResponse,
+    SchemaReplaceResponse, SchemaUploadResponse, SchemaValidateResponse, ServerFeatures,
+    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
+    SpaceCreateResponse, SpaceDeleteResponse, SpacePermissions, StatementCreateRequest,
+    StatementCreateResponse, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
+    StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
+    TraversalStepWire, UnlinkResponse, WelcomePayload,
 };
 use brain_edge::port::{CredentialResolver, MeterEvent, MeteringSink, Outcome, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
@@ -2587,6 +2587,10 @@ const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 4] = [
     ),
 ];
 
+const RELATION_PROPERTIES_BODY: &str = r#"{"relation_type":"brain:knows","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212","properties":"0a0b"}"#;
+const RELATION_SUPERSEDE_PATH: &str =
+    "/v1/relations/10101010-1010-1010-1010-101010101010/supersede";
+
 #[tokio::test]
 async fn space_refusal_maps_both_native_codes_on_all_routes() {
     for (wire_code, problem_code, engine_code) in [
@@ -2622,7 +2626,14 @@ async fn space_refusal_preserves_missing_key_precedence() {
     }))
     .await;
     let state = EdgeState::new(config(brain_addr));
-    for (path, body, _) in SPACE_REFUSAL_ROUTES {
+    for (path, body) in SPACE_REFUSAL_ROUTES
+        .map(|(path, body, _)| (path, body))
+        .into_iter()
+        .chain([
+            ("/v1/relations", RELATION_PROPERTIES_BODY),
+            (RELATION_SUPERSEDE_PATH, RELATION_PROPERTIES_BODY),
+        ])
+    {
         let (status, json) = send(state.clone(), "POST", path, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {json}");
         assert_eq!(json["error"]["code"], "unauthorized", "{path}: {json}");
@@ -2634,16 +2645,23 @@ async fn space_refusal_preserves_missing_key_precedence() {
     );
 }
 
+fn assert_passed_through(route: &str, status: StatusCode, body: &serde_json::Value, message: &str) {
+    assert_validation_refusal(route, status, body, message, "invalid_argument");
+}
+
 /// A Validation refusal reaches the caller as a 400 `bad_request` with
 /// Brain's message unchanged and the exact engine code beside it.
-fn assert_passed_through(route: &str, status: StatusCode, body: &serde_json::Value, message: &str) {
+fn assert_validation_refusal(
+    route: &str,
+    status: StatusCode,
+    body: &serde_json::Value,
+    message: &str,
+    engine_code: &str,
+) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
     assert_eq!(body["error"]["code"], "bad_request", "{route}: {body}");
     assert_eq!(body["error"]["message"], message, "{route}: {body}");
-    assert_eq!(
-        body["error"]["engine_code"], "invalid_argument",
-        "{route}: {body}"
-    );
+    assert_eq!(body["error"]["engine_code"], engine_code, "{route}: {body}");
     assert!(
         body["error"].get("request_id").is_none(),
         "{route}: nothing was withheld, so no request id is quoted: {body}"
@@ -2661,7 +2679,6 @@ async fn exact_space_refusals_reach_the_caller_as_400_with_the_message_intact() 
     let merge_path = format!("/v1/entities/{ENTITY}/merge");
     let unmerge_path = format!("/v1/entities/{ENTITY}/unmerge");
     let relation_path = format!("/v1/relations/{RELATION}");
-    let relation_supersede_path = format!("/v1/relations/{RELATION}/supersede");
     let statement_path = format!("/v1/statements/{STATEMENT}");
     let statement_supersede_path = format!("/v1/statements/{STATEMENT}/supersede");
 
@@ -2703,7 +2720,7 @@ async fn exact_space_refusals_reach_the_caller_as_400_with_the_message_intact() 
         ),
         (
             "POST",
-            relation_supersede_path.as_str(),
+            RELATION_SUPERSEDE_PATH,
             Some(relation_body),
             Opcode::RelationSupersedeReq,
             graph_refusal("RELATION_SUPERSEDE"),
@@ -2733,41 +2750,59 @@ async fn exact_space_refusals_reach_the_caller_as_400_with_the_message_intact() 
 
     for (method, path, body, opcode, message) in cases {
         let route = format!("{method} {path}");
-        let script = Script::refusing(&invalid_argument(&message));
+        let script = Script::refusing(&ErrorResponse {
+            code: ErrorCodeWire::ExactSpaceUnsupported,
+            ..invalid_argument(&message)
+        });
         let (status, json, handle) = scripted(script, method, path, body).await;
         assert_eq!(
             handle.opcodes(),
             vec![opcode.as_u16()],
             "{route} sends {opcode:?} and nothing else"
         );
-        assert_passed_through(&route, status, &json, &message);
+        assert_validation_refusal(&route, status, &json, &message, "exact_space_unsupported");
     }
 }
 
-/// A relation create carrying properties is refused by an exact space; the
-/// properties reach Brain, and Brain's refusal reaches the caller.
 #[tokio::test]
-async fn relation_create_with_properties_is_refused_with_the_message_intact() {
-    let message = "RELATION_CREATE properties are not supported on an exact space";
-    let script = Script::refusing(&invalid_argument(message));
-    let (status, json, handle) = scripted(
-        script,
-        "POST",
-        "/v1/relations",
-        Some(
-            r#"{"relation_type":"brain:knows","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212","properties":"0a0b"}"#,
+async fn relation_properties_space_refusal_uses_the_engine_code() {
+    for (path, opcode, message) in [
+        (
+            "/v1/relations",
+            Opcode::RelationCreateReq,
+            "RELATION_CREATE properties are not supported on an exact space".to_owned(),
         ),
-    )
-    .await;
-
-    let frames = handle.frames();
-    let create = frames
-        .iter()
-        .find(|f| f.opcode == Opcode::RelationCreateReq.as_u16())
-        .expect("the create reached Brain");
-    let req: RelationCreateRequest = from_cbor_bytes(&create.payload).expect("decode create");
-    assert_eq!(req.properties_blob, vec![0x0a, 0x0b]);
-    assert_passed_through("POST /v1/relations", status, &json, message);
+        (
+            RELATION_SUPERSEDE_PATH,
+            Opcode::RelationSupersedeReq,
+            "RELATION_SUPERSEDE properties are not supported on an exact space".to_owned(),
+        ),
+    ] {
+        for (wire_code, engine_code) in [
+            (0x004E, "exact_space_unsupported"),
+            (0x0040, "invalid_argument"),
+        ] {
+            let script = Script::refusing(&RawErrorResponse {
+                code: wire_code,
+                category: ErrorCategoryWire::Validation as u8,
+                message: message.clone(),
+                details: None,
+                retry_after_ms: None,
+            });
+            let (status, json, handle) =
+                scripted(script, "POST", path, Some(RELATION_PROPERTIES_BODY)).await;
+            assert_eq!(handle.opcodes(), vec![opcode.as_u16()], "{path}");
+            let properties = if opcode == Opcode::RelationCreateReq {
+                sent::<RelationCreateRequest>(&handle, opcode).properties_blob
+            } else {
+                sent::<RelationSupersedeRequest>(&handle, opcode)
+                    .new_relation
+                    .properties_blob
+            };
+            assert_eq!(properties, vec![0x0a, 0x0b], "{path}");
+            assert_validation_refusal(path, status, &json, &message, engine_code);
+        }
+    }
 }
 
 /// The read routes, each with the opcode it sends first.
