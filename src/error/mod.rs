@@ -149,16 +149,9 @@ fn exhausted_status_and_code(wire_code: ErrorCodeWire) -> (StatusCode, &'static 
         ErrorCodeWire::OutOfSlots | ErrorCodeWire::OutOfDisk | ErrorCodeWire::OutOfMemory => {
             (StatusCode::SERVICE_UNAVAILABLE, "engine.unavailable")
         }
-        // Every other exhaustion verdict is a ceiling that belongs to the
-        // caller: the named quota codes — stream count, transaction count,
-        // transaction size — and any exhaustion code this build cannot name.
-        // A 429 says the ceiling is yours and will not move for a retry,
-        // where a 503 would promise capacity coming back; guessing retryable
-        // for a condition we cannot name is how a client spins forever, the
-        // same rule as Unknown and OperatorIntervention. Which ceiling it was
-        // still reaches the caller as `engine_code`, from the slug table, for
-        // every code that build knows.
-        _ => (StatusCode::TOO_MANY_REQUESTS, "quota.exceeded"),
+        // Engine ceilings use resource.exhausted. Known conditions carry an
+        // engine_code that identifies the ceiling.
+        _ => (StatusCode::TOO_MANY_REQUESTS, "resource.exhausted"),
     }
 }
 

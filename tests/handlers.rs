@@ -3037,6 +3037,52 @@ struct RawErrorResponse {
     retry_after_ms: Option<u32>,
 }
 
+#[tokio::test]
+async fn native_exhaustion_uses_the_resource_code() {
+    for (code, engine_code) in [
+        (
+            ErrorCodeWire::StreamLimitExceeded as u16,
+            Some("stream_limit_exceeded"),
+        ),
+        (
+            ErrorCodeWire::TransactionLimitExceeded as u16,
+            Some("transaction_limit_exceeded"),
+        ),
+        (
+            ErrorCodeWire::TransactionTooLarge as u16,
+            Some("transaction_too_large"),
+        ),
+        (0xfffe, None),
+    ] {
+        let script = Script::refusing(&RawErrorResponse {
+            code,
+            category: ErrorCategoryWire::ResourceExhausted as u8,
+            message: "engine resource ceiling".into(),
+            details: None,
+            retry_after_ms: None,
+        });
+        let (addr, handle) = spawn_scripted_mock(script).await;
+        let (state, _) = state_and_meter_for(addr);
+        let (status, headers, body) = send_with_headers(state, "GET", "/v1/statements", None).await;
+
+        assert_eq!(handle.opcodes(), vec![Opcode::StatementListReq.as_u16()]);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "resource.exhausted");
+        assert_eq!(body["error"]["message"], "engine resource ceiling");
+        assert_eq!(
+            body["error"]
+                .get("engine_code")
+                .and_then(serde_json::Value::as_str),
+            engine_code
+        );
+        if engine_code.is_none() {
+            assert!(body["error"].get("engine_code").is_none(), "{body}");
+        }
+        assert!(body["error"].get("resets_at").is_none(), "{body}");
+        assert!(!headers.contains_key(axum::http::header::RETRY_AFTER));
+    }
+}
+
 /// A category from a newer Brain is answered, not panicked on: a 502
 /// `engine.error` whose engine detail is withheld, on a write and a read.
 #[tokio::test]
