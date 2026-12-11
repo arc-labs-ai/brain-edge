@@ -495,11 +495,36 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
     }
 }
 
+/// Echo a credential PUT back as stored, with a fixed fingerprint and time.
+async fn answer_credential_put(sock: &mut TcpStream, f: &Frame, sid: u32) {
+    use brain_db_sdk::wire::types::{LlmCredentialPutRequest, LlmCredentialPutResponse};
+
+    let request: LlmCredentialPutRequest =
+        from_cbor_bytes(request_body(f)).expect("credential PUT request");
+    send_frame(
+        sock,
+        Opcode::LlmCredentialPutResp,
+        sid,
+        &LlmCredentialPutResponse {
+            kind: request.kind,
+            provider: request.provider,
+            model: request.model,
+            base_url: request.base_url,
+            fingerprint: "…-key".into(),
+            created_at_unix_nanos: 7_999_999_999,
+            replaced: false,
+        },
+    )
+    .await;
+}
+
 async fn dispatch(sock: &mut TcpStream, f: &Frame) {
     let sid = f.stream_id;
     let op = f.opcode;
 
-    if op == Opcode::Ping.as_u16() {
+    if op == Opcode::LlmCredentialPutReq.as_u16() {
+        answer_credential_put(sock, f, sid).await;
+    } else if op == Opcode::Ping.as_u16() {
         let ping: PingRequest = from_cbor_bytes(&f.payload).expect("decode ping");
         send_frame(
             sock,
@@ -1339,6 +1364,7 @@ fn config(brain_addr: std::net::SocketAddr) -> EdgeConfig {
         wire_listen_addr: None,
         wire_rate_capacity: 0,
         wire_rate_refill_per_sec: 0,
+        provider_default_models: brain_edge::config::ProviderDefaultModels::default(),
         // The mock Brain speaks the plain wire protocol.
         brain_tls: None,
     }
@@ -1982,7 +2008,16 @@ async fn memory_inspect_404s_an_id_the_engine_does_not_have() {
     let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/memories/99/inspect", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["type"], "not_found");
+    assert_eq!(body["code"], "resource.not_found");
+    assert_eq!(
+        body["type"],
+        "https://errors.arc-labs.ai/resource/not-found"
+    );
+    assert_eq!(body["instance"], "/v1/memories/{id}/inspect");
+    assert!(
+        body["trace_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{body}"
+    );
     assert_eq!(body["engine_code"], "memory_not_found");
     assert_eq!(
         body["receipt"]["outcome"],
@@ -2029,7 +2064,7 @@ async fn memory_inspect_rate_limit_returns_retry_hint() {
     let (status, headers, body) =
         send_with_headers(state, "GET", "/v1/memories/98/inspect", None).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["type"], "rate_limited");
+    assert_eq!(body["code"], "rate_limited");
     assert_eq!(headers["retry-after"], "2");
 }
 
@@ -2270,7 +2305,8 @@ async fn erasing_a_space_refuses_a_request_body() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["type"], "bad_request");
+    assert_eq!(body["code"], "request.malformed");
+    assert_eq!(body["instance"], "/v1/spaces");
     let message = body["detail"].as_str().expect("a message");
     assert!(message.contains("takes no request body"), "{message}");
     assert!(
@@ -2680,7 +2716,7 @@ const RELATION_SUPERSEDE_PATH: &str =
 async fn space_refusal_maps_native_codes_on_applicable_routes() {
     for (wire_code, problem_code, engine_code) in [
         (0x004D, "scope.space_required", "space_required"),
-        (0x004E, "bad_request", "exact_space_unsupported"),
+        (0x004E, "request.invalid", "exact_space_unsupported"),
     ] {
         let reasoning = if wire_code == 0x004D {
             REASONING_ROUTES.as_slice()
@@ -2699,7 +2735,7 @@ async fn space_refusal_maps_native_codes_on_applicable_routes() {
                 scripted(Script::refusing(&refusal), "POST", path, Some(body)).await;
             assert_eq!(handle.opcodes(), vec![opcode.as_u16()], "{path}");
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {json}");
-            assert_eq!(json["type"], problem_code, "{path}: {json}");
+            assert_eq!(json["code"], problem_code, "{path}: {json}");
             assert_eq!(json["engine_code"], engine_code, "{path}: {json}");
         }
     }
@@ -2726,7 +2762,7 @@ async fn space_refusal_preserves_missing_key_precedence() {
     {
         let (status, json) = send(state.clone(), "POST", path, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {json}");
-        assert_eq!(json["type"], "unauthorized", "{path}: {json}");
+        assert_eq!(json["code"], "auth.missing_key", "{path}: {json}");
         assert!(json.get("engine_code").is_none(), "{path}: {json}");
     }
     assert!(
@@ -2739,7 +2775,7 @@ fn assert_passed_through(route: &str, status: StatusCode, body: &serde_json::Val
     assert_validation_refusal(route, status, body, message, "invalid_argument");
 }
 
-/// A Validation refusal reaches the caller as a 400 `bad_request` with
+/// A Validation refusal reaches the caller as a 400 `request.invalid` with
 /// Brain's message unchanged and the exact engine code beside it.
 fn assert_validation_refusal(
     route: &str,
@@ -2749,7 +2785,7 @@ fn assert_validation_refusal(
     engine_code: &str,
 ) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {body}");
-    assert_eq!(body["type"], "bad_request", "{route}: {body}");
+    assert_eq!(body["code"], "request.invalid", "{route}: {body}");
     assert_eq!(body["detail"], message, "{route}: {body}");
     assert_eq!(body["engine_code"], engine_code, "{route}: {body}");
     assert!(
@@ -2961,7 +2997,7 @@ async fn a_not_found_frame_on_a_read_route_is_a_404() {
         });
         let (status, json, _handle) = scripted(script, method, &path, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {json}");
-        assert_eq!(json["type"], "not_found", "{route}: {json}");
+        assert_eq!(json["code"], "resource.not_found", "{route}: {json}");
         assert_eq!(json["detail"], message, "{route}: {json}");
     }
 }
@@ -3034,7 +3070,7 @@ async fn a_refused_provision_maps_by_category() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-    assert_eq!(json["type"], "forbidden");
+    assert_eq!(json["code"], "auth.forbidden");
     assert_eq!(json["engine_code"], "permission_denied");
 
     let (status, json, _) = scripted(
@@ -3051,7 +3087,7 @@ async fn a_refused_provision_maps_by_category() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
-    assert_eq!(json["type"], "engine.error");
+    assert_eq!(json["code"], "engine.error");
     let message = json["detail"].as_str().expect("a message");
     assert!(
         !message.contains("wal") && !message.contains("shard"),
@@ -3060,15 +3096,250 @@ async fn a_refused_provision_maps_by_category() {
     assert_eq!(json["engine_code"], "invalid_argument", "{json}");
 }
 
-async fn put_credential(state: EdgeState) -> (StatusCode, serde_json::Value) {
-    send(
-        state,
-        "PUT",
-        "/v1/llm-credential",
-        Some(r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"fixture-key"}"#),
-    )
-    .await
+async fn put_credential(
+    state: EdgeState,
+    body: &str,
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    send_with_headers(state, "PUT", "/v1/llm-credential", Some(body)).await
 }
+
+fn assert_credential_put_problem(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+    expected_status: StatusCode,
+    code: &str,
+) {
+    assert_eq!(status, expected_status, "{body}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(
+        body["type"],
+        format!(
+            "https://errors.arc-labs.ai/{}",
+            code.replace('.', "/").replace('_', "-")
+        )
+    );
+    assert_eq!(body["status"], status.as_u16());
+    assert_eq!(body["title"], status.canonical_reason().expect("reason"));
+    assert_eq!(body["code"], code);
+    assert_eq!(body["instance"], "/v1/llm-credential");
+    let request_id = headers["x-request-id"].to_str().expect("request ID");
+    assert_ne!(request_id, "");
+    assert_eq!(body["trace_id"], request_id);
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty())
+    );
+    assert!(!body.to_string().contains("fixture-key"));
+    if status != StatusCode::UNPROCESSABLE_ENTITY {
+        assert!(body.get("errors").is_none());
+    }
+}
+
+async fn assert_credential_registered(
+    input: &str,
+    defaults: brain_edge::config::ProviderDefaultModels,
+    provider: &str,
+    model: &str,
+    base_url: &str,
+) {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let mut cfg = config(addr);
+    cfg.provider_default_models = defaults;
+    let state = EdgeState::with_resolver(cfg, Arc::new(AcceptingResolver));
+    let (status, headers, body) = put_credential(state, input).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+    let native: brain_db_sdk::wire::types::LlmCredentialPutRequest =
+        sent(&script, Opcode::LlmCredentialPutReq);
+    assert_eq!(native.kind, provider);
+    assert_eq!(native.provider, provider);
+    assert_eq!(native.model, model);
+    assert_eq!(native.base_url, base_url);
+    assert_eq!(native.api_key, "fixture-key");
+    let mut body = body;
+    let receipt = body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("receipt"))
+        .expect("a registration carries its receipt");
+    assert_eq!(receipt["op"], Opcode::LlmCredentialPutReq.as_u16());
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "fingerprint": "…-key",
+            "created_at": 7,
+        })
+    );
+}
+
+#[tokio::test]
+async fn put_without_model_uses_provider_default() {
+    assert_credential_registered(
+        r#"{"provider":" OpenAI ","api_key":"fixture-key"}"#,
+        brain_edge::config::ProviderDefaultModels::default(),
+        "openai",
+        "gpt-4o-mini",
+        "https://api.openai.com/v1",
+    )
+    .await;
+    assert_credential_registered(
+        r#"{"provider":"ANTHROPIC","api_key":"fixture-key","model":null}"#,
+        brain_edge::config::ProviderDefaultModels::default(),
+        "anthropic",
+        "claude-haiku-4-5",
+        "https://api.anthropic.com/v1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn put_with_model_keeps_it() {
+    assert_credential_registered(
+        r#"{"provider":"openai","api_key":"fixture-key","model":"caller-model"}"#,
+        brain_edge::config::ProviderDefaultModels::default(),
+        "openai",
+        "caller-model",
+        "https://api.openai.com/v1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn default_model_comes_from_config() {
+    let defaults = brain_edge::config::ProviderDefaultModels::new(
+        "configured-openai".into(),
+        "configured-anthropic".into(),
+    )
+    .expect("valid configured models");
+    assert_credential_registered(
+        r#"{"provider":"openai","api_key":"fixture-key"}"#,
+        defaults.clone(),
+        "openai",
+        "configured-openai",
+        "https://api.openai.com/v1",
+    )
+    .await;
+    assert_credential_registered(
+        r#"{"provider":"anthropic","api_key":"fixture-key"}"#,
+        defaults,
+        "anthropic",
+        "configured-anthropic",
+        "https://api.anthropic.com/v1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn put_unknown_provider_is_422() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    for provider in ["unknown", "", "fixture-key"] {
+        let input = serde_json::json!({"provider": provider, "api_key": "fixture-key"});
+        let (status, headers, body) = put_credential(state.clone(), &input.to_string()).await;
+
+        assert_credential_put_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        );
+        assert_eq!(
+            body["errors"],
+            serde_json::json!([{
+                "field": "provider",
+                "code": "unsupported",
+                "message": "expected one of openai, anthropic",
+            }])
+        );
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn put_credential_malformed_and_invalid_bodies_are_distinct() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    for (input, expected_status, code) in [
+        (
+            r#"{"api_key":"fixture-key","#,
+            StatusCode::BAD_REQUEST,
+            "request.malformed",
+        ),
+        (
+            r#"{"provider":"fixture-key"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+        (
+            r#"{"api_key":"fixture-key"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+        (
+            r#"{"provider":"openai","api_key":"fixture-key","model":42}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (status, headers, body) = put_credential(state.clone(), input).await;
+        assert_credential_put_problem(status, &headers, &body, expected_status, code);
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn put_credential_blank_model_is_not_defaulted() {
+    for model in ["", "   "] {
+        let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_argument(
+            "model must not be empty",
+        )))
+        .await;
+        let input = serde_json::json!({"provider":"openai","api_key":"fixture-key","model":model});
+        let (status, headers, body) =
+            put_credential(mock_state_for(addr), &input.to_string()).await;
+
+        assert_credential_put_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        );
+        assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+        let native: brain_db_sdk::wire::types::LlmCredentialPutRequest =
+            sent(&script, Opcode::LlmCredentialPutReq);
+        assert_eq!(native.model, model);
+    }
+}
+
+#[tokio::test]
+async fn put_credential_requires_tenant_authentication() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let (status, headers, body) = put_credential(
+        EdgeState::new(config(addr)),
+        r#"{"provider":"openai","api_key":"fixture-key"}"#,
+    )
+    .await;
+
+    assert_credential_put_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNAUTHORIZED,
+        "auth.missing_key",
+    );
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+}
+
+const EXPLICIT_CREDENTIAL: &str =
+    r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"fixture-key"}"#;
 
 #[tokio::test]
 async fn put_credential_store_failure_answers_store_failed() {
@@ -3080,11 +3351,16 @@ async fn put_credential_store_failure_answers_store_failed() {
         retry_after_ms: None,
     }))
     .await;
-    let (status, body) = put_credential(mock_state_for(addr)).await;
+    let (status, headers, body) = put_credential(mock_state_for(addr), EXPLICIT_CREDENTIAL).await;
 
     assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body["type"], "llm_credential.store_failed", "{body}");
+    assert_credential_put_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::BAD_GATEWAY,
+        "llm_credential.store_failed",
+    );
     assert_eq!(
         body["detail"], "the memory engine returned an error",
         "{body}"
@@ -3096,10 +3372,19 @@ async fn put_credential_store_failure_answers_store_failed() {
 async fn put_credential_other_engine_errors_keep_their_codes() {
     let message = "provider model refused by Brain";
     let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_argument(message))).await;
-    let (status, body) = put_credential(mock_state_for(addr)).await;
+    let (status, headers, body) = put_credential(mock_state_for(addr), EXPLICIT_CREDENTIAL).await;
 
     assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
-    assert_passed_through("PUT /v1/llm-credential", status, &body, message);
+    assert_credential_put_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+    );
+    assert_eq!(body["engine_code"], "invalid_argument");
+    assert_eq!(body["detail"], "invalid credential input");
+    assert!(!body.to_string().contains(message));
 }
 
 // --- categories the edge cannot classify -----------------------------------
@@ -3145,7 +3430,7 @@ async fn native_exhaustion_uses_the_resource_code() {
 
         assert_eq!(handle.opcodes(), vec![Opcode::StatementListReq.as_u16()]);
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body["type"], "resource.exhausted", "{body}");
+        assert_eq!(body["code"], "resource.exhausted", "{body}");
         assert_eq!(body["detail"], "engine resource ceiling", "{body}");
         assert_eq!(body["engine_code"], engine_code, "{body}");
         assert!(body.get("resets_at").is_none(), "{body}");
@@ -3175,7 +3460,7 @@ async fn passthrough_engine_code_on_5xx() {
     ] {
         let (status, json, _) = scripted(Script::refusing(&raw), method, path, body).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {path}: {json}");
-        assert_eq!(json["type"], "engine.error", "{json}");
+        assert_eq!(json["code"], "engine.error", "{json}");
         let message = json["detail"].as_str().expect("a message");
         assert!(
             !message.contains("category 42"),
@@ -3236,7 +3521,7 @@ async fn passthrough_engine_code_on_5xx() {
         )
         .await;
         assert_eq!(actual, status, "{body}");
-        assert_eq!(body["type"], problem_type);
+        assert_eq!(body["code"], problem_type);
         assert_eq!(body["engine_code"], engine_code);
         assert!(
             !body["detail"]
@@ -3311,7 +3596,7 @@ async fn passthrough_idempotency_key_invalid() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["type"], "idempotency_key.invalid");
+        assert_eq!(body["code"], "idempotency_key.invalid");
         assert_eq!(mock.opcodes().len(), 0);
     }
 }
@@ -3365,7 +3650,7 @@ async fn passthrough_malformed_traceparent() {
         let (status, body, mock) =
             delegated(Script::default(), "/v1/recall", RECALL_BODY, headers).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{headers:?}: {body}");
-        assert_eq!(body["type"], "trace_context.invalid");
+        assert_eq!(body["code"], "trace_context.invalid");
         assert_eq!(mock.opcodes().len(), 0);
     }
 }

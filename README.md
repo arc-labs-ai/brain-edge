@@ -97,7 +97,7 @@ relation and statement ids are **UUID strings**.
 
 | Method | Path                             | Body / query                                                                 | Returns |
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
-| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `bad_request` with a problem detail naming `aliases` |
+| `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `request.invalid` with a problem detail naming `aliases` |
 | `GET`  | `/v1/entities`                   | `type_id?`, `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100) | `{ entities: [...], count }` |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
@@ -111,12 +111,12 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's. Refused in a created space ¹ |
 | `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }`. Refused in a created space ¹ |
-| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — an `evidence` memory id that is not active in the space is `400` `bad_request` on field `evidence`, not `404` |
+| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — an `evidence` memory id that is not active in the space is `400` `request.invalid` on field `evidence`, not `404` |
 | `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them. Refused in a created space ¹ |
 | `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
 | `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
-| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `bad_request` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
+| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export |
@@ -129,7 +129,7 @@ in the page.
 extraction, `POST /v1/entities` and `POST /v1/relations`, and a claim is changed
 only by writing a new memory or creating a new statement. Entity update, rename, merge, unmerge and delete, relation
 supersede and delete, and statement supersede, delete and retract are refused with `400`
-`bad_request` with `engine_code` `exact_space_unsupported` and a message beginning
+`request.invalid` with `engine_code` `exact_space_unsupported` and a message beginning
 `<OP> is not supported on an exact space`. `POST /v1/statements/{id}/retract`
 is refused the same way, as are the engine's `STATEMENT_VOID`,
 `STATEMENT_RESOLVE_CONFLICT` and `STATEMENT_RETIER` (the edge exposes no route for
@@ -231,10 +231,17 @@ write-only: nothing here returns the key itself.
 
 | Method   | Path                          | Body / query                        | Returns |
 | -------- | ----------------------------- | ----------------------------------- | ------- |
-| `PUT` | `/v1/llm-credential` | `{ provider, model, api_key }` | `{ provider, model, fingerprint, created_at_unix_secs }` — a display fingerprint, never the key |
+| `PUT` | `/v1/llm-credential` | `{ provider, api_key, model? }` | `{ provider, model, base_url, fingerprint, created_at }` — `created_at` is Unix seconds |
 | `GET` | `/v1/llm-credential` | — | `{ provider, model, fingerprint, created_at_unix_secs }` — or `404` when the namespace has none |
 | `DELETE` | `/v1/llm-credential` | — | `{ deleted }` |
 | `POST` | `/v1/llm-credential/verify` | — | `{ status, valid, reason, provider }` — checks the key already stored |
+
+Omitting `model` or sending `null` selects the configured default for the
+provider. The response reports the model stored by Brain. An unsupported
+provider returns `422 validation.failed` with `provider` in `errors`. An engine
+store failure returns `502` with code `llm_credential.store_failed`. A
+namespace with no created space returns `409 space.not_created`: create a
+space first.
 
 ⚠️ `PUT` carries a **raw provider key in the request body**. The edge
 keeps none of it: the key is forwarded to Brain, which seals it and is the only
@@ -249,6 +256,8 @@ the provider-backed write stages are mandatory rather than optional enrichment.
 | `BRAIN_ADDR`                    | `127.0.0.1:7878` | Brain address — `ip:port` or a DNS `host:port` (e.g. `brain:7878`), resolved once at startup |
 | `BRAIN_EDGE_POOL_SIZE`          | `4`              | Connection-pool width per credential (must be ≥ 1) |
 | `BRAIN_EDGE_MAX_CREDENTIALS`    | `256`            | Cap on distinct cached credential pools (LRU-evicted) |
+| `BRAIN_EDGE_OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | Model for OpenAI registration when `model` is omitted |
+| `BRAIN_EDGE_ANTHROPIC_DEFAULT_MODEL` | `claude-haiku-4-5` | Model for Anthropic registration when `model` is omitted |
 | `BRAIN_EDGE_IDLE_TTL_SECS`      | `900`            | Idle credential pools are swept after this many seconds |
 | `BRAIN_EDGE_REQUEST_TIMEOUT_SECS` | `30`           | Per-request timeout; a stalled request returns `408` |
 | `BRAIN_EDGE_MAX_BODY_BYTES`     | `1048576`        | Max request body size (1 MiB); larger returns `413` |
@@ -282,9 +291,13 @@ that ID. Native CBOR/TCP clients can use a stable request identity to retry
 the original mutation.
 
 
-Errors use `application/problem+json`. The body carries `type`, `title`, `status`
-and `detail`, with the engine code, expected and actual values, and receipt
-when available.
+Errors use `application/problem+json` (RFC 9457). The body carries a URI
+`type`, `title`, `status`, the registry `code` clients branch on, `detail`,
+`instance` (the matched route template, such as `/v1/memories/{id}/inspect`)
+and `trace_id` (the request's `x-request-id`; one is minted and echoed when the
+request has none). A `422` adds `errors[]`, one entry naming the field when the
+refusal names one. The engine code, expected and actual values, and receipt
+appear when available. Branch on `code`, never on `type` or `detail`.
 
 **A `4xx` message describes your request** and is safe to act on. **A `5xx`
 message does not**: statuses in that range mean the edge or the engine behind it
@@ -304,24 +317,23 @@ unknown, `resets_at` is `null` and `Retry-After` is omitted.
 
 A panicking handler returns a `500` problem and the process continues.
 
-These status/problem-type pairs are worth knowing before the first write:
+These status/code pairs are worth knowing before the first write:
 
-| Status | `type` | What it means |
+| Status | `code` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
-| `502` | `llm_credential.store_failed` | `PUT /v1/llm-credential` could not store the provider credential |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
-| `403` | `forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
-| `400` | `bad_request` | The operation is unsupported on an exact space. `engine_code` is `exact_space_unsupported` |
+| `403` | `auth.forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
+| `400` | `request.invalid` | The operation is unsupported on an exact space. `engine_code` is `exact_space_unsupported` |
 | `400` | `scope.space_required` | The forwarded memory request has no resolved space. `engine_code` is `space_required` |
-| `400` | `bad_request` | Message begins `space not found`: a read named a space that was never created. `POST /v1/spaces` creates it |
+| `400` | `request.invalid` | Message begins `space not found`: a read named a space that was never created. `POST /v1/spaces` creates it |
 
 On an exact space, a nonempty `properties` blob in `POST /v1/relations`
-or `POST /v1/relations/{id}/supersede` yields `400` `bad_request` with
+or `POST /v1/relations/{id}/supersede` yields `400` `request.invalid` with
 `engine_code` `exact_space_unsupported`. Ordinary engine input validation,
-such as invalid evidence on relation creation, yields `400` `bad_request` with
+such as invalid evidence on relation creation, yields `400` `request.invalid` with
 `engine_code` `invalid_argument`.
 
 Authentication and permission refusals take precedence over these space refusals.

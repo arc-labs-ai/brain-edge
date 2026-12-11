@@ -35,33 +35,34 @@ use brain_db_sdk::wire::types::{
 use crate::app::extract::{ApiJson, BodylessRoute, NoBody};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::llm_credential::{
-    DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, PutLlmCredentialRequest,
+    DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, PutLlmCredentialDto,
+    PutLlmCredentialRequest,
 };
 use crate::error::ApiError;
-use crate::provider::Upstream;
 use crate::state::EdgeState;
 
 /// `PUT /v1/llm-credential` — register (or replace) this tenant's provider key.
 ///
 /// # Errors
-/// `400` on a malformed body, `502 llm_credential.store_failed` when Brain
+/// `400` on a malformed body, `422` on invalid input, `502 llm_credential.store_failed` when Brain
 /// reports an internal store failure, and whatever else Brain answers for the
 /// registration itself.
 pub async fn put(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PutLlmCredentialRequest>,
-) -> Result<ReceiptJson<LlmCredentialDto>, ApiError> {
-    // Authenticate BEFORE anything else. Validation would answer 400 to a
-    // caller who has not proved who they are.
+) -> Result<ReceiptJson<PutLlmCredentialDto>, ApiError> {
     let ident = state.resolve(&headers).await?;
 
-    let provider = body.validate().map_err(ApiError::bad_request)?;
-    // `validate()` already proved this is a provider we serve, so the lookup
-    // cannot fail — but expressing it as a fallible step keeps the two in
-    // lockstep if the accepted set ever outgrows the routed set.
-    let upstream = Upstream::from_name(provider)
-        .ok_or_else(|| ApiError::internal("validated provider is not routable"))?;
+    let upstream = body
+        .validate()
+        .map_err(ApiError::credential_provider_invalid)?;
+    let provider = upstream.provider();
+    let model = body.model.unwrap_or_else(|| {
+        upstream
+            .default_model(state.provider_default_models())
+            .to_owned()
+    });
 
     let mut req = LlmCredentialPutRequest {
         // `kind` is the wire dialect and `provider` is the tenant's own label
@@ -69,7 +70,7 @@ pub async fn put(
         kind: provider.to_string(),
         provider: provider.to_string(),
         base_url: upstream.base().to_string(),
-        model: body.model,
+        model,
         api_key: body.api_key,
 
         act_as: None,
@@ -91,7 +92,7 @@ pub async fn put(
         replaced = resp.replaced,
         "BYOK provider key registered",
     );
-    Ok(metadata.json(LlmCredentialDto::from(resp)))
+    Ok(metadata.json(PutLlmCredentialDto::from(resp)))
 }
 
 /// `GET /v1/llm-credential` — what is installed for this tenant.

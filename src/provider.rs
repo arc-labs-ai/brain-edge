@@ -40,6 +40,15 @@ impl Upstream {
         Self::ALL.into_iter().find(|u| u.provider() == name)
     }
 
+    /// Model used when a credential registration omits its model.
+    #[must_use]
+    pub fn default_model(self, models: &crate::config::ProviderDefaultModels) -> &str {
+        match self {
+            Self::OpenAi => models.openai(),
+            Self::Anthropic => models.anthropic(),
+        }
+    }
+
     /// The endpoint a request path is appended to.
     ///
     /// Registered with the credential, so Brain reaches the provider at the

@@ -109,7 +109,10 @@ pub fn router_for(state: EdgeState, plane: Plane) -> Router {
     // This belongs on the data-plane router because hosted deployments merge it under their
     // own middleware stack and never call `harden`; an engine-level layer there would vanish
     // from the deployment carrying most traffic.
-    r.with_state(state)
+    // Every refusal names the route it was made on and the request id, so the
+    // context is scoped per route, inside whatever host middleware wraps it.
+    r.route_layer(axum::middleware::from_fn(crate::error::problem_context))
+        .with_state(state)
         .layer(axum::middleware::from_fn(crate::metrics::request::track))
 }
 

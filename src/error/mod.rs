@@ -2,8 +2,8 @@
 
 use crate::app::telemetry::set_request_id;
 use axum::Json;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{MatchedPath, Request};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire};
@@ -17,21 +17,63 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
-    internal: Option<String>,
+    internal: Option<Box<str>>,
     retry_after_ms: Option<u32>,
     engine_code: Option<&'static str>,
     details: Option<Box<brain_db_sdk::wire::types::ErrorDetails>>,
     receipt: Option<Box<(ServerRequestId, Receipt)>>,
     quota_reset_at: Option<Box<DateTime<Utc>>>,
+    field: Option<Box<FieldIssue>>,
 }
 
+/// The one input field a `422` names, rendered as its `errors[]` entry.
+#[derive(Debug)]
+struct FieldIssue {
+    field: String,
+    code: &'static str,
+    message: String,
+}
+
+impl FieldIssue {
+    /// The field a serde refusal names: a missing or an unknown one.
+    fn from_serde(message: &str) -> Option<Self> {
+        const RULES: [(&str, &str, &str); 2] = [
+            ("missing field `", "required", "is required"),
+            (
+                "unknown field `",
+                "unknown",
+                "is not a field of this request",
+            ),
+        ];
+        RULES.iter().find_map(|(marker, code, text)| {
+            let at = message.find(marker)?;
+            let (name, _) = message[at + marker.len()..].split_once('`')?;
+            (!name.is_empty()).then(|| Self {
+                field: name.to_owned(),
+                code,
+                message: (*text).to_owned(),
+            })
+        })
+    }
+}
+
+/// The platform problem document (RFC 9457): a URI `type`, the registry
+/// `code` clients branch on, the matched route as `instance` and the request
+/// id as `trace_id`, with the engine's own verdict alongside when it has one.
 #[derive(Serialize)]
 struct Problem<'a> {
     #[serde(rename = "type")]
-    kind: &'a str,
+    kind: String,
     title: &'a str,
     status: u16,
+    code: &'a str,
     detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<[ProblemFieldError<'a>; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine_code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +86,21 @@ struct Problem<'a> {
     quota_reset: Option<QuotaResetBody>,
 }
 
+#[derive(Serialize)]
+struct ProblemFieldError<'a> {
+    field: &'a str,
+    code: &'a str,
+    message: &'a str,
+}
+
+/// The problem-type URI for a registry code.
+fn type_uri(code: &str) -> String {
+    format!(
+        "https://errors.arc-labs.ai/{}",
+        code.replace('.', "/").replace('_', "-")
+    )
+}
+
 /// The monthly allowance's reset instant on a `quota.exceeded` problem:
 /// `null` when the reset is unknown.
 #[derive(Serialize)]
@@ -54,23 +111,89 @@ struct QuotaResetBody {
 tokio::task_local! {
     /// The correlation id for the request being served.
     static REQUEST_ID: String;
+    /// The route template the request matched, or its path before routing.
+    static INSTANCE: String;
+    /// Set while serving `PUT /v1/llm-credential`, whose refusals are redacted.
+    static CREDENTIAL_PUT: ();
 }
 
-/// Carry the request's correlation id for the duration of the request, so error logs quote the id the caller was handed.
+/// Carry the request's correlation id and path for the duration of the request, so error logs
+/// and problems quote the id the caller was handed, including refusals made before routing.
 pub async fn capture_request_id(req: Request, next: Next) -> axum::response::Response {
+    let instance = req.uri().path().to_owned();
     let id = req
         .headers()
         .get(crate::REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let run = INSTANCE.scope(instance, next.run(req));
     match id {
-        Some(id) => REQUEST_ID.scope(id, next.run(req)).await,
-        None => next.run(req).await,
+        Some(id) => REQUEST_ID.scope(id, run).await,
+        None => run.await,
     }
 }
 
 fn current_request_id() -> Option<String> {
     REQUEST_ID.try_with(String::clone).ok()
+}
+
+fn current_instance() -> Option<String> {
+    INSTANCE.try_with(String::clone).ok()
+}
+
+const CREDENTIAL_PUT_PATH: &str = "/v1/llm-credential";
+
+/// How Brain begins its refusal of a request in a space that was never created.
+const SPACE_NOT_FOUND: &str = "space not found";
+
+/// Scope a routed request's problem context: the matched route template as
+/// `instance` and the request id as `trace_id`. A request without an
+/// `x-request-id` is given one, which the response echoes. A host that mounts
+/// these handlers on its own router applies this as a route layer.
+pub async fn problem_context(mut req: Request, next: Next) -> Response {
+    use tower_http::request_id::{MakeRequestId, MakeRequestUuid, RequestId};
+
+    let instance = req.extensions().get::<MatchedPath>().map_or_else(
+        || req.uri().path().to_owned(),
+        |path| path.as_str().to_owned(),
+    );
+    let credential_put = req.method() == Method::PUT && instance == CREDENTIAL_PUT_PATH;
+    let header = req
+        .headers()
+        .get(crate::REQUEST_ID_HEADER)
+        .filter(|value| value.to_str().is_ok_and(|id| !id.is_empty()))
+        .cloned()
+        .or_else(|| {
+            MakeRequestUuid
+                .make_request_id(&req)
+                .map(RequestId::into_header_value)
+        });
+    let id = header
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if let Some(value) = &header {
+        req.headers_mut()
+            .insert(crate::REQUEST_ID_HEADER, value.clone());
+    }
+    let routed = INSTANCE.scope(instance, async move {
+        match id {
+            Some(id) => REQUEST_ID.scope(id, next.run(req)).await,
+            None => next.run(req).await,
+        }
+    });
+    let mut response = if credential_put {
+        CREDENTIAL_PUT.scope((), routed).await
+    } else {
+        routed.await
+    };
+    if let Some(value) = header {
+        response
+            .headers_mut()
+            .entry(crate::REQUEST_ID_HEADER)
+            .or_insert(value);
+    }
+    response
 }
 
 fn retry_after_secs(ms: u32) -> u32 {
@@ -171,16 +294,17 @@ fn status_and_code(
     wire_code: ErrorCodeWire,
 ) -> (StatusCode, &'static str) {
     match category {
-        ErrorCategoryWire::Authentication => (StatusCode::UNAUTHORIZED, "unauthorized"),
-        ErrorCategoryWire::Authorization => (StatusCode::FORBIDDEN, "forbidden"),
+        ErrorCategoryWire::Authentication => (StatusCode::UNAUTHORIZED, "auth.invalid_key"),
+        ErrorCategoryWire::Authorization => (StatusCode::FORBIDDEN, "auth.forbidden"),
         ErrorCategoryWire::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "engine.unavailable"),
         ErrorCategoryWire::ResourceExhausted => exhausted_status_and_code(wire_code),
         ErrorCategoryWire::Validation if wire_code == ErrorCodeWire::SpaceRequired => {
             (StatusCode::BAD_REQUEST, "scope.space_required")
         }
-        ErrorCategoryWire::Validation => (StatusCode::BAD_REQUEST, "bad_request"),
-        ErrorCategoryWire::NotFound => (StatusCode::NOT_FOUND, "not_found"),
-        ErrorCategoryWire::Conflict => (StatusCode::CONFLICT, "conflict"),
+        // The engine parsed the request and refused its arguments.
+        ErrorCategoryWire::Validation => (StatusCode::BAD_REQUEST, "request.invalid"),
+        ErrorCategoryWire::NotFound => (StatusCode::NOT_FOUND, "resource.not_found"),
+        ErrorCategoryWire::Conflict => (StatusCode::CONFLICT, "resource.conflict"),
         // The deployment itself is broken and no retry can clear
         // it; an operator has to repair it first. A 503 would be
         // worse than unhelpful here — it invites exactly the retry
@@ -211,7 +335,7 @@ fn from_brain_server(
     // returned as-is for the statuses that describe the request.
     // The 5xx arms are the edge reporting its own trouble.
     let internal = if status.is_server_error() {
-        Some(format!("brain {category:?}: {message}"))
+        Some(format!("brain {category:?}: {message}").into())
     } else {
         None
     };
@@ -229,15 +353,16 @@ fn from_brain_server(
         receipt: None,
         quota_reset_at: None,
         engine_code: Some(engine_code_slug(wire_code)),
+        field: None,
     }
 }
 
 impl ApiError {
-    /// A `401` for a missing/blank credential.
+    /// A `401` for a credential that was presented and refused.
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
-            code: "unauthorized",
+            code: "auth.invalid_key",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -245,6 +370,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -263,6 +389,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -292,7 +419,15 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
+    }
+
+    /// A `401` for a request that presented no credential.
+    pub fn missing_key(message: impl Into<String>) -> Self {
+        let mut error = Self::unauthorized(message);
+        error.code = "auth.missing_key";
+        error
     }
 
     /// A `403` for a credential that is valid but not permitted here.
@@ -303,7 +438,7 @@ impl ApiError {
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
-            code: "forbidden",
+            code: "auth.forbidden",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -311,6 +446,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -323,7 +459,7 @@ impl ApiError {
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "unavailable",
+            code: "auth.unavailable",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -331,6 +467,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -351,6 +488,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -358,7 +496,7 @@ impl ApiError {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
-            code: "conflict",
+            code: "resource.conflict",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -366,6 +504,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -385,6 +524,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -404,6 +544,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -411,7 +552,7 @@ impl ApiError {
     pub fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
-            code: "not_found",
+            code: "resource.not_found",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -419,6 +560,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -430,7 +572,7 @@ impl ApiError {
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
-            code: "payload_too_large",
+            code: "request.payload_too_large",
             message: message.into(),
             internal: None,
             retry_after_ms: None,
@@ -438,6 +580,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -461,12 +604,13 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
     /// A `400` for a malformed request the edge itself rejects.
     pub fn bad_request(message: impl Into<String>) -> Self {
-        Self::local_bad_request("bad_request", message)
+        Self::local_bad_request("request.malformed", message)
     }
 
     /// A malformed HTTP idempotency key.
@@ -493,6 +637,7 @@ impl ApiError {
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -504,21 +649,66 @@ impl ApiError {
     /// without a JSON content type (`415`), and those are three different
     /// things for the caller to fix. Only the envelope is made uniform.
     pub fn invalid_input(status: StatusCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (code, field) = match status {
+            StatusCode::UNPROCESSABLE_ENTITY => (
+                "validation.failed",
+                FieldIssue::from_serde(&message).map(Box::new),
+            ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => ("request.unsupported_media", None),
+            StatusCode::PAYLOAD_TOO_LARGE => ("request.payload_too_large", None),
+            _ => ("request.malformed", None),
+        };
         Self {
             status,
-            code: "bad_request",
-            message: message.into(),
+            code,
+            message,
             internal: None,
             retry_after_ms: None,
             details: None,
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field,
         }
     }
 
+    /// Refuse an unsupported credential provider.
+    pub fn credential_provider_invalid(
+        error: crate::dto::llm_credential::UnsupportedProvider,
+    ) -> Self {
+        let message = error.to_string();
+        let mut problem = Self::invalid_input(StatusCode::UNPROCESSABLE_ENTITY, message.clone());
+        problem.field = Some(Box::new(FieldIssue {
+            field: "provider".to_owned(),
+            code: "unsupported",
+            message,
+        }));
+        problem
+    }
+
     /// Translate the native reply to a credential PUT.
+    ///
+    /// A namespace with no created space cannot hold a credential yet: that
+    /// is a `409 space.not_created`, which a caller clears by creating a space.
     pub fn from_llm_credential_put(err: &BrainError) -> Self {
+        let space_missing = matches!(
+            err,
+            BrainError::Server {
+                code: ErrorCodeWire::InvalidArgument,
+                category: ErrorCategoryWire::Validation,
+                message,
+                ..
+            } if message.starts_with(SPACE_NOT_FOUND)
+        );
+        if space_missing {
+            let mut refused = Self::conflict(
+                "this namespace has no space yet; create a space before registering a provider key",
+            );
+            refused.code = "space.not_created";
+            refused.engine_code = Some("invalid_argument");
+            return refused;
+        }
         let mut mapped = Self::from_brain(err);
         if matches!(
             err,
@@ -548,12 +738,13 @@ impl ApiError {
                 // The OS error text describes the edge's own connectivity, not
                 // the caller's request.
                 message: "the memory engine is unavailable; retry shortly".to_string(),
-                internal: Some(format!("brain unavailable: {err}")),
+                internal: Some(format!("brain unavailable: {err}").into()),
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
                 quota_reset_at: None,
                 engine_code: None,
+                field: None,
             },
             // BYOK credential verdicts are matched on the CODE before the
             // category fan-out below, because the category alone cannot carry
@@ -578,6 +769,7 @@ impl ApiError {
                 receipt: None,
                 quota_reset_at: None,
                 engine_code: Some("llm_credential_missing"),
+                field: None,
             },
             BrainError::Server {
                 code: ErrorCodeWire::LlmCredentialUnavailable,
@@ -590,12 +782,13 @@ impl ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "llm_credential.unavailable",
                 message: "the LLM credential is temporarily unavailable".to_string(),
-                internal: Some(format!("brain credential unavailable: {message}")),
+                internal: Some(format!("brain credential unavailable: {message}").into()),
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
                 quota_reset_at: None,
                 engine_code: Some("llm_credential_unavailable"),
+                field: None,
             },
             BrainError::Server {
                 code: wire_code,
@@ -619,12 +812,13 @@ impl ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 code: "engine.error",
                 message: "the memory engine returned an error".to_string(),
-                internal: Some(format!("brain error: {other}")),
+                internal: Some(format!("brain error: {other}").into()),
                 retry_after_ms: None,
                 details: None,
                 receipt: None,
                 quota_reset_at: None,
                 engine_code: None,
+                field: None,
             },
         };
         let mapped = mapped.with_retry_after_ms(hint);
@@ -641,14 +835,15 @@ impl ApiError {
     pub fn internal(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal",
+            code: "server.error",
             message: "internal error".to_string(),
-            internal: Some(detail.into()),
+            internal: Some(detail.into().into_boxed_str()),
             retry_after_ms: None,
             details: None,
             receipt: None,
             quota_reset_at: None,
             engine_code: None,
+            field: None,
         }
     }
 
@@ -708,9 +903,62 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+impl ApiError {
+    /// The status, registry code and caller-facing detail this error renders
+    /// with. A refusal of `PUT /v1/llm-credential` is redacted: its body
+    /// carried a provider key, so no input echo reaches the detail, and an
+    /// engine argument refusal is a `422`.
+    fn public_view(&self, credential_put: bool) -> (StatusCode, &'static str, &str) {
+        if self.status.is_server_error() {
+            let detail = if credential_put {
+                "the memory engine returned an error"
+            } else {
+                self.message.as_str()
+            };
+            return (self.status, self.code, detail);
+        }
+        if !credential_put {
+            return (self.status, self.code, self.message.as_str());
+        }
+        match (self.status, self.code) {
+            (StatusCode::BAD_REQUEST, "request.invalid")
+            | (StatusCode::UNPROCESSABLE_ENTITY, _) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                if self.code == "validation.failed" && self.field.is_some() {
+                    self.message.as_str()
+                } else {
+                    "invalid credential input"
+                },
+            ),
+            (StatusCode::BAD_REQUEST, _) => (
+                StatusCode::BAD_REQUEST,
+                "request.malformed",
+                "invalid credential request",
+            ),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, code) => {
+                (self.status, code, "request body must be JSON")
+            }
+            (StatusCode::PAYLOAD_TOO_LARGE, code) => {
+                (self.status, code, "request body is too large")
+            }
+            (StatusCode::UNAUTHORIZED, "auth.missing_key") => {
+                (self.status, "auth.missing_key", "tenant key is required")
+            }
+            (StatusCode::UNAUTHORIZED, code) => (self.status, code, "tenant key was refused"),
+            (StatusCode::FORBIDDEN, code) => {
+                (self.status, code, "credential registration is forbidden")
+            }
+            (status, code) => (status, code, self.message.as_str()),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let request_id = current_request_id();
+        let instance = current_instance();
+        let credential_put = CREDENTIAL_PUT.try_with(|()| ()).is_ok();
         let (quota_reset, retry_after) = if self.code == "quota.exceeded" {
             match self.quota_reset_at.as_deref() {
                 Some(reset_at) => {
@@ -736,18 +984,33 @@ impl IntoResponse for ApiError {
         };
         self.log_internal(request_id.as_deref());
         let details = self.details.as_deref();
+        let (status, code, detail) = self.public_view(credential_put);
+        let errors = (status == StatusCode::UNPROCESSABLE_ENTITY)
+            .then_some(self.field.as_deref())
+            .flatten()
+            .map(|issue| {
+                [ProblemFieldError {
+                    field: &issue.field,
+                    code: issue.code,
+                    message: &issue.message,
+                }]
+            });
         let problem = Problem {
-            kind: self.code,
-            title: self.status.canonical_reason().unwrap_or(self.code),
-            status: self.status.as_u16(),
-            detail: &self.message,
+            kind: type_uri(code),
+            title: status.canonical_reason().unwrap_or(code),
+            status: status.as_u16(),
+            code,
+            detail,
+            instance: instance.as_deref(),
+            trace_id: request_id.as_deref(),
+            errors,
             engine_code: self.engine_code,
             expected: details.and_then(|detail| detail.expected.as_deref()),
             actual: details.and_then(|detail| detail.actual.as_deref()),
             receipt: self.receipt.as_deref().map(|(_, receipt)| receipt),
             quota_reset,
         };
-        let mut response = (self.status, Json(problem)).into_response();
+        let mut response = (status, Json(problem)).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
@@ -755,7 +1018,13 @@ impl IntoResponse for ApiError {
         if let Some((id, _)) = self.receipt.as_deref() {
             set_request_id(response.headers_mut(), *id);
         }
-        if let Some(value) = retry_after {
+        if let Some(value) = retry_after.filter(|_| {
+            !credential_put
+                || matches!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                )
+        }) {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         response
@@ -829,10 +1098,12 @@ mod tests {
         assert_eq!(
             body,
             serde_json::json!({
-                "type": "llm_credential.store_failed",
+                "type": "https://errors.arc-labs.ai/llm-credential/store-failed",
                 "title": "Bad Gateway",
                 "status": 502,
+                "code": "llm_credential.store_failed",
                 "detail": "the memory engine returned an error",
+                "trace_id": "credential-put-1",
                 "engine_code": "internal"
             })
         );
@@ -867,7 +1138,7 @@ mod tests {
             let after = DateTime::<Utc>::from(std::time::SystemTime::now());
 
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(body["type"], "quota.exceeded", "{body}");
+            assert_eq!(body["code"], "quota.exceeded", "{body}");
             let parsed = DateTime::parse_from_rfc3339(
                 body["resets_at"].as_str().expect("reset time string"),
             )
@@ -899,7 +1170,7 @@ mod tests {
             let (status, headers, body) = problem_of(error).await;
 
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(body["type"], "quota.exceeded", "{body}");
+            assert_eq!(body["code"], "quota.exceeded", "{body}");
             assert_eq!(body.get("resets_at"), Some(&serde_json::Value::Null));
             assert!(!headers.contains_key(header::RETRY_AFTER));
         }
@@ -995,7 +1266,7 @@ mod tests {
             "same request id, different body",
         ));
         assert_eq!(err.status(), StatusCode::CONFLICT);
-        assert_eq!(err.code, "conflict");
+        assert_eq!(err.code, "resource.conflict");
     }
 
     #[test]
@@ -1139,7 +1410,7 @@ mod tests {
                 message,
             ));
             assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{message}");
-            assert_eq!(err.code, "bad_request", "{message}");
+            assert_eq!(err.code, "request.invalid", "{message}");
             assert_eq!(err.message(), message);
             assert_eq!(err.engine_code, Some("invalid_argument"), "{message}");
             assert!(err.internal.is_none(), "{message}: nothing is withheld");
@@ -1160,7 +1431,7 @@ mod tests {
             message,
         ));
         assert_eq!(missing_space.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(missing_space.code, "bad_request");
+        assert_eq!(missing_space.code, "request.invalid");
         assert_eq!(missing_space.message(), message);
         assert_eq!(missing_space.engine_code, Some("invalid_argument"));
 
@@ -1170,7 +1441,7 @@ mod tests {
             "memory 99 does not exist",
         ));
         assert_eq!(missing_row.status(), StatusCode::NOT_FOUND);
-        assert_eq!(missing_row.code, "not_found");
+        assert_eq!(missing_row.code, "resource.not_found");
         assert_eq!(missing_row.message(), "memory 99 does not exist");
         assert_eq!(missing_row.engine_code, Some("memory_not_found"));
     }
@@ -1209,7 +1480,7 @@ mod tests {
             "refused for a reason this edge cannot name",
         ));
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(err.code, "bad_request");
+        assert_eq!(err.code, "request.invalid");
         assert_eq!(err.message(), "refused for a reason this edge cannot name");
         assert_eq!(err.engine_code, Some("unknown"));
     }
@@ -1227,10 +1498,120 @@ mod tests {
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
-        assert_eq!(body["type"], "bad_request");
+        assert_eq!(body["code"], "request.invalid");
+        assert_eq!(body["type"], "https://errors.arc-labs.ai/request/invalid");
         assert_eq!(body["detail"], EXACT_SPACE_REFUSALS[0]);
         assert_eq!(body["engine_code"], "invalid_argument");
         assert!(body.get("request_id").is_none(), "{body}");
+        assert!(body.get("errors").is_none(), "{body}");
+    }
+
+    async fn routed_problem(
+        method: axum::http::Method,
+        request_id: Option<&str>,
+        error: fn() -> ApiError,
+    ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+        use tower::ServiceExt;
+
+        let handler = move || async move { error() };
+        let app = axum::Router::new()
+            .route("/v1/things/{id}", axum::routing::get(handler))
+            .route("/v1/llm-credential", axum::routing::put(handler))
+            .route_layer(axum::middleware::from_fn(problem_context));
+        let uri = if method == axum::http::Method::PUT {
+            "/v1/llm-credential"
+        } else {
+            "/v1/things/private-id?q=1"
+        };
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(value) = request_id {
+            request = request.header(crate::REQUEST_ID_HEADER, value);
+        }
+        let response = app
+            .oneshot(request.body(axum::body::Body::empty()).expect("request"))
+            .await
+            .expect("routed");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read error body");
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).expect("problem JSON"),
+        )
+    }
+
+    #[tokio::test]
+    async fn every_routed_refusal_is_a_standard_problem() {
+        let (status, headers, body) =
+            routed_problem(axum::http::Method::GET, Some("rid-1"), || {
+                ApiError::not_found("no such thing")
+            })
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "https://errors.arc-labs.ai/resource/not-found",
+                "title": "Not Found",
+                "status": 404,
+                "code": "resource.not_found",
+                "detail": "no such thing",
+                "instance": "/v1/things/{id}",
+                "trace_id": "rid-1"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_request_id_is_given_one_and_echoes_it() {
+        let (_, headers, body) = routed_problem(axum::http::Method::GET, None, || {
+            ApiError::llm_credential_missing("no provider key")
+        })
+        .await;
+        let echoed = headers[crate::REQUEST_ID_HEADER].to_str().expect("id text");
+        assert_ne!(echoed, "");
+        assert_eq!(body["trace_id"], echoed);
+        assert_eq!(body["code"], "llm_credential.missing");
+    }
+
+    #[tokio::test]
+    async fn a_credential_put_in_a_namespace_without_a_space_is_a_409() {
+        let (status, _, body) = routed_problem(axum::http::Method::PUT, Some("rid-2"), || {
+            ApiError::from_llm_credential_put(&server_with_code(
+                ErrorCodeWire::InvalidArgument,
+                ErrorCategoryWire::Validation,
+                "space not found: this space was never created; create it with SPACE_CREATE first",
+            ))
+        })
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "space.not_created");
+        assert_eq!(body["instance"], "/v1/llm-credential");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("create a space")),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_credential_put_argument_refusal_stays_redacted() {
+        let (status, _, body) = routed_problem(axum::http::Method::PUT, Some("rid-3"), || {
+            ApiError::from_llm_credential_put(&server_with_code(
+                ErrorCodeWire::InvalidArgument,
+                ErrorCategoryWire::Validation,
+                "api key sk-secret is malformed",
+            ))
+        })
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["code"], "validation.failed");
+        assert_eq!(body["detail"], "invalid credential input");
         assert!(body.get("errors").is_none(), "{body}");
     }
 

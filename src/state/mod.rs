@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use brain_db_sdk::BrainClient;
 
-use crate::config::EdgeConfig;
+use crate::config::{EdgeConfig, ProviderDefaultModels};
 use crate::error::ApiError;
 use crate::pool::{BrainPool, BrainPoolConfig};
 use crate::port::{BearerResolver, CredentialResolver, ResolvedCredential};
@@ -30,6 +30,7 @@ impl std::fmt::Debug for EdgeState {
 struct Inner {
     pool: BrainPool,
     resolver: Arc<dyn CredentialResolver>,
+    provider_default_models: ProviderDefaultModels,
 }
 
 impl EdgeState {
@@ -50,8 +51,18 @@ impl EdgeState {
             idle_ttl: Duration::from_secs(config.idle_ttl_secs),
         });
         Self {
-            inner: Arc::new(Inner { pool, resolver }),
+            inner: Arc::new(Inner {
+                pool,
+                resolver,
+                provider_default_models: config.provider_default_models,
+            }),
         }
+    }
+
+    /// Deployment defaults for credential registration.
+    #[must_use]
+    pub fn provider_default_models(&self) -> &ProviderDefaultModels {
+        &self.inner.provider_default_models
     }
 
     /// Resolve a request to a Brain credential via the injected resolver.

@@ -33,8 +33,8 @@ pub fn supported_providers() -> Vec<&'static str> {
 pub struct PutLlmCredentialRequest {
     /// `"openai"` or `"anthropic"`.
     pub provider: String,
-    /// Model this key should serve (e.g. `gpt-4o-mini`, `claude-haiku-4-5`).
-    pub model: String,
+    /// Model override. Omission or null selects the configured provider model.
+    pub model: Option<String>,
     /// The provider key. Sealed immediately and never stored or returned.
     pub api_key: String,
 }
@@ -49,22 +49,25 @@ impl fmt::Debug for PutLlmCredentialRequest {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsupportedProvider;
+
+impl fmt::Display for UnsupportedProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "expected one of {}", supported_providers().join(", "))
+    }
+}
+
+impl std::error::Error for UnsupportedProvider {}
+
 impl PutLlmCredentialRequest {
-    /// Validate the request, returning the normalised provider.
+    /// Resolve the caller's provider name to a supported upstream.
     ///
     /// # Errors
-    /// A human-readable reason. **Never quotes the key**, including on
-    /// failure — an error string is the most likely thing to be logged.
-    pub fn validate(&self) -> Result<&'static str, String> {
+    /// Returns an error for names outside the supported provider set.
+    pub fn validate(&self) -> Result<crate::provider::Upstream, UnsupportedProvider> {
         let provider = self.provider.trim().to_ascii_lowercase();
-        let Some(known) = crate::provider::Upstream::from_name(&provider) else {
-            return Err(format!(
-                "unsupported provider `{}`: expected one of {}",
-                self.provider,
-                supported_providers().join(", ")
-            ));
-        };
-        Ok(known.provider())
+        crate::provider::Upstream::from_name(&provider).ok_or(UnsupportedProvider)
     }
 }
 
@@ -93,14 +96,24 @@ fn secs_from_nanos(nanos: u64) -> u64 {
     nanos / 1_000_000_000
 }
 
-impl From<LlmCredentialPutResponse> for LlmCredentialDto {
+/// Stored credential returned after registration.
+#[derive(Debug, Serialize)]
+pub struct PutLlmCredentialDto {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub fingerprint: String,
+    pub created_at: u64,
+}
+
+impl From<LlmCredentialPutResponse> for PutLlmCredentialDto {
     fn from(r: LlmCredentialPutResponse) -> Self {
         Self {
             provider: r.provider,
             model: r.model,
             base_url: r.base_url,
             fingerprint: r.fingerprint,
-            created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
+            created_at: secs_from_nanos(r.created_at_unix_nanos),
         }
     }
 }
@@ -143,7 +156,7 @@ mod tests {
     fn req(provider: &str, model: &str, key: &str) -> PutLlmCredentialRequest {
         PutLlmCredentialRequest {
             provider: provider.into(),
-            model: model.into(),
+            model: Some(model.into()),
             api_key: key.into(),
         }
     }
@@ -151,17 +164,24 @@ mod tests {
     #[test]
     fn accepts_both_supported_providers_case_insensitively() {
         assert_eq!(
-            req("openai", "gpt-4o-mini", "sk-x").validate().unwrap(),
+            req("openai", "gpt-4o-mini", "sk-x")
+                .validate()
+                .unwrap()
+                .provider(),
             "openai"
         );
         assert_eq!(
             req("ANTHROPIC", "claude-haiku-4-5", "sk-x")
                 .validate()
-                .unwrap(),
+                .unwrap()
+                .provider(),
             "anthropic"
         );
         assert_eq!(
-            req(" OpenAI ", "gpt-4o", "sk-x").validate().unwrap(),
+            req(" OpenAI ", "gpt-4o", "sk-x")
+                .validate()
+                .unwrap()
+                .provider(),
             "openai"
         );
     }
@@ -169,16 +189,20 @@ mod tests {
     #[test]
     fn rejects_an_unknown_provider() {
         let err = req("cohere", "m", "sk-x").validate().unwrap_err();
-        assert!(err.contains("cohere"), "{err}");
-        assert!(err.contains("openai"), "names the accepted set: {err}");
+        assert_eq!(err, UnsupportedProvider);
+        assert!(!err.to_string().contains("cohere"), "{err}");
+        assert!(
+            err.to_string().contains("openai"),
+            "names the accepted set: {err}"
+        );
     }
 
     #[test]
     fn provider_translation_leaves_model_and_key_for_engine_validation() {
         for (model, key) in [("", "sk-x"), ("m", ""), ("m", "   "), ("m", " sk-x\n")] {
             let request = req("openai", model, key);
-            assert_eq!(request.validate().unwrap(), "openai");
-            assert_eq!(request.model, model);
+            assert_eq!(request.validate().unwrap().provider(), "openai");
+            assert_eq!(request.model.as_deref(), Some(model));
             assert!(request.api_key == key, "provider key was changed");
         }
     }
@@ -187,7 +211,10 @@ mod tests {
     fn no_validation_error_ever_quotes_the_key() {
         let secret = "sk-live-must-never-appear";
         let err = req("cohere", "m", secret).validate().unwrap_err();
-        assert!(!err.contains(secret), "key leaked into error: {err}");
+        assert!(
+            !err.to_string().contains(secret),
+            "key leaked into error: {err}"
+        );
     }
 
     #[test]

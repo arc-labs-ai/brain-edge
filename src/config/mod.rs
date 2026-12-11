@@ -38,6 +38,80 @@ pub struct EdgeConfig {
     /// Wire-proxy per-credential sustained rate, in ops per second, refilled into
     /// the burst bucket. Ignored when `wire_rate_capacity` is `0`.
     pub wire_rate_refill_per_sec: u32,
+    /// Models selected when a credential registration omits its model.
+    pub provider_default_models: ProviderDefaultModels,
+}
+
+const OPENAI_DEFAULT_MODEL: &str = "BRAIN_EDGE_OPENAI_DEFAULT_MODEL";
+const ANTHROPIC_DEFAULT_MODEL: &str = "BRAIN_EDGE_ANTHROPIC_DEFAULT_MODEL";
+
+/// Validated deployment defaults for provider credential registration.
+#[derive(Clone, Debug)]
+pub struct ProviderDefaultModels {
+    openai: String,
+    anthropic: String,
+}
+
+impl Default for ProviderDefaultModels {
+    fn default() -> Self {
+        Self {
+            openai: "gpt-4o-mini".into(),
+            anthropic: "claude-haiku-4-5".into(),
+        }
+    }
+}
+
+impl ProviderDefaultModels {
+    /// Construct defaults from configured model identifiers.
+    ///
+    /// # Errors
+    /// Returns the setting name if its model is blank.
+    pub fn new(openai: String, anthropic: String) -> Result<Self, String> {
+        Ok(Self {
+            openai: Self::model(OPENAI_DEFAULT_MODEL, openai)?,
+            anthropic: Self::model(ANTHROPIC_DEFAULT_MODEL, anthropic)?,
+        })
+    }
+
+    fn model(key: &str, model: String) -> Result<String, String> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{key} must name a model"));
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Resolve environment overrides at deployment startup.
+    ///
+    /// # Errors
+    /// Returns the setting name on a blank or non-Unicode override.
+    pub fn from_env() -> Result<Self, String> {
+        let defaults = Self::default();
+        Self::new(
+            Self::read(OPENAI_DEFAULT_MODEL, defaults.openai)?,
+            Self::read(ANTHROPIC_DEFAULT_MODEL, defaults.anthropic)?,
+        )
+    }
+
+    fn read(key: &str, default: String) -> Result<String, String> {
+        match std::env::var(key) {
+            Ok(model) => Ok(model),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key} must be Unicode")),
+        }
+    }
+
+    /// Configured OpenAI model.
+    #[must_use]
+    pub fn openai(&self) -> &str {
+        &self.openai
+    }
+
+    /// Configured Anthropic model.
+    #[must_use]
+    pub fn anthropic(&self) -> &str {
+        &self.anthropic
+    }
 }
 
 /// Parse an env var as `T`, or fail loudly. Unlike a silent `unwrap_or(default)`,
@@ -160,6 +234,7 @@ impl EdgeConfig {
             wire_listen_addr,
             wire_rate_capacity,
             wire_rate_refill_per_sec,
+            provider_default_models: ProviderDefaultModels::from_env()?,
         })
     }
 }
@@ -167,6 +242,23 @@ impl EdgeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_credential_config_rejects_blank_models() {
+        for (openai, anthropic, key) in [
+            (" \t", "configured-anthropic", OPENAI_DEFAULT_MODEL),
+            ("configured-openai", "", ANTHROPIC_DEFAULT_MODEL),
+        ] {
+            assert_eq!(
+                ProviderDefaultModels::new(openai.into(), anthropic.into()).unwrap_err(),
+                format!("{key} must name a model")
+            );
+        }
+        let models = ProviderDefaultModels::new(" configured-openai ".into(), "a".into())
+            .expect("valid configuration");
+        assert_eq!(models.openai(), "configured-openai");
+        assert_eq!(models.anthropic(), "a");
+    }
 
     #[test]
     fn resolve_addr_accepts_literal_ip_port() {
