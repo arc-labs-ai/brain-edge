@@ -6,8 +6,8 @@ pub mod middleware;
 pub mod telemetry;
 
 use axum::Router;
-use axum::routing::get;
-use axum::routing::{delete, post};
+use axum::http::Method;
+use axum::routing::post;
 
 use crate::state::EdgeState;
 
@@ -136,9 +136,64 @@ fn credential_router() -> Router<EdgeState> {
         )
 }
 
-/// The memory verbs.
-fn data_router() -> Router<EdgeState> {
-    Router::new()
+macro_rules! inventory_method {
+    (get) => {
+        Method::GET
+    };
+    (post) => {
+        Method::POST
+    };
+    (put) => {
+        Method::PUT
+    };
+    (delete) => {
+        Method::DELETE
+    };
+    (patch) => {
+        Method::PATCH
+    };
+    (head) => {
+        Method::HEAD
+    };
+    (options) => {
+        Method::OPTIONS
+    };
+    (trace) => {
+        Method::TRACE
+    };
+    (connect) => {
+        Method::CONNECT
+    };
+}
+
+macro_rules! define_data_routes {
+    ($(
+        .$register:ident($path:literal, $first:ident($handler:path)
+            $(.$method:ident($next_handler:path))* $(,)?)
+    )+) => {
+        fn data_router() -> Router<EdgeState> {
+            Router::new()
+                $(.$register($path, axum::routing::$first($handler)$(.$method($next_handler))*))+
+        }
+
+        /// The explicitly registered data-plane methods and their route templates.
+        ///
+        /// Axum also serves HEAD through GET when a path has no explicit HEAD
+        /// handler. These implicit HEAD requests use the GET registration.
+        #[must_use]
+        pub fn data_route_inventory() -> &'static [(Method, &'static str)] {
+            static ROUTES: &[(Method, &str)] = &[
+                $(
+                    (inventory_method!($first), $path),
+                    $((inventory_method!($method), $path),)*
+                )+
+            ];
+            ROUTES
+        }
+    };
+}
+
+define_data_routes! {
         // identity
         .route("/v1/whoami", get(handlers::identity::whoami))
         .route("/v1/capabilities", get(handlers::identity::capabilities))
@@ -266,6 +321,11 @@ fn data_router() -> Router<EdgeState> {
         // The change feed — SUBSCRIBE (0x0030) as Server-Sent Events.
         // Unsubscribe is the client closing the stream; see the handler.
         .route("/v1/subscribe", get(handlers::subscribe::subscribe))
+}
+
+#[cfg(test)]
+mod tests {
+    mod data_route_inventory;
 }
 
 #[cfg(test)]

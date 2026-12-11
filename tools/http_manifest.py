@@ -34,11 +34,9 @@ from pathlib import Path
 
 # `.route("/v1/x", get(handlers::a::b).post(handlers::c::d))` — one entry per
 # HTTP method on the path. The argument list is scanned with balanced parens
-# rather than a non-greedy regex: a lookahead to the next `.route(` runs past
-# the closing paren on multi-method chains and attributes one path's handlers
-# to another. It did exactly that, giving /v1/capabilities four methods.
+# for both direct registrations and the `define_data_routes!` table.
 ROUTE_START = re.compile(r'\.route\(\s*"([^"]+)"\s*,')
-METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch)\s*\(\s*handlers::(\w+)::(\w+)")
+METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch|head|options|trace|connect)\s*\(\s*handlers::(\w+)::(\w+)")
 
 
 # Which `fn *_router()` a `.route(` call sits in. The router split is the
@@ -50,14 +48,16 @@ METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch)\s*\(\s*handlers::(\w+):
 # surface, and without this the contract checker reports those routes missing
 # from all three clients forever — an alarm that can never be silenced
 # correctly, which is the kind that gets ignored.
-ROUTER_FN = re.compile(r"^fn (\w+)\s*\(\s*\)\s*->\s*Router", re.M)
+ROUTE_OWNER = re.compile(
+    r"^(?:fn (\w+)\s*\(\s*\)\s*->\s*Router|(define_data_routes)!\s*\{)", re.M
+)
 
 
 def plane_of(text: str, pos: int) -> str:
     """The plane a route registered at `pos` belongs to."""
-    fns = [(m.start(), m.group(1)) for m in ROUTER_FN.finditer(text)]
+    owners = [(m.start(), m.group(1) or m.group(2)) for m in ROUTE_OWNER.finditer(text)]
     owner = ""
-    for start, name in fns:
+    for start, name in owners:
         if start < pos:
             owner = name
         else:
