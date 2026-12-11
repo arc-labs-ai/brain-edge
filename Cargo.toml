@@ -207,6 +207,7 @@ option_if_let_else = "allow"
 # suboptimal_flops, cargo_common_metadata.
 
 [dev-dependencies]
+opentelemetry_sdk = "0.31"
 # Scratch dirs for the file-backed credential-store tests.
 tempfile = "3"
 # `ServiceExt::oneshot` drives the router in-process, so the port tests

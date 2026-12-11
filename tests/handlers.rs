@@ -3624,6 +3624,52 @@ async fn passthrough_traceparent_forwarded() {
 }
 
 #[tokio::test]
+async fn active_http_span_reaches_native_recall() {
+    use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
+    use tracing::Instrument as _;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::prelude::*;
+
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::default();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    async {
+        let span = tracing::info_span!("http_request");
+        let context = span.context();
+        let trace = context.span();
+        let ids = trace.span_context();
+        assert!(ids.is_valid());
+        let expected = format!(
+            "00-{}-{}-{:02x}",
+            ids.trace_id(),
+            ids.span_id(),
+            u8::from(ids.is_sampled())
+        );
+        let (status, body, mock) = delegated(
+            Script::default(),
+            "/v1/recall",
+            RECALL_BODY,
+            &[("traceparent", TRACEPARENT)],
+        )
+        .instrument(span)
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let options = captured_options(&mock, Opcode::RecallReq);
+        let [request] = options.as_slice() else {
+            panic!("expected one native recall");
+        };
+        let wire = request
+            .trace_context
+            .as_ref()
+            .expect("native trace context");
+        assert_eq!(wire.traceparent.as_slice(), expected.as_bytes());
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+#[tokio::test]
 async fn passthrough_malformed_traceparent() {
     let bad_state = "a".repeat(513);
     for headers in [
