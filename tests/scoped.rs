@@ -138,7 +138,7 @@ async fn refusal(raw: &[u8]) -> (StatusCode, String) {
         .await
         .expect("body");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("the envelope IS json");
-    assert_eq!(body["type"], "bad_request");
+    assert_eq!(body["code"], "request.malformed");
     (
         status,
         body["detail"].as_str().expect("a message").to_owned(),

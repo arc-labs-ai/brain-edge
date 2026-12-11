@@ -247,7 +247,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
             return Ok(tok.to_string());
         }
     }
-    Err(ApiError::unauthorized(
+    Err(ApiError::missing_key(
         "missing API key — send `Authorization: Bearer <key>` or `X-API-Key`",
     ))
 }

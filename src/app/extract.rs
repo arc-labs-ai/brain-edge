@@ -212,7 +212,9 @@ mod extract_tests {
         let (status, body) = refuse(r#"{"goal":"x"}"#, Some("application/json")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let v: serde_json::Value = serde_json::from_str(&body).expect("the body IS json");
-        assert_eq!(v["type"], "bad_request");
+        assert_eq!(v["code"], "validation.failed");
+        assert_eq!(v["errors"][0]["field"], "start", "{v}");
+        assert_eq!(v["errors"][0]["code"], "required", "{v}");
         // The caller is told which field, and not which Rust type.
         let message = v["detail"].as_str().unwrap();
         assert!(message.contains("start"), "names the field: {message}");

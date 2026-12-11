@@ -77,7 +77,7 @@ async fn a_panicking_handler_becomes_a_500_rather_than_a_dropped_connection() {
     assert_eq!(resp.headers()["content-type"], "application/problem+json");
     let body = body_string(resp).await;
     let problem: serde_json::Value = serde_json::from_str(&body).expect("panic problem is JSON");
-    assert_eq!(problem["type"], "internal");
+    assert_eq!(problem["code"], "server.error");
     assert_eq!(problem["status"], 500);
     assert!(problem.get("receipt").is_none(), "{problem}");
     // The panic message is for the log, not for the caller.
