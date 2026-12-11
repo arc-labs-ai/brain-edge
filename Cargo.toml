@@ -60,6 +60,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 # implement a trait it does not name.
 futures-core = "0.3"
 tracing = "0.1"
+opentelemetry = "0.31"
+tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
     "fmt",

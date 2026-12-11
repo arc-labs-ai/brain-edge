@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use brain_db_sdk::{
     Answered, BrainError, CallOptions, ConnectionInfo, Receipt, ServerRequestId, TraceContext,
 };
+use opentelemetry::trace::TraceContextExt;
 use serde::Serialize;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::{ApiError, ResolvedCredential};
 
@@ -33,10 +35,35 @@ pub fn call_options(
     } else {
         None
     };
-    let trace_context = trace_context(headers)?;
+    let inbound = trace_context(headers)?;
+    let trace_context = active_trace_context().or(inbound);
     Ok(CallOptions {
         idempotency_key,
         trace_context,
+    })
+}
+
+fn active_trace_context() -> Option<TraceContext> {
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let ids = span.span_context();
+    if !ids.is_valid() {
+        return None;
+    }
+
+    let parent = format!(
+        "00-{}-{}-{:02x}",
+        ids.trace_id(),
+        ids.span_id(),
+        u8::from(ids.is_sampled())
+    );
+    let state = ids.trace_state().header();
+    Some(TraceContext {
+        traceparent: parent
+            .into_bytes()
+            .try_into()
+            .expect("fixed-width W3C traceparent"),
+        tracestate: (!state.is_empty()).then_some(state),
     })
 }
 
