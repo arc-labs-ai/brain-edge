@@ -41,6 +41,7 @@ pub async fn create(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.create_space(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
+    edge.learn_key_space(&ident, &resp.space);
     let status = if resp.created {
         StatusCode::CREATED
     } else {
@@ -97,6 +98,11 @@ pub async fn delete(
 }
 
 /// `GET /v1/spaces/{space}/state` — current counts, logical bytes and statistics epoch.
+///
+/// `{space}` names the caller's own space as `GET /v1/whoami` does: by its
+/// `space_id`, or by its `space` slug where the deployment has one. Brain's
+/// storage id is not an address unless it is the space's only name; any other
+/// value answers `404`.
 pub async fn state(
     State(edge): State<EdgeState>,
     headers: HeaderMap,
@@ -105,7 +111,9 @@ pub async fn state(
     let identity = edge.resolve(&headers).await?;
     let client = edge.client_for(&identity.credential).await?;
     let storage_id = crate::dto::uuid_string(&identity.space_id(client.connection()));
-    if space != storage_id && identity.space_name() != Some(space.as_str()) {
+    if space != identity.public_space_id(&storage_id)
+        && edge.space_slug(&identity).await?.as_deref() != Some(space.as_str())
+    {
         return Err(ApiError::not_found("space not found"));
     }
     let mut request = SpaceStateRequest { act_as: None };

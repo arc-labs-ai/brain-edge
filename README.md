@@ -188,7 +188,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — removes the session after forgetting its memories, softly by default or immediately with `hard` |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
-| `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason |
+| `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason. `{space}` is the caller's own space as `/v1/whoami` names it (`space_id`, or `space` where set); anything else is `404` |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 Memory, statement, entity, relation and graph reads, including

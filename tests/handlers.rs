@@ -45,10 +45,10 @@ use brain_db_sdk::wire::types::{
     SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
     SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, ServerFeatures,
     SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
-    SpaceCreateResponse, SpaceDeleteResponse, SpacePermissions, StatementCreateRequest,
-    StatementCreateResponse, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
-    StatementObjectWire, StatementValueWire, StatementView, TransitionKind, TraversalPathWire,
-    TraversalStepWire, UnlinkResponse, WelcomePayload,
+    SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
+    StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
+    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
+    TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
 };
 use serde_json::json;
 
@@ -68,6 +68,7 @@ impl CredentialResolver for AcceptingResolver {
             credential: "test-key".into(),
             tenant: Some("acme/prod".into()),
             act_as: None,
+            key_space: None,
         })
     }
 }
@@ -90,7 +91,34 @@ impl CredentialResolver for DelegatingResolver {
                 subject,
                 grant: 0,
             }),
+            key_space: None,
         })
+    }
+}
+
+/// A delegating resolver whose deployment names the space by a slug as well,
+/// as the hosted gateway does.
+#[derive(Debug)]
+struct SluggedResolver;
+
+#[async_trait::async_trait]
+impl CredentialResolver for SluggedResolver {
+    async fn resolve(&self, _headers: &HeaderMap) -> Result<ResolvedCredential, ApiError> {
+        Ok(ResolvedCredential {
+            credential: "service-principal".into(),
+            tenant: Some("acme/prod".into()),
+            act_as: Some(ActAs {
+                namespace: "acme".into(),
+                space: NAMED_KEY_SPACE.into(),
+                subject: String::new(),
+                grant: 0,
+            }),
+            key_space: None,
+        })
+    }
+
+    async fn space_slug(&self, _ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
+        Ok(Some("notes".into()))
     }
 }
 
@@ -379,9 +407,22 @@ async fn serve_logging(mut sock: TcpStream, log: Option<EncodeLog>, recall_log: 
     }
 }
 
+/// The storage id every mock connection authenticates into: a key bound by id.
+const MOCK_KEY_SPACE_ID: [u8; 16] = {
+    let mut s = [0u8; 16];
+    s[0] = 0x11;
+    s[15] = 0x2a;
+    s
+};
+
 /// The HELLO/WELCOME/AUTH/AUTH_OK exchange. `false` when the client said BYE
 /// instead of authenticating.
 async fn handshake(sock: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
+    handshake_into(sock, buf, MOCK_KEY_SPACE_ID).await
+}
+
+/// [`handshake`], authenticating the connection into `space_id`.
+async fn handshake_into(sock: &mut TcpStream, buf: &mut Vec<u8>, space_id: [u8; 16]) -> bool {
     let hello_frame = read_frame(sock, buf).await.expect("hello");
     let hello: HelloPayload = from_cbor_bytes(&hello_frame.payload).expect("decode hello");
     let welcome = WelcomePayload {
@@ -405,12 +446,7 @@ async fn handshake(sock: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
     let _auth: AuthPayload = from_cbor_bytes(&auth_frame.payload).expect("decode auth");
     let auth_ok = AuthOkPayload {
         // whoami surfaces these handshake fields directly (no wire op).
-        space_id: {
-            let mut s = [0u8; 16];
-            s[0] = 0x11;
-            s[15] = 0x2a;
-            s
-        },
+        space_id,
         bound_shard_id: 0,
         permissions: SpacePermissions {
             can_act_as: false,
@@ -452,17 +488,23 @@ impl Script {
 
     /// The opcodes of every op frame received, BYE excluded.
     fn opcodes(&self) -> Vec<u16> {
-        self.frames
-            .lock()
-            .expect("frame log")
+        self.frames()
             .iter()
             .map(|f| f.opcode)
             .filter(|op| *op != Opcode::Bye.as_u16())
             .collect()
     }
 
+    /// Every op frame received for the routes under test: the SPACE_LIST the
+    /// edge sends once per credential to learn its key's space is left out.
     fn frames(&self) -> Vec<Frame> {
-        self.frames.lock().expect("frame log").clone()
+        self.frames
+            .lock()
+            .expect("frame log")
+            .iter()
+            .filter(|f| f.opcode != Opcode::SpaceListReq.as_u16())
+            .cloned()
+            .collect()
     }
 }
 
@@ -1168,6 +1210,54 @@ fn space_create_response(created: bool) -> SpaceCreateResponse {
     }
 }
 
+/// The name a key bound by name gives its space in the mock namespace.
+const NAMED_KEY_SPACE: &str = "01a26961-64f5-7c00-bb01-0def32cfc36b";
+
+/// The SPACE_LIST answer for the `acme` namespace: one space named by the
+/// control-plane id a key bound by name carries, and one by a slug.
+fn space_list_response() -> SpaceListResponse {
+    let view = |space: &str| SpaceView {
+        space: space.into(),
+        created_at_unix_nanos: 1_700_000_000,
+        last_active_unix_nanos: 1_700_000_001,
+        memory_count: 3,
+        session_count: 1,
+    };
+    SpaceListResponse {
+        spaces: vec![view("acme:prod"), view(NAMED_KEY_SPACE)],
+        cross_shard_complete: true,
+    }
+}
+
+/// The caller's space state, and its namespace's space listing.
+async fn answer_space_read(sock: &mut TcpStream, f: &Frame) {
+    if f.opcode == Opcode::SpaceStateReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::SpaceStateResp,
+            f.stream_id,
+            &brain_db_sdk::wire::types::SpaceStateResponse {
+                counts: brain_db_sdk::wire::types::Known::Unknown {
+                    reason: brain_db_sdk::wire::types::UnknownReason::Rebuilding,
+                },
+                stored_bytes: brain_db_sdk::wire::types::Known::Unknown {
+                    reason: brain_db_sdk::wire::types::UnknownReason::Rebuilding,
+                },
+                stats_epoch: 4,
+            },
+        )
+        .await;
+    } else {
+        send_frame(
+            sock,
+            Opcode::SpaceListResp,
+            f.stream_id,
+            &space_list_response(),
+        )
+        .await;
+    }
+}
+
 /// Space lifecycle: provisioning and erasure of the caller's own space.
 async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
     if f.opcode == Opcode::SpaceCreateReq.as_u16() {
@@ -1178,6 +1268,10 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
             &space_create_response(true),
         )
         .await;
+    } else if f.opcode == Opcode::SpaceStateReq.as_u16()
+        || f.opcode == Opcode::SpaceListReq.as_u16()
+    {
+        answer_space_read(sock, f).await;
     } else if f.opcode == Opcode::SpaceDeleteReq.as_u16() {
         send_frame(
             sock,
@@ -1329,6 +1423,40 @@ async fn spawn_scripted_mock(script: Script) -> (std::net::SocketAddr, Script) {
         }
     });
     (addr, handle)
+}
+
+/// Spawn a mock Brain whose connections authenticate into the space a key
+/// bound by [`NAMED_KEY_SPACE`] reaches, counting the SPACE_LIST requests.
+async fn spawn_named_key_mock() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let listed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&listed);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _peer)) = listener.accept().await else {
+                break;
+            };
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let bound = brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE);
+                if !handshake_into(&mut sock, &mut buf, bound).await {
+                    return;
+                }
+                while let Ok(f) = read_frame(&mut sock, &mut buf).await {
+                    if f.opcode == Opcode::SpaceListReq.as_u16() {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    dispatch(&mut sock, &f).await;
+                    if f.opcode == Opcode::Bye.as_u16() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, listed)
 }
 
 /// Spawn a mock Brain and count accepted sockets for pool and readiness tests.
@@ -1599,6 +1727,91 @@ async fn whoami_reflects_handshake_metadata() {
     assert!(body["space"].is_null());
     assert_eq!(body["permissions"]["can_encode"], true);
     assert_eq!(body["permissions"]["can_admin"], false);
+}
+
+/// A key bound by name — as the control plane mints a hosted key — is the
+/// tenant on its own connection, and still names its space as delegation
+/// does: by the name Brain derives the storage id from, never by that id.
+/// The name is learnt once per pooled credential.
+#[tokio::test]
+async fn whoami_names_a_key_bound_space_by_its_name() {
+    let (addr, listed) = spawn_named_key_mock().await;
+    let state = mock_state_for(addr);
+    let storage = brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE);
+    for _ in 0..2 {
+        let (status, body) = send(state.clone(), "GET", "/v1/whoami", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["space_id"], NAMED_KEY_SPACE);
+        let hex = storage.iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+        assert_eq!(
+            body["brain_space_id"]
+                .as_str()
+                .map(|id| id.replace('-', "")),
+            Some(hex)
+        );
+        assert_eq!(body["permissions"]["can_admin"], false);
+    }
+    assert_eq!(
+        listed.load(Ordering::Relaxed),
+        1,
+        "the name is cached per credential"
+    );
+}
+
+/// Brain's storage id for [`NAMED_KEY_SPACE`] in `acme`, hyphenated.
+fn named_storage_id() -> String {
+    let b = brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE);
+    let hex = b.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// The state route addresses the caller's space exactly as whoami names it —
+/// `space_id`, or the slug where the deployment has one — the same through a
+/// key bound by name and through delegation. Brain's storage id is no address.
+#[tokio::test]
+async fn space_state_is_addressed_as_whoami_names_the_space() {
+    let (addr, _) = spawn_named_key_mock().await;
+    let direct = mock_state_for(addr);
+    let hosted = EdgeState::with_resolver(config(spawn_mock().await), Arc::new(SluggedResolver));
+    for (state, slug_known) in [(direct, false), (hosted, true)] {
+        let (_, whoami) = send(state.clone(), "GET", "/v1/whoami", None).await;
+        assert_eq!(whoami["space_id"], NAMED_KEY_SPACE);
+        for (space, expected) in [
+            (NAMED_KEY_SPACE.to_owned(), StatusCode::OK),
+            (named_storage_id(), StatusCode::NOT_FOUND),
+            ("other".to_owned(), StatusCode::NOT_FOUND),
+            (
+                "notes".to_owned(),
+                if slug_known {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+            ),
+        ] {
+            let path = format!("/v1/spaces/{space}/state");
+            let (status, body) = send(state.clone(), "GET", &path, None).await;
+            assert_eq!(status, expected, "{path}: {body}");
+            if status == StatusCode::OK {
+                assert_eq!(body["stats_epoch"], 4, "{body}");
+            }
+        }
+    }
 }
 
 /// Every session response from `state`, as `(status, body)`, in the order

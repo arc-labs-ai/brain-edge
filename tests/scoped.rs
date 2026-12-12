@@ -35,6 +35,7 @@ fn hosted_for(subject: &str) -> ResolvedCredential {
             subject: subject.into(),
             grant: 0,
         }),
+        key_space: None,
     }
 }
 
@@ -43,6 +44,7 @@ fn self_host() -> ResolvedCredential {
         credential: "brain_tenant_key".into(),
         tenant: None,
         act_as: None,
+        key_space: None,
     }
 }
 

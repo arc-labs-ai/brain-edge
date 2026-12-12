@@ -56,8 +56,9 @@ impl WhoamiDto {
     /// Who the caller turned out to be, for the deployment that is serving
     /// them.
     ///
-    /// Self-host answers straight from the connection, which *is* the tenant.
-    /// The hosted gateway multiplexes every tenant over one service principal,
+    /// Self-host answers from the connection, which *is* the tenant, naming
+    /// its space as its key does. The hosted gateway multiplexes every tenant
+    /// over one service principal,
     /// so answering from the connection there would tell a tenant it is the
     /// gateway — wrong namespace, wrong space, and a permission set far wider
     /// than it holds. Under `act_as` the identity is the delegated one and the
@@ -71,9 +72,11 @@ impl WhoamiDto {
         space: Option<String>,
     ) -> Self {
         let Some(act_as) = ident.act_as.as_ref() else {
+            let own = Self::from(connection);
             return Self {
+                space_id: ident.public_space_id(&own.brain_space_id),
                 space,
-                ..Self::from(connection)
+                ..own
             };
         };
         let bits = permissions::delegated(connection.permissions.to_bits(), act_as.grant);
@@ -218,6 +221,7 @@ mod identity_tests {
                 subject: String::new(),
                 grant: permissions::STANDARD_SPACE,
             }),
+            key_space: None,
         };
         let dto =
             WhoamiDto::for_identity(&ident, &sample_connection([0u8; 16]), Some("notes".into()));
@@ -230,6 +234,45 @@ mod identity_tests {
             uuid_string(&derive_space_id("acme", space))
         );
         assert_ne!(dto.brain_space_id, dto.space_id);
+    }
+
+    /// A key bound by name reports its space exactly as a delegated request
+    /// naming that space does: the name as `space_id`, Brain's derived id
+    /// apart, and the key's own permissions.
+    #[test]
+    fn a_key_bound_by_name_reports_the_name_it_shares_with_delegation() {
+        use brain_db_sdk::derive_space_id;
+
+        let space = "01a26961-64f5-7c00-bb01-0def32cfc36b";
+        let storage = derive_space_id("acme", space);
+        let ident = ResolvedCredential {
+            credential: "brain_tenant_key".into(),
+            tenant: None,
+            act_as: None,
+            key_space: Some(space.into()),
+        };
+        let dto = WhoamiDto::for_identity(&ident, &sample_connection(storage), None);
+
+        assert_eq!(dto.namespace, "acme");
+        assert_eq!(dto.space_id, space);
+        assert_eq!(dto.brain_space_id, uuid_string(&storage));
+        assert!(!dto.permissions.can_admin);
+        assert!(dto.permissions.can_encode);
+
+        let delegated = ResolvedCredential {
+            credential: "service-principal".into(),
+            tenant: None,
+            act_as: Some(brain_db_sdk::wire::types::ActAs {
+                namespace: "acme".into(),
+                space: space.into(),
+                subject: String::new(),
+                grant: permissions::STANDARD_SPACE,
+            }),
+            key_space: None,
+        };
+        let hosted = WhoamiDto::for_identity(&delegated, &sample_connection([0u8; 16]), None);
+        assert_eq!(hosted.space_id, dto.space_id);
+        assert_eq!(hosted.brain_space_id, dto.brain_space_id);
     }
 
     #[test]

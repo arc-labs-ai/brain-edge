@@ -1,10 +1,14 @@
 //! Credential resolution and trusted request scope.
 
+pub mod key_space;
 pub mod op;
 pub mod scoped;
 
+pub use key_space::KeySpace;
 pub use op::Op;
 pub use scoped::Scoped;
+
+use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderName, header};
 use brain_db_sdk::wire::types::ActAs;
@@ -114,6 +118,14 @@ pub struct ResolvedCredential {
     /// place to carry a subject, so the end user it names is Brain's view of
     /// the connection itself.
     pub act_as: Option<ActAs>,
+    /// The name the credential's own key gives its space, when the connection
+    /// is the tenant (`act_as` is `None`) and its key binds the space by name.
+    ///
+    /// A resolver leaves this `None`; [`crate::EdgeState::resolve`] fills it
+    /// from Brain. It is the same string a delegating deployment sends as
+    /// `act_as.space` for that space, so one key names its space identically
+    /// through either deployment.
+    pub key_space: Option<Arc<str>>,
 }
 
 impl ResolvedCredential {
@@ -140,18 +152,20 @@ impl ResolvedCredential {
             .map_or(connection.namespace.as_str(), |a| a.namespace.as_str())
     }
 
-    /// The name the deployment gives this request's space: the `act_as` space
-    /// string, which Brain derives its storage id from (see
-    /// [`Self::space_id`]).
+    /// The name the deployment gives this request's space: the string Brain
+    /// derives its storage id from (see [`Self::space_id`]) — the `act_as`
+    /// space string under delegation, otherwise the name the credential's own
+    /// key binds.
     ///
-    /// `None` when the request is not delegated or names the principal's own
-    /// space; Brain's storage id is then the space's only name.
+    /// `None` when the request names the principal's own space, or its key
+    /// binds the space by storage id alone; Brain's storage id is then the
+    /// space's only name.
     #[must_use]
     pub fn space_name(&self) -> Option<&str> {
-        self.act_as
-            .as_ref()
-            .map(|a| a.space.as_str())
-            .filter(|space| !space.is_empty())
+        match &self.act_as {
+            Some(a) => Some(a.space.as_str()).filter(|space| !space.is_empty()),
+            None => self.key_space.as_deref(),
+        }
     }
 
     /// The id the deployment names this request's space by, given Brain's
@@ -218,6 +232,7 @@ impl CredentialResolver for BearerResolver {
             // The forwarded token IS the tenant: Brain reads the identity off
             // the connection, so there is nothing to act as.
             act_as: None,
+            key_space: None,
         })
     }
 }

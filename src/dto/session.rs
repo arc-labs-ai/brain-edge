@@ -239,6 +239,7 @@ mod session_tests {
             credential: "k".into(),
             tenant: None,
             act_as: None,
+            key_space: None,
         }
     }
 
