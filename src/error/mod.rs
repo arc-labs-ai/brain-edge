@@ -201,8 +201,7 @@ fn retry_after_secs(ms: u32) -> u32 {
     ms.div_ceil(1000).max(1)
 }
 
-/// The snake_case name of a Brain error code, `unknown` for one this edge does
-/// not know.
+/// The snake_case name of a Brain error code.
 #[must_use]
 pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
     match code {
@@ -241,12 +240,10 @@ pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
         ErrorCodeWire::BadHeaderCrc => "bad_header_crc",
         ErrorCodeWire::BadPayloadCrc => "bad_payload_crc",
         ErrorCodeWire::BadOpcode => "bad_opcode",
-        ErrorCodeWire::BadVersion => "bad_version",
         ErrorCodeWire::BadFrame => "bad_frame",
         ErrorCodeWire::OversizePayload => "oversize_payload",
         ErrorCodeWire::ReservedFieldNonZero => "reserved_field_non_zero",
         ErrorCodeWire::MalformedPayload => "malformed_payload",
-        ErrorCodeWire::VersionNotSupported => "version_not_supported",
         ErrorCodeWire::NoSuchAuthMethod => "no_such_auth_method",
         ErrorCodeWire::AuthBackendUnavailable => "auth_backend_unavailable",
         ErrorCodeWire::WrongShard => "wrong_shard",
@@ -264,7 +261,6 @@ pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
         ErrorCodeWire::LlmCredentialUnavailable => "llm_credential_unavailable",
         ErrorCodeWire::ShardStorageFaulted => "shard_storage_faulted",
         ErrorCodeWire::UnrecoverableInternal => "unrecoverable_internal",
-        ErrorCodeWire::SchemaMigrationRequired => "schema_migration_required",
         ErrorCodeWire::EntityNotFound => "entity_not_found",
         ErrorCodeWire::EntityTypeMismatch => "entity_type_mismatch",
         ErrorCodeWire::EntityAmbiguous => "entity_ambiguous",
@@ -277,7 +273,6 @@ pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
         ErrorCodeWire::ExtractorDisabled => "extractor_disabled",
         ErrorCodeWire::ExtractorBudgetExceeded => "extractor_budget_exceeded",
         ErrorCodeWire::ExtractionFailed => "extraction_failed",
-        ErrorCodeWire::Unknown => "unknown",
     }
 }
 
@@ -317,11 +312,6 @@ fn status_and_code(
         ErrorCategoryWire::OperatorIntervention => {
             (StatusCode::BAD_GATEWAY, "engine.operator_intervention")
         }
-        // A category this build does not know, which means Brain is
-        // newer than this edge. Unclassifiable is not retryable:
-        // guessing a retry policy for a condition we cannot name is
-        // how a client spins against a permanent failure.
-        ErrorCategoryWire::Unknown => (StatusCode::BAD_GATEWAY, "engine.error"),
         ErrorCategoryWire::Protocol | ErrorCategoryWire::Internal => {
             (StatusCode::BAD_GATEWAY, "engine.error")
         }
@@ -809,7 +799,7 @@ impl ApiError {
                 message,
                 response.details.as_ref(),
             ),
-            // Frame-codec faults, protocol violations, version mismatches: all
+            // Frame-codec faults and protocol violations
             // describe the edge's conversation with Brain, none describe the
             // caller's request.
             other => Self {
@@ -1329,7 +1319,7 @@ mod tests {
 
     #[test]
     fn a_protocol_fault_withholds_the_protocol_detail() {
-        // Frame-codec faults and version mismatches are entirely about the
+        // Frame-codec faults and protocol violations are entirely about the
         // edge↔Brain link; a caller can do nothing with them.
         let err = ApiError::from_brain(&BrainError::Protocol(
             "expected WELCOME on stream 0, got 0x00FF".to_string(),
@@ -1358,7 +1348,6 @@ mod tests {
             ErrorCategoryWire::Internal,
             ErrorCategoryWire::Unavailable,
             ErrorCategoryWire::OperatorIntervention,
-            ErrorCategoryWire::Unknown,
         ];
         for category in categories {
             let err = ApiError::from_brain(&server(category, "engine detail"));
@@ -1452,45 +1441,6 @@ mod tests {
         assert_eq!(missing_row.code, "resource.not_found");
         assert_eq!(missing_row.message(), "memory 99 does not exist");
         assert_eq!(missing_row.engine_code, Some("memory_not_found"));
-    }
-
-    #[test]
-    fn an_unknown_category_is_a_502_that_withholds_the_message() {
-        // A category from a newer Brain is not classifiable here, so the
-        // caller gets a non-retryable upstream fault and the engine's text
-        // goes to the log only.
-        let category = ErrorCategoryWire::from_raw(42);
-        assert_eq!(category, ErrorCategoryWire::Unknown);
-        let err = ApiError::from_brain(&server_with_code(
-            ErrorCodeWire::InvalidArgument,
-            category,
-            "a condition this edge cannot name",
-        ));
-        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(err.code, "engine.error");
-        assert_eq!(err.message(), "the memory engine returned an error");
-        assert_eq!(err.engine_code, Some("invalid_argument"));
-        assert!(
-            err.internal
-                .as_deref()
-                .unwrap_or_default()
-                .contains("a condition this edge cannot name"),
-            "the detail must still be available to the log"
-        );
-    }
-
-    #[test]
-    fn an_unknown_code_in_a_known_category_keeps_the_category_status() {
-        // The category decides the status even when the code is unknown.
-        let err = ApiError::from_brain(&server_with_code(
-            ErrorCodeWire::Unknown,
-            ErrorCategoryWire::Validation,
-            "refused for a reason this edge cannot name",
-        ));
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(err.code, "request.invalid");
-        assert_eq!(err.message(), "refused for a reason this edge cannot name");
-        assert_eq!(err.engine_code, Some("unknown"));
     }
 
     #[tokio::test]

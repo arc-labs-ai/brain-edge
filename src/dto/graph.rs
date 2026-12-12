@@ -155,8 +155,7 @@ const EDGE_MENTIONS: u8 = 3;
 const EDGE_MEMORY_BASE: u8 = 4;
 const EDGE_MEMORY_LAST: u8 = EDGE_MEMORY_BASE + 7;
 
-/// Name a graph-export edge-kind byte. `None` for a byte this build doesn't
-/// know, which the caller renders as `unknown` rather than guessing.
+/// Name a graph-export edge kind.
 fn graph_edge_kind_str(kind: u8) -> Option<&'static str> {
     Some(match kind {
         0 => "relation",
@@ -264,20 +263,22 @@ pub struct GraphNodeDto {
     pub type_qname: String,
 }
 
-impl From<GraphNode> for GraphNodeDto {
-    fn from(n: GraphNode) -> Self {
+impl TryFrom<GraphNode> for GraphNodeDto {
+    type Error = String;
+
+    fn try_from(n: GraphNode) -> Result<Self, Self::Error> {
         let kind = match n.kind {
             NODE_ENTITY => "entity",
             NODE_STATEMENT => "statement",
             NODE_MEMORY => "memory",
-            _ => "unknown",
+            kind => return Err(format!("invalid graph node kind: {kind}")),
         };
-        Self {
+        Ok(Self {
             id: node_id_str(&n.id, n.kind),
             kind,
             label: n.label,
             type_qname: n.type_qname,
-        }
+        })
     }
 }
 
@@ -296,9 +297,12 @@ pub struct GraphEdgeDto {
     pub label: String,
 }
 
-impl From<GraphEdge> for GraphEdgeDto {
-    fn from(e: GraphEdge) -> Self {
-        let kind = graph_edge_kind_str(e.kind).unwrap_or("unknown");
+impl TryFrom<GraphEdge> for GraphEdgeDto {
+    type Error = String;
+
+    fn try_from(e: GraphEdge) -> Result<Self, Self::Error> {
+        let kind = graph_edge_kind_str(e.kind)
+            .ok_or_else(|| format!("invalid graph edge kind: {}", e.kind))?;
         // `mentions` runs memory→entity; the eight builtin kinds run
         // memory→memory; everything else is entity/statement→entity/statement.
         // The id-space matters: memory ids render as 128-bit decimals, the
@@ -310,12 +314,12 @@ impl From<GraphEdge> for GraphEdgeDto {
         } else {
             (NODE_ENTITY, NODE_ENTITY)
         };
-        Self {
+        Ok(Self {
             from_id: node_id_str(&e.from_id, from_kind),
             to_id: node_id_str(&e.to_id, to_kind),
             kind,
             label: e.label,
-        }
+        })
     }
 }
 
@@ -331,7 +335,7 @@ pub struct GraphPageDto {
 }
 
 impl GraphPageDto {
-    pub fn from_frames(frames: Vec<GraphFetchResponseFrame>) -> Self {
+    pub fn from_frames(frames: Vec<GraphFetchResponseFrame>) -> Result<Self, String> {
         let next = frames
             .last()
             .map(|f| f.next_cursor.clone())
@@ -340,14 +344,18 @@ impl GraphPageDto {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         for f in frames {
-            nodes.extend(f.nodes.into_iter().map(GraphNodeDto::from));
-            edges.extend(f.edges.into_iter().map(GraphEdgeDto::from));
+            for node in f.nodes {
+                nodes.push(GraphNodeDto::try_from(node)?);
+            }
+            for edge in f.edges {
+                edges.push(GraphEdgeDto::try_from(edge)?);
+            }
         }
-        Self {
+        Ok(Self {
             nodes,
             edges,
             next_cursor: next,
-        }
+        })
     }
 }
 
@@ -428,12 +436,13 @@ mod graph_tests {
             (11, "part_of"),
         ];
         for (byte, name) in expected {
-            let e = GraphEdgeDto::from(GraphEdge {
+            let e = GraphEdgeDto::try_from(GraphEdge {
                 from_id: a,
                 to_id: b,
                 kind: byte,
                 label: name.to_string(),
-            });
+            })
+            .unwrap();
             assert_eq!(e.kind, name, "byte {byte}");
             // Both ends are memories → 128-bit decimals, never UUIDs.
             assert_eq!(e.from_id, "11");
@@ -442,35 +451,48 @@ mod graph_tests {
     }
 
     #[test]
-    fn unknown_edge_byte_is_not_guessed() {
-        let e = GraphEdgeDto::from(GraphEdge {
-            from_id: [0u8; 16],
-            to_id: [0u8; 16],
-            kind: 99,
-            label: String::new(),
-        });
-        assert_eq!(e.kind, "unknown");
+    fn foreign_graph_classifiers_are_refused() {
+        assert!(
+            GraphEdgeDto::try_from(GraphEdge {
+                from_id: [0; 16],
+                to_id: [0; 16],
+                kind: 99,
+                label: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            GraphNodeDto::try_from(GraphNode {
+                id: [0; 16],
+                kind: 99,
+                label: String::new(),
+                type_qname: String::new(),
+            })
+            .is_err()
+        );
     }
 
     #[test]
     fn entity_node_is_uuid_memory_node_is_decimal() {
         let mut id = [0u8; 16];
         id[15] = 5;
-        let ent = GraphNodeDto::from(GraphNode {
+        let ent = GraphNodeDto::try_from(GraphNode {
             id,
             kind: NODE_ENTITY,
             label: "Sarah Chen".into(),
             type_qname: "brain:Person".into(),
-        });
+        })
+        .unwrap();
         assert_eq!(ent.kind, "entity");
         assert_eq!(ent.id, "00000000-0000-0000-0000-000000000005");
 
-        let mem = GraphNodeDto::from(GraphNode {
+        let mem = GraphNodeDto::try_from(GraphNode {
             id,
             kind: NODE_MEMORY,
             label: "a memory".into(),
             type_qname: String::new(),
-        });
+        })
+        .unwrap();
         assert_eq!(mem.kind, "memory");
         assert_eq!(mem.id, "5"); // 128-bit decimal, not UUID
     }
@@ -480,12 +502,13 @@ mod graph_tests {
         let mut mem = [0u8; 16];
         mem[15] = 7;
         let ent = [0x11u8; 16];
-        let e = GraphEdgeDto::from(GraphEdge {
+        let e = GraphEdgeDto::try_from(GraphEdge {
             from_id: mem,
             to_id: ent,
             kind: EDGE_MENTIONS,
             label: String::new(),
-        });
+        })
+        .unwrap();
         assert_eq!(e.kind, "mentions");
         assert_eq!(e.from_id, "7"); // memory → decimal
         assert!(e.to_id.contains('-')); // entity → uuid
@@ -495,12 +518,13 @@ mod graph_tests {
     fn relation_edge_both_ends_uuid() {
         let a = [0x01u8; 16];
         let b = [0x02u8; 16];
-        let e = GraphEdgeDto::from(GraphEdge {
+        let e = GraphEdgeDto::try_from(GraphEdge {
             from_id: a,
             to_id: b,
             kind: 0,
             label: "brain:works_at".into(),
-        });
+        })
+        .unwrap();
         assert_eq!(e.kind, "relation");
         assert!(e.from_id.contains('-') && e.to_id.contains('-'));
     }

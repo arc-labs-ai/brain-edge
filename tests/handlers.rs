@@ -433,9 +433,9 @@ async fn handshake_into(
 ) -> bool {
     let hello_frame = read_frame(sock, buf).await.expect("hello");
     let hello: HelloPayload = from_cbor_bytes(&hello_frame.payload).expect("decode hello");
+    assert_eq!(hello.protocol_version, 1);
     let welcome = WelcomePayload {
         server_id: "mock-brain".into(),
-        chosen_version: 1,
         connection_id: [0xAB; 16],
         capabilities: hello.capabilities,
         server_features: ServerFeatures {
@@ -736,7 +736,6 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
                 schema_version: 2,
                 schema_document: "entity Person {}".into(),
                 uploaded_at_unix_nanos: 99,
-                validator_version: 1,
             },
         )
         .await;
@@ -1198,8 +1197,6 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
                 namespace: "people".into(),
                 schema_version: 3,
                 validation_errors: Vec::new(),
-                backward_compatible: true,
-                migration_summary_blob: Vec::new(),
             },
         )
         .await;
@@ -2539,7 +2536,6 @@ async fn schema_upload_merges_document() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["namespace"], "people");
     assert_eq!(body["schema_version"], 3);
-    assert_eq!(body["backward_compatible"], true);
 }
 
 #[tokio::test]
@@ -3658,10 +3654,9 @@ async fn put_credential_other_engine_errors_keep_their_codes() {
     assert!(!body.to_string().contains(message));
 }
 
-// --- categories the edge cannot classify -----------------------------------
+// --- native error payloads -------------------------------------------------
 
-/// An ERROR payload whose category is a raw byte, so a test can send one no
-/// build of the SDK knows.
+/// An ERROR fixture with raw numeric classifiers for wire-level assertions.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RawErrorResponse {
     code: u16,
@@ -3686,7 +3681,6 @@ async fn native_exhaustion_uses_the_resource_code() {
             ErrorCodeWire::TransactionTooLarge as u16,
             "transaction_too_large",
         ),
-        (0xfffe, "unknown"),
     ] {
         let script = Script::refusing(&RawErrorResponse {
             code,
@@ -3709,37 +3703,31 @@ async fn native_exhaustion_uses_the_resource_code() {
     }
 }
 
-/// A category from a newer Brain is answered, not panicked on: a 502
-/// `engine.error` whose engine detail is withheld, on a write and a read.
+#[tokio::test]
+async fn native_error_with_foreign_classifier_is_refused() {
+    for (code, category) in [
+        (ErrorCodeWire::InvalidArgument as u16, 42),
+        (0xfffe, ErrorCategoryWire::Validation as u8),
+    ] {
+        let raw = RawErrorResponse {
+            code,
+            category,
+            message: "foreign error classifier".into(),
+            details: None,
+            retry_after_ms: None,
+        };
+        let (status, json, handle) =
+            scripted(Script::refusing(&raw), "GET", "/v1/statements", None).await;
+        assert_eq!(handle.opcodes(), vec![Opcode::StatementListReq.as_u16()]);
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
+        assert_eq!(json["code"], "engine.error", "{json}");
+        assert_eq!(json["detail"], "the memory engine returned an error");
+        assert!(json.get("engine_code").is_none(), "{json}");
+    }
+}
+
 #[tokio::test]
 async fn passthrough_engine_code_on_5xx() {
-    let raw = RawErrorResponse {
-        code: ErrorCodeWire::InvalidArgument as u16,
-        category: 42,
-        message: "category 42 detail from a newer engine".into(),
-        details: None,
-        retry_after_ms: None,
-    };
-    let entity_path = format!("/v1/entities/{ENTITY}");
-    for (method, path, body) in [
-        (
-            "PUT",
-            entity_path.as_str(),
-            Some(r#"{"canonical_name":"Alicia"}"#),
-        ),
-        ("GET", "/v1/statements", None),
-    ] {
-        let (status, json, _) = scripted(Script::refusing(&raw), method, path, body).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {path}: {json}");
-        assert_eq!(json["code"], "engine.error", "{json}");
-        let message = json["detail"].as_str().expect("a message");
-        assert!(
-            !message.contains("category 42"),
-            "the engine's text must not reach the caller: {message}"
-        );
-        assert_eq!(json["engine_code"], "invalid_argument", "{json}");
-    }
-
     for (category, code, status, problem_type, engine_code) in [
         (
             ErrorCategoryWire::Internal,

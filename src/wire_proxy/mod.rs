@@ -297,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn truncated_error_frame_is_refused() {
+        let frame = error_frame(
+            5,
+            ErrorCodeWire::RateLimited,
+            ErrorCategoryWire::ResourceExhausted,
+            "rate limit exceeded",
+        );
+        let bytes = frame.encode().expect("encode error frame");
+        assert!(matches!(
+            Frame::decode(&bytes[..bytes.len() - 1]),
+            Err(brain_db_sdk::wire::FrameError::Truncated { .. })
+        ));
+    }
+
+    #[test]
     fn error_frame_round_trips_as_a_terminal_error() {
         let f = error_frame(
             5,

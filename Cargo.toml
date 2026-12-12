@@ -2,13 +2,6 @@
 name = "brain-edge"
 version = "0.4.3"
 edition = "2021"
-# The oldest toolchain this crate builds on. Stated, not assumed: without it
-# Cargo makes no promise, and a consumer pinned to an older rustc resolves the
-# crate happily and then fails deep inside it — naming a missing std method
-# rather than a version floor.
-#
-# 1.89 is set by `uuid`, not by anything written here, and the floor is left
-# where its dependencies put it rather than held down by pinning them back.
 rust-version = "1.89"
 license = "Apache-2.0"
 description = "The HTTP/JSON edge for the Brain memory database — a self-hostable binary and an embeddable library that speaks the same API the Arc cloud hosts."
@@ -73,25 +66,7 @@ async-trait = "0.1"
 # transitive dep via the SDK; declared directly because BrainPool uses it.
 arc-swap = "1"
 
-# The wire client to Brain. brain-edge is axum on top of the Brain SDK — it does
-# not re-implement the wire protocol, it reuses the SDK that already speaks it.
-#
-# The floor is 0.4.5 and it is REQUIRED, not cosmetic: this crate does not
-# compile against anything older. It needs `TlsConfig` and `ClientConfig::tls`,
-# the `Unknown` sentinels on `ResolutionOutcomeWire` / `EdgeDirectionWire` /
-# `PlanStatus` / `ReasonStatus` / `EventType`, and
-# `MemoryInspectResponse::edge_total_count` / `edges_are_complete()`.
-#
-# An older SDK is wrong on the wire as well as at compile time:
-# `SchemaUploadRequest` carries `scope` — where a declaration lands, the
-# namespace base or an overlay at the caller's own space — and the field has no
-# serde default on either side, so an older SDK encodes a SCHEMA_UPLOAD this
-# server refuses to decode at all.
-#
-# A caret requirement cannot express that floor on its own: `"0.4.0"` means
-# >=0.4.0, <0.5.0, so a required field added inside the range is a source break
-# the requirement never warns about. Stating the floor is what makes the
-# dependency honest about which versions actually work.
+# The Brain SDK owns native framing, authentication, and typed payload decoding.
 brain-db-sdk = "0.4.5"
 
 # ---------------------------------------------------------------------------

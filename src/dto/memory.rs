@@ -193,7 +193,6 @@ pub enum RetrieverNameDto {
     Lexical,
     Graph,
     Statement,
-    Unknown,
 }
 
 impl From<RetrieverNameWire> for RetrieverNameDto {
@@ -203,7 +202,6 @@ impl From<RetrieverNameWire> for RetrieverNameDto {
             RetrieverNameWire::Lexical => Self::Lexical,
             RetrieverNameWire::Graph => Self::Graph,
             RetrieverNameWire::Statement => Self::Statement,
-            RetrieverNameWire::Unknown => Self::Unknown,
         }
     }
 }
@@ -270,7 +268,6 @@ pub enum ShapeDispositionDto {
     NotDeclared,
     Honoured,
     Displaced,
-    Unknown,
 }
 
 impl From<ShapeDispositionWire> for ShapeDispositionDto {
@@ -279,7 +276,6 @@ impl From<ShapeDispositionWire> for ShapeDispositionDto {
             ShapeDispositionWire::NotDeclared => Self::NotDeclared,
             ShapeDispositionWire::Honoured => Self::Honoured,
             ShapeDispositionWire::Displaced => Self::Displaced,
-            ShapeDispositionWire::Unknown => Self::Unknown,
         }
     }
 }
@@ -291,7 +287,6 @@ pub enum EmptyReasonDto {
     NoCell,
     NoCurrentClaim,
     NotInForce,
-    Unknown,
 }
 
 impl From<EmptyReasonWire> for EmptyReasonDto {
@@ -300,7 +295,6 @@ impl From<EmptyReasonWire> for EmptyReasonDto {
             EmptyReasonWire::NoCell => Self::NoCell,
             EmptyReasonWire::NoCurrentClaim => Self::NoCurrentClaim,
             EmptyReasonWire::NotInForce => Self::NotInForce,
-            EmptyReasonWire::Unknown => Self::Unknown,
         }
     }
 }
@@ -910,11 +904,6 @@ impl RecallResponseDto {
 }
 
 /// The JSON spelling of an answer shape.
-///
-/// A name rather than the wire's integer: the number is a protocol detail and
-/// a reader of this API should not have to hold the table. `unknown` is a
-/// shape a newer server named and this build cannot — it is not evidence of
-/// any known shape, and in particular must not be read as `passages`.
 fn answer_shape_str(shape: AnswerShapeWire) -> &'static str {
     match shape {
         AnswerShapeWire::Singular => "singular",
@@ -923,7 +912,6 @@ fn answer_shape_str(shape: AnswerShapeWire) -> &'static str {
         AnswerShapeWire::Scalar => "scalar",
         AnswerShapeWire::Empty => "empty",
         AnswerShapeWire::Passages => "passages",
-        AnswerShapeWire::Unknown => "unknown",
     }
 }
 
@@ -1193,9 +1181,6 @@ impl From<MemoryEdgeWire> for MemoryEdgeDto {
             direction: match e.direction {
                 EdgeDirectionWire::Outgoing => "outgoing",
                 EdgeDirectionWire::Incoming => "incoming",
-                // A newer server's direction is not evidence of either
-                // direction, just as it is not evidence of no edge.
-                EdgeDirectionWire::Unknown => "unknown",
             },
             peer: e.peer.to_string(),
             weight: e.weight,
@@ -1372,7 +1357,6 @@ pub enum TraceStatusDto {
     Skipped,
     Failed,
     Timeout,
-    Unknown,
 }
 
 impl From<EncodeTraceStageStatus> for TraceStatusDto {
@@ -1382,7 +1366,6 @@ impl From<EncodeTraceStageStatus> for TraceStatusDto {
             EncodeTraceStageStatus::Skipped => Self::Skipped,
             EncodeTraceStageStatus::Failed => Self::Failed,
             EncodeTraceStageStatus::Timeout => Self::Timeout,
-            EncodeTraceStageStatus::Unknown => Self::Unknown,
         }
     }
 }
@@ -1544,7 +1527,6 @@ pub enum TraceItemKindDto {
     Statement,
     Entity,
     Relation,
-    Unknown,
 }
 
 impl From<RankedItemKindWire> for TraceItemKindDto {
@@ -1554,7 +1536,6 @@ impl From<RankedItemKindWire> for TraceItemKindDto {
             RankedItemKindWire::Statement => Self::Statement,
             RankedItemKindWire::Entity => Self::Entity,
             RankedItemKindWire::Relation => Self::Relation,
-            RankedItemKindWire::Unknown => Self::Unknown,
         }
     }
 }
@@ -1566,7 +1547,6 @@ impl From<RecallCandidateKind> for TraceItemKindDto {
             RecallCandidateKind::Statement => Self::Statement,
             RecallCandidateKind::Entity => Self::Entity,
             RecallCandidateKind::Relation => Self::Relation,
-            RecallCandidateKind::Unknown => Self::Unknown,
         }
     }
 }
@@ -1577,7 +1557,7 @@ impl TraceItemKindDto {
     /// relation id a UUID.
     fn render(self, id: u128) -> String {
         match self {
-            Self::Memory | Self::Unknown => id.to_string(),
+            Self::Memory => id.to_string(),
             Self::Statement | Self::Entity | Self::Relation => uuid_string(&id.to_be_bytes()),
         }
     }
@@ -1790,7 +1770,6 @@ pub enum RetrieverStatusDto {
     Skipped,
     Timeout,
     Failure,
-    Unknown,
 }
 
 fn retriever_status(status: RecallTraceRetrieverStatus) -> RetrieverStatusDto {
@@ -1799,7 +1778,6 @@ fn retriever_status(status: RecallTraceRetrieverStatus) -> RetrieverStatusDto {
         RecallTraceRetrieverStatus::Skipped => RetrieverStatusDto::Skipped,
         RecallTraceRetrieverStatus::Timeout => RetrieverStatusDto::Timeout,
         RecallTraceRetrieverStatus::Failure => RetrieverStatusDto::Failure,
-        RecallTraceRetrieverStatus::Unknown => RetrieverStatusDto::Unknown,
     }
 }
 
@@ -1842,7 +1820,6 @@ pub enum CoverageDto {
     Covered,
     Behind,
     Diverged,
-    Unknown,
 }
 
 fn coverage(c: RecallTraceCoverage) -> CoverageDto {
@@ -1851,7 +1828,6 @@ fn coverage(c: RecallTraceCoverage) -> CoverageDto {
         RecallTraceCoverage::Covered => CoverageDto::Covered,
         RecallTraceCoverage::Behind => CoverageDto::Behind,
         RecallTraceCoverage::Diverged => CoverageDto::Diverged,
-        RecallTraceCoverage::Unknown => CoverageDto::Unknown,
     }
 }
 
@@ -1864,7 +1840,6 @@ pub enum ReadStrategyDto {
     ResidentHnsw,
     SharedHnsw,
     Mixed,
-    Unknown,
 }
 
 fn read_strategy(s: RecallTraceReadStrategy) -> ReadStrategyDto {
@@ -1874,7 +1849,6 @@ fn read_strategy(s: RecallTraceReadStrategy) -> ReadStrategyDto {
         RecallTraceReadStrategy::ResidentHnsw => ReadStrategyDto::ResidentHnsw,
         RecallTraceReadStrategy::SharedHnsw => ReadStrategyDto::SharedHnsw,
         RecallTraceReadStrategy::Mixed => ReadStrategyDto::Mixed,
-        RecallTraceReadStrategy::Unknown => ReadStrategyDto::Unknown,
     }
 }
 
@@ -1964,7 +1938,6 @@ pub enum ProjectorDropCauseDto {
     MemoryRowMissing,
     MemoryTombstoned,
     OutOfCallerScope,
-    Unknown,
 }
 
 fn projector_drop_cause(c: RecallTraceProjectorDropCause) -> ProjectorDropCauseDto {
@@ -1977,7 +1950,6 @@ fn projector_drop_cause(c: RecallTraceProjectorDropCause) -> ProjectorDropCauseD
         RecallTraceProjectorDropCause::MemoryRowMissing => ProjectorDropCauseDto::MemoryRowMissing,
         RecallTraceProjectorDropCause::MemoryTombstoned => ProjectorDropCauseDto::MemoryTombstoned,
         RecallTraceProjectorDropCause::OutOfCallerScope => ProjectorDropCauseDto::OutOfCallerScope,
-        RecallTraceProjectorDropCause::Unknown => ProjectorDropCauseDto::Unknown,
     }
 }
 
@@ -2000,7 +1972,6 @@ pub enum ResolutionOutcomeDto {
     DisplacedEmptyNotInForce,
     DisplacedOneCurrentClaim,
     DisplacedMultiValued,
-    Unknown,
 }
 
 fn resolution_outcome(o: RecallTraceResolutionOutcome) -> ResolutionOutcomeDto {
@@ -2014,7 +1985,6 @@ fn resolution_outcome(o: RecallTraceResolutionOutcome) -> ResolutionOutcomeDto {
         W::DisplacedEmptyNotInForce => ResolutionOutcomeDto::DisplacedEmptyNotInForce,
         W::DisplacedOneCurrentClaim => ResolutionOutcomeDto::DisplacedOneCurrentClaim,
         W::DisplacedMultiValued => ResolutionOutcomeDto::DisplacedMultiValued,
-        W::Unknown => ResolutionOutcomeDto::Unknown,
     }
 }
 
@@ -2034,7 +2004,6 @@ pub enum DropReasonDto {
     Budget,
     Diversity,
     LaneDeclined,
-    Unknown,
 }
 
 fn drop_reason(r: RecallTraceDropReason) -> DropReasonDto {
@@ -2044,7 +2013,6 @@ fn drop_reason(r: RecallTraceDropReason) -> DropReasonDto {
         RecallTraceDropReason::Budget => DropReasonDto::Budget,
         RecallTraceDropReason::Diversity => DropReasonDto::Diversity,
         RecallTraceDropReason::LaneDeclined => DropReasonDto::LaneDeclined,
-        RecallTraceDropReason::Unknown => DropReasonDto::Unknown,
     }
 }
 
@@ -2229,10 +2197,6 @@ mod memory_tests {
         assert_eq!(dto.auto_edges_added, 3);
     }
 
-    /// Every shape gets a name of its own. `unknown` is the one that matters:
-    /// a shape a newer server named must not collapse into `passages`, which
-    /// would report a question the engine could not place when in fact it
-    /// answered one this build cannot read.
     #[test]
     fn every_answer_shape_has_its_own_json_name() {
         let cases = [
@@ -2242,7 +2206,6 @@ mod memory_tests {
             (AnswerShapeWire::Scalar, "scalar"),
             (AnswerShapeWire::Empty, "empty"),
             (AnswerShapeWire::Passages, "passages"),
-            (AnswerShapeWire::Unknown, "unknown"),
         ];
         for (shape, expected) in cases {
             let dto = RecallResponseDto::from_frames(
@@ -2307,7 +2270,7 @@ mod memory_tests {
             vec![MemoryResult {
                 contributing_retrievers: vec![
                     RetrieverNameWire::Semantic,
-                    RetrieverNameWire::Unknown,
+                    RetrieverNameWire::Lexical,
                 ],
                 edges: Some(vec![EdgeView {
                     target: 5,
@@ -2345,7 +2308,7 @@ mod memory_tests {
         assert_eq!(hit["space_id"], "own");
         assert_eq!(
             hit["contributing_retrievers"],
-            serde_json::json!(["semantic", "unknown"])
+            serde_json::json!(["semantic", "lexical"])
         );
         assert_eq!(hit["edges"][0]["kind"], "followed_by");
     }

@@ -128,7 +128,7 @@ pub struct ListSpacesResponseDto {
     pub spaces: Vec<SpaceSummaryDto>,
     /// `false` when the listing covered only the caller's shard.
     ///
-    /// Surfaced rather than smoothed over: v1 lists one shard, and a partial
+    /// Surfaced rather than smoothed over: Brain lists one shard, and a partial
     /// listing presented as complete is how a caller concludes a space is gone
     /// and acts on it.
     pub cross_shard_complete: bool,

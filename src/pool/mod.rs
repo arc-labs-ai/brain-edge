@@ -577,7 +577,7 @@ impl BrainPool {
         }
         let hello = HelloPayload {
             client_id: "brain-db-sdk-rust".to_string(),
-            supported_versions: vec![1],
+            protocol_version: 1,
             capabilities: HelloCapabilities {
                 streaming: true,
                 compression_zstd: false,
@@ -692,14 +692,20 @@ mod tests {
     fn stale_keys_selects_only_entries_past_the_cutoff() {
         // cutoff 250: 100 and 200 are stale; 300 and 400 are fresh.
         let recencies = [
-            ("old1", 100u64),
+            ("least-recently-used", 100u64),
             ("fresh1", 300),
-            ("old2", 200),
+            ("next-least-recently-used", 200),
             ("fresh2", 400),
         ];
         let mut stale = stale_keys(recencies.iter().copied(), 250);
         stale.sort();
-        assert_eq!(stale, vec!["old1".to_string(), "old2".to_string()]);
+        assert_eq!(
+            stale,
+            vec![
+                "least-recently-used".to_string(),
+                "next-least-recently-used".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -28,7 +28,12 @@ pub async fn fetch(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.graph_fetch_frames(&req, &options).await;
     let (frames, metadata) = split_answer(out)?;
-    Ok(metadata.json(GraphPageDto::from_frames(frames)))
+    match GraphPageDto::from_frames(frames) {
+        Ok(page) => Ok(metadata.json(page)),
+        Err(message) => Err(metadata.refusal(ApiError::from_brain(
+            &brain_db_sdk::BrainError::Protocol(message),
+        ))),
+    }
 }
 
 /// `POST /v1/links` — create/overwrite a directed edge between two memories.

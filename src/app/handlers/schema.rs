@@ -14,19 +14,7 @@ use crate::dto::schema::{
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// Refuse a write whose document did not become the active schema.
-///
-/// Brain reports a rejected document inside a SUCCESSFUL wire response: the
-/// reply carries `schema_version: 0` and the parse errors, and the call itself
-/// did not fail. Handed straight to the caller that is `200 OK` for a request
-/// which stored nothing — so every client that branches on the status, which
-/// is all three SDKs and the console, reads a schema that does not exist as
-/// live, and the next typed-graph call fails for a reason the caller has no
-/// way to connect to the upload it watched succeed.
-///
-/// `dry_run` is the one case where version `0` is the correct outcome: the
-/// caller asked for the document to be checked and not stored, so a clean
-/// dry run is a success.
+/// Require successful validation and a published schema revision for writes.
 fn ensure_stored(
     schema_version: u32,
     errors: &[SchemaErrorDto],
@@ -47,13 +35,8 @@ fn ensure_stored(
         )));
     }
     if !dry_run && schema_version == 0 {
-        // No validation error and still no version: the document parsed but
-        // the change was refused. The reachable case is a breaking change
-        // without `allow_breaking`, which is a conflict with what the
-        // namespace already declares rather than a fault in the document.
         return Err(ApiError::conflict(
-            "schema not stored: the document conflicts with the namespace's active schema; \
-             set allow_breaking to accept a breaking change",
+            "schema not stored: the document conflicts with the active schema",
         ));
     }
     Ok(())
@@ -79,11 +62,8 @@ pub async fn get(
 
 /// `POST /v1/schema` — merge a document into the namespace's active schema.
 ///
-/// Additive and versioned. A document the validator refuses is answered
-/// `422 schema.rejected` and nothing is stored; a document that parses but
-/// breaks what the namespace already declares is `409` unless `allow_breaking`
-/// is set. A clean `dry_run` is `200` with `schema_version: 0`, because being
-/// checked and not stored is what the caller asked for.
+/// Validation errors return `422 schema.rejected`. Declaration conflicts return
+/// `409`. A successful dry run returns `200` with `schema_version: 0`.
 pub async fn upload(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -97,7 +77,14 @@ pub async fn upload(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.upload_schema(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    let dto = SchemaUploadDto::from(resp);
+    let dto = match SchemaUploadDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
     if let Err(error) = ensure_stored(dto.schema_version, &dto.validation_errors, req.dry_run) {
         return Err(metadata.refusal(error));
     }
@@ -118,7 +105,15 @@ pub async fn validate(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.validate_schema(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(SchemaValidateDto::from(resp)))
+    let dto = match SchemaValidateDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    Ok(metadata.json(dto))
 }
 
 /// `PUT /v1/schema` — DESTRUCTIVE namespace swap.
@@ -144,7 +139,14 @@ pub async fn replace(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.replace_schema(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    let dto = SchemaReplaceDto::from(resp);
+    let dto = match SchemaReplaceDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
     // PUT has no dry-run mode: it either replaced the schema or it did not.
     if let Err(error) = ensure_stored(dto.schema_version, &dto.validation_errors, false) {
         return Err(metadata.refusal(error));
@@ -195,7 +197,15 @@ pub async fn extractors(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.extractor_list(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(ListExtractorsResponseDto::from(resp)))
+    let dto = match ListExtractorsResponseDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    Ok(metadata.json(dto))
 }
 
 /// `DELETE /v1/schema/{kind}/{name}` — drop one declared predicate or
@@ -220,7 +230,15 @@ pub async fn drop(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.drop_schema(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(SchemaDropResponseDto::from(resp)))
+    let dto = match SchemaDropResponseDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    Ok(metadata.json(dto))
 }
 
 #[cfg(test)]

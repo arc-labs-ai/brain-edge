@@ -128,8 +128,6 @@ fn event_type_str(t: EventType) -> &'static str {
         EventType::EdgeAdded => "edge_added",
         EventType::EdgeRemoved => "edge_removed",
         EventType::EdgeSuperseded => "edge_superseded",
-        // A newer event kind is not evidence of any known event.
-        EventType::Unknown => "unknown",
     }
 }
 
@@ -147,8 +145,6 @@ fn stage_outcome_str(o: StageOutcome) -> &'static str {
         StageOutcome::Ok => "ok",
         StageOutcome::Empty => "empty",
         StageOutcome::Failed => "failed",
-        // A newer outcome is not evidence of success, emptiness, or failure.
-        StageOutcome::Unknown => "unknown",
     }
 }
 
@@ -238,7 +234,6 @@ pub enum GraphEventDto {
         namespace: String,
         from_version: u32,
         to_version: u32,
-        backward_compatible: bool,
     },
 }
 
@@ -313,7 +308,6 @@ impl From<GraphEventPayload> for GraphEventDto {
                 namespace: e.namespace,
                 from_version: e.from_version,
                 to_version: e.to_version,
-                backward_compatible: e.backward_compatible,
             },
         }
     }

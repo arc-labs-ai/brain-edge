@@ -143,7 +143,6 @@ mod identity_tests {
         ConnectionInfo {
             space_id,
             server_id: "mock-brain".into(),
-            chosen_version: 1,
             connection_id: [0xAB; 16],
             bound_shard_id: 0,
             permissions: SpacePermissions {

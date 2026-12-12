@@ -107,7 +107,7 @@ relation and statement ids are **UUID strings**.
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
 | `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain |
 | `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them. Refused in a created space ¹ |
-| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name, move_to_alias? }`                                     | the updated entity — keeps the old name as an alias by default, which is how a mention in older text still resolves. Refused in a created space ¹ |
+| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name }`                                     | the updated entity — retains the replaced canonical spelling as an alias. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's. Refused in a created space ¹ |
 | `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }`. Refused in a created space ¹ |
@@ -150,8 +150,8 @@ statement with `POST /v1/statements`.
 
 | Method | Path                  | Body / query                                  | Returns |
 | ------ | --------------------- | --------------------------------------------- | ------- |
-| `GET`  | `/v1/schema`          | `namespace?`, `version?` (`0`/omitted = active) | `{ namespace, schema_version, schema_document, uploaded_at_unix_nanos, validator_version }` |
-| `POST` | `/v1/schema`          | `{ schema_document, dry_run?, allow_breaking? }` | `{ namespace, schema_version, backward_compatible, validation_errors }` |
+| `GET`  | `/v1/schema`          | `namespace?`, `version?` (`0`/omitted = active) | `{ namespace, schema_version, schema_document, uploaded_at_unix_nanos }` |
+| `POST` | `/v1/schema`          | `{ schema_document, dry_run? }` | `{ namespace, schema_version, validation_errors }` |
 | `POST` | `/v1/schema/validate` | `{ schema_document, scope? }`                          | `{ namespace, would_be_version, validation_errors }` — never touches storage |
 | `PUT`  | `/v1/schema`          | `{ schema_document, force_drop_existing }`     | `{ namespace, schema_version, dropped_count, validation_errors }` |
 | `GET`  | `/v1/schemas`         | `limit?`, `cursor?`                            | `{ namespace, items, total, next_cursor }` — the version history, as opposed to `/v1/schema`'s one active document |

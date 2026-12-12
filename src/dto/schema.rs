@@ -49,45 +49,47 @@ pub enum SchemaSeverityDto {
     Info,
     Warning,
     Error,
-    /// A severity this edge does not recognise.
-    Unknown,
 }
 
 impl SchemaSeverityDto {
     /// Whether a finding of this severity keeps the document from being
-    /// stored: an error does, and so does a severity this edge cannot rank.
+    /// stored.
     #[must_use]
     pub fn blocks_storage(self) -> bool {
-        matches!(self, Self::Error | Self::Unknown)
+        matches!(self, Self::Error)
     }
 }
 
-impl From<u8> for SchemaSeverityDto {
-    fn from(raw: u8) -> Self {
+impl TryFrom<u8> for SchemaSeverityDto {
+    type Error = String;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
         match raw {
-            0 => Self::Info,
-            1 => Self::Warning,
-            2 => Self::Error,
-            _ => Self::Unknown,
+            0 => Ok(Self::Info),
+            1 => Ok(Self::Warning),
+            2 => Ok(Self::Error),
+            _ => Err(format!("invalid schema diagnostic severity {raw}")),
         }
     }
 }
 
-impl From<&SchemaValidationErrorWire> for SchemaErrorDto {
-    fn from(e: &SchemaValidationErrorWire) -> Self {
-        Self {
+impl TryFrom<&SchemaValidationErrorWire> for SchemaErrorDto {
+    type Error = String;
+
+    fn try_from(e: &SchemaValidationErrorWire) -> Result<Self, Self::Error> {
+        Ok(Self {
             code: e.code.clone(),
             message: e.message.clone(),
             line: e.line,
             column: e.column,
             length: e.length,
-            severity: SchemaSeverityDto::from(e.severity),
-        }
+            severity: SchemaSeverityDto::try_from(e.severity)?,
+        })
     }
 }
 
-fn errors(src: &[SchemaValidationErrorWire]) -> Vec<SchemaErrorDto> {
-    src.iter().map(SchemaErrorDto::from).collect()
+fn errors(src: &[SchemaValidationErrorWire]) -> Result<Vec<SchemaErrorDto>, String> {
+    src.iter().map(SchemaErrorDto::try_from).collect()
 }
 
 /// `GET /v1/schema` response.
@@ -99,7 +101,6 @@ pub struct SchemaDto {
     /// uploads, which carry only the parsed AST.
     pub schema_document: String,
     pub uploaded_at_unix_nanos: u64,
-    pub validator_version: u32,
 }
 
 impl From<SchemaGetResponse> for SchemaDto {
@@ -109,21 +110,18 @@ impl From<SchemaGetResponse> for SchemaDto {
             schema_version: r.schema_version,
             schema_document: r.schema_document,
             uploaded_at_unix_nanos: r.uploaded_at_unix_nanos,
-            validator_version: r.validator_version,
         }
     }
 }
 
 /// `POST /v1/schema` body — merge a document into the active namespace.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUploadBody {
     pub schema_document: String,
     /// Validate and report without persisting.
     #[serde(default)]
     pub dry_run: bool,
-    /// Permit a backward-incompatible change.
-    #[serde(default)]
-    pub allow_breaking: bool,
     /// Where this document declares: `"namespace"` (the default — the
     /// tenant's base, which every space resolves) or `"space"` (an overlay at
     /// the caller's effective space, which only that space resolves).
@@ -144,18 +142,18 @@ pub struct SchemaUploadDto {
     /// The version this document became. `0` only on a `dry_run`: a refused
     /// document is answered with a `4xx` rather than a `0` in a `200` body.
     pub schema_version: u32,
-    pub backward_compatible: bool,
     pub validation_errors: Vec<SchemaErrorDto>,
 }
 
-impl From<SchemaUploadResponse> for SchemaUploadDto {
-    fn from(r: SchemaUploadResponse) -> Self {
-        Self {
+impl TryFrom<SchemaUploadResponse> for SchemaUploadDto {
+    type Error = String;
+
+    fn try_from(r: SchemaUploadResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
             namespace: r.namespace,
             schema_version: r.schema_version,
-            backward_compatible: r.backward_compatible,
-            validation_errors: errors(&r.validation_errors),
-        }
+            validation_errors: errors(&r.validation_errors)?,
+        })
     }
 }
 
@@ -179,13 +177,15 @@ pub struct SchemaValidateDto {
     pub validation_errors: Vec<SchemaErrorDto>,
 }
 
-impl From<SchemaValidateResponse> for SchemaValidateDto {
-    fn from(r: SchemaValidateResponse) -> Self {
-        Self {
+impl TryFrom<SchemaValidateResponse> for SchemaValidateDto {
+    type Error = String;
+
+    fn try_from(r: SchemaValidateResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
             namespace: r.namespace,
             would_be_version: r.would_be_version,
-            validation_errors: errors(&r.validation_errors),
-        }
+            validation_errors: errors(&r.validation_errors)?,
+        })
     }
 }
 
@@ -220,14 +220,16 @@ pub struct SchemaReplaceDto {
     pub validation_errors: Vec<SchemaErrorDto>,
 }
 
-impl From<SchemaReplaceResponse> for SchemaReplaceDto {
-    fn from(r: SchemaReplaceResponse) -> Self {
-        Self {
+impl TryFrom<SchemaReplaceResponse> for SchemaReplaceDto {
+    type Error = String;
+
+    fn try_from(r: SchemaReplaceResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
             namespace: r.namespace,
             schema_version: r.schema_version,
             dropped_count: r.dropped_count,
-            validation_errors: errors(&r.validation_errors),
-        }
+            validation_errors: errors(&r.validation_errors)?,
+        })
     }
 }
 
@@ -287,7 +289,6 @@ impl SchemaUploadBody {
         Ok(SchemaUploadRequest {
             schema_document: self.schema_document,
             dry_run: self.dry_run,
-            allow_breaking: self.allow_breaking,
 
             act_as: None,
             scope,
@@ -374,14 +375,12 @@ mod schema_tests {
         let up = SchemaUploadBody {
             schema_document: "entity P {}".into(),
             dry_run: true,
-            allow_breaking: true,
             scope: None,
         }
         .to_request()
         .expect("no scope is the namespace base");
         assert_eq!(up.schema_document, "entity P {}");
         assert!(up.dry_run);
-        assert!(up.allow_breaking);
         // An omitted scope declares at the namespace base. It is NOT inferred
         // from the effective space, which almost every request names.
         assert_eq!(up.scope, SchemaScope::Namespace);
@@ -408,7 +407,6 @@ mod schema_tests {
             let req = SchemaUploadBody {
                 schema_document: "entity P {}".into(),
                 dry_run: false,
-                allow_breaking: false,
                 scope: Some(text.into()),
             }
             .to_request()
@@ -424,7 +422,6 @@ mod schema_tests {
         let err = SchemaUploadBody {
             schema_document: "entity P {}".into(),
             dry_run: false,
-            allow_breaking: false,
             scope: Some("tenant".into()),
         }
         .to_request()
@@ -459,7 +456,7 @@ mod schema_tests {
 
     #[test]
     fn error_dto_maps_position_and_severity() {
-        let dto = SchemaErrorDto::from(&sample_error());
+        let dto = SchemaErrorDto::try_from(&sample_error()).unwrap();
         assert_eq!(dto.code, "E001");
         assert_eq!(dto.message, "undeclared type");
         assert_eq!((dto.line, dto.column, dto.length), (3, 5, 7));
@@ -474,38 +471,41 @@ mod schema_tests {
             schema_version: 2,
             schema_document: "entity Person {}".into(),
             uploaded_at_unix_nanos: 99,
-            validator_version: 1,
         });
         assert_eq!(dto.namespace, "people");
         assert_eq!(dto.schema_version, 2);
         assert_eq!(dto.schema_document, "entity Person {}");
         assert_eq!(dto.uploaded_at_unix_nanos, 99);
-        assert_eq!(dto.validator_version, 1);
     }
 
     #[test]
-    fn upload_response_maps_errors_and_compat() {
-        let dto = SchemaUploadDto::from(SchemaUploadResponse {
+    fn upload_body_refuses_foreign_fields() {
+        let body = r#"{"schema_document":"entity P {}","unexpected":true}"#;
+        assert!(serde_json::from_str::<SchemaUploadBody>(body).is_err());
+    }
+
+    #[test]
+    fn upload_response_maps_revision_and_errors() {
+        let dto = SchemaUploadDto::try_from(SchemaUploadResponse {
             namespace: "people".into(),
             schema_version: 0, // rejected
             validation_errors: vec![sample_error()],
-            backward_compatible: false,
-            migration_summary_blob: vec![],
-        });
+        })
+        .unwrap();
         assert_eq!(dto.namespace, "people");
         assert_eq!(dto.schema_version, 0);
-        assert!(!dto.backward_compatible);
         assert_eq!(dto.validation_errors.len(), 1);
         assert_eq!(dto.validation_errors[0].code, "E001");
     }
 
     #[test]
     fn validate_response_maps_would_be_version_and_errors() {
-        let dto = SchemaValidateDto::from(SchemaValidateResponse {
+        let dto = SchemaValidateDto::try_from(SchemaValidateResponse {
             namespace: "people".into(),
             would_be_version: 3,
             validation_errors: vec![],
-        });
+        })
+        .unwrap();
         assert_eq!(dto.namespace, "people");
         assert_eq!(dto.would_be_version, 3);
         assert!(dto.validation_errors.is_empty());
@@ -513,12 +513,13 @@ mod schema_tests {
 
     #[test]
     fn replace_response_surfaces_dropped_count() {
-        let dto = SchemaReplaceDto::from(SchemaReplaceResponse {
+        let dto = SchemaReplaceDto::try_from(SchemaReplaceResponse {
             namespace: "people".into(),
             schema_version: 5,
             dropped_count: 12,
             validation_errors: vec![sample_error()],
-        });
+        })
+        .unwrap();
         assert_eq!(dto.namespace, "people");
         assert_eq!(dto.schema_version, 5);
         assert_eq!(dto.dropped_count, 12);
@@ -571,9 +572,6 @@ impl ListSchemasQuery {
 pub struct SchemaVersionDto {
     pub schema_version: u32,
     pub uploaded_at_unix_nanos: u64,
-    /// Which validator accepted it — a document that passed an older
-    /// validator is not necessarily one the current validator would accept.
-    pub validator_version: u32,
     /// Whether the original document text was retained and can be fetched.
     pub has_source_text: bool,
 }
@@ -613,7 +611,6 @@ impl ListSchemasResponseDto {
                 .map(|i| SchemaVersionDto {
                     schema_version: i.schema_version,
                     uploaded_at_unix_nanos: i.uploaded_at_unix_nanos,
-                    validator_version: i.validator_version,
                     has_source_text: i.has_source_text,
                 })
                 .collect(),
@@ -642,17 +639,17 @@ pub enum ExtractorKindDto {
     Pattern,
     Classifier,
     Llm,
-    /// A kind this edge does not recognise.
-    Unknown,
 }
 
-impl From<u8> for ExtractorKindDto {
-    fn from(raw: u8) -> Self {
+impl TryFrom<u8> for ExtractorKindDto {
+    type Error = String;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
         match raw {
-            0 => Self::Pattern,
-            1 => Self::Classifier,
-            2 => Self::Llm,
-            _ => Self::Unknown,
+            0 => Ok(Self::Pattern),
+            1 => Ok(Self::Classifier),
+            2 => Ok(Self::Llm),
+            _ => Err(format!("invalid extractor kind {raw}")),
         }
     }
 }
@@ -667,23 +664,27 @@ pub struct ListExtractorsResponseDto {
     pub total: u32,
 }
 
-impl From<ExtractorListResponseFrame> for ListExtractorsResponseDto {
-    fn from(f: ExtractorListResponseFrame) -> Self {
-        Self {
+impl TryFrom<ExtractorListResponseFrame> for ListExtractorsResponseDto {
+    type Error = String;
+
+    fn try_from(f: ExtractorListResponseFrame) -> Result<Self, Self::Error> {
+        Ok(Self {
             total: f.total,
             items: f
                 .items
                 .into_iter()
-                .map(|i| ExtractorDto {
-                    extractor_id: i.extractor_id,
-                    namespace: i.namespace,
-                    name: i.name,
-                    kind: ExtractorKindDto::from(i.kind),
-                    schema_version: i.schema_version,
-                    created_at_unix_nanos: i.created_at_unix_nanos,
+                .map(|i| {
+                    Ok(ExtractorDto {
+                        extractor_id: i.extractor_id,
+                        namespace: i.namespace,
+                        name: i.name,
+                        kind: ExtractorKindDto::try_from(i.kind)?,
+                        schema_version: i.schema_version,
+                        created_at_unix_nanos: i.created_at_unix_nanos,
+                    })
                 })
-                .collect(),
-        }
+                .collect::<Result<Vec<_>, String>>()?,
+        })
     }
 }
 
@@ -723,7 +724,7 @@ pub struct SchemaDropQuery {
 /// Map the path segment to the wire's target discriminant.
 ///
 /// Entity types are deliberately absent, matching the wire: they are global
-/// in the v1 storage model, so dropping one would race rows in other
+/// in the storage model, so dropping one would race rows in other
 /// namespaces that reference the same shared type.
 fn drop_target(raw: &str) -> Result<u8, String> {
     Ok(match raw.trim() {
@@ -778,16 +779,16 @@ impl SchemaDropQuery {
 pub enum SchemaDropTargetDto {
     Predicate,
     RelationType,
-    /// A kind this edge does not recognise.
-    Unknown,
 }
 
-impl From<u8> for SchemaDropTargetDto {
-    fn from(raw: u8) -> Self {
+impl TryFrom<u8> for SchemaDropTargetDto {
+    type Error = String;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
         match raw {
-            schema_drop_target::PREDICATE => Self::Predicate,
-            schema_drop_target::RELATION_TYPE => Self::RelationType,
-            _ => Self::Unknown,
+            schema_drop_target::PREDICATE => Ok(Self::Predicate),
+            schema_drop_target::RELATION_TYPE => Ok(Self::RelationType),
+            _ => Err(format!("invalid schema drop target {raw}")),
         }
     }
 }
@@ -809,17 +810,19 @@ pub struct SchemaDropResponseDto {
     pub validation_errors: Vec<SchemaErrorDto>,
 }
 
-impl From<SchemaDropResponse> for SchemaDropResponseDto {
-    fn from(r: SchemaDropResponse) -> Self {
-        Self {
+impl TryFrom<SchemaDropResponse> for SchemaDropResponseDto {
+    type Error = String;
+
+    fn try_from(r: SchemaDropResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
             namespace: r.namespace,
             schema_version: r.schema_version,
-            target_kind: SchemaDropTargetDto::from(r.target_kind),
+            target_kind: SchemaDropTargetDto::try_from(r.target_kind)?,
             target_name: r.target_name,
             dropped: r.dropped,
             live_rows: r.live_rows,
-            validation_errors: errors(&r.validation_errors),
-        }
+            validation_errors: errors(&r.validation_errors)?,
+        })
     }
 }
 
@@ -835,7 +838,6 @@ mod schema_introspection_tests {
                 .map(|v| brain_db_sdk::wire::types::SchemaListItemWire {
                     schema_version: *v,
                     uploaded_at_unix_nanos: 1,
-                    validator_version: 2,
                     has_source_text: true,
                 })
                 .collect(),
@@ -899,7 +901,7 @@ mod schema_introspection_tests {
         // The wire request is an empty map; it is a struct only so the
         // encoding matches every other request body.
         let _ = extractor_list_request();
-        let dto = ListExtractorsResponseDto::from(ExtractorListResponseFrame {
+        let dto = ListExtractorsResponseDto::try_from(ExtractorListResponseFrame {
             items: vec![brain_db_sdk::wire::types::ExtractorListItem {
                 extractor_id: 7,
                 namespace: "mirror".into(),
@@ -910,7 +912,8 @@ mod schema_introspection_tests {
             }],
             total: 1,
             is_final: true,
-        });
+        })
+        .unwrap();
         assert_eq!(dto.total, 1);
         assert_eq!(dto.items[0].extractor_id, 7);
         assert_eq!(dto.items[0].kind, ExtractorKindDto::Llm);
@@ -942,7 +945,7 @@ mod schema_introspection_tests {
         );
 
         // Entity types are deliberately not droppable: they are global in the
-        // v1 storage model, so dropping one would race other namespaces.
+        // storage model, so dropping one would race other namespaces.
         let err = SchemaDropQuery::default()
             .to_request("mirror", "entity_type", "Person")
             .unwrap_err();
@@ -971,7 +974,7 @@ mod schema_introspection_tests {
 
     #[test]
     fn a_refused_drop_reports_why_rather_than_erroring() {
-        let dto = SchemaDropResponseDto::from(SchemaDropResponse {
+        let dto = SchemaDropResponseDto::try_from(SchemaDropResponse {
             namespace: "mirror".into(),
             schema_version: 0,
             target_kind: 0,
@@ -979,7 +982,8 @@ mod schema_introspection_tests {
             dropped: false,
             live_rows: 12,
             validation_errors: vec![],
-        });
+        })
+        .unwrap();
         // `dropped: false` with `live_rows > 0` is the "still in use, and you
         // did not say force" answer — a caller can act on that.
         assert!(!dto.dropped);

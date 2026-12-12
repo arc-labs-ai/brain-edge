@@ -138,7 +138,7 @@ pub async fn update(
 }
 
 /// `POST /v1/entities/{id}/rename` — change the canonical name
-/// (`ENTITY_RENAME`), keeping the old one as an alias unless told otherwise.
+/// (`ENTITY_RENAME`) and retain the replaced spelling as an alias.
 ///
 /// Refused with `400` in a space created with `SPACE_CREATE`: a created space's graph is written only by extraction, `ENTITY_CREATE` and
 /// `RELATION_CREATE`.

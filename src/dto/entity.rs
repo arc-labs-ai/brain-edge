@@ -130,9 +130,6 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
             ResolutionOutcomeWire::Created => ("created", true),
             ResolutionOutcomeWire::Ambiguous => ("ambiguous", false),
             ResolutionOutcomeWire::NotFound => ("not_found", false),
-            // A newer server's outcome is not evidence of any known outcome
-            // or of a bound entity.
-            ResolutionOutcomeWire::Unknown => ("unknown", false),
         };
         Self {
             outcome,
@@ -313,7 +310,7 @@ pub fn get_request_from_id(id: &str) -> Result<EntityGetRequest, String> {
 /// `GET /v1/entities` query parameters.
 ///
 /// `type_id` is REQUIRED in practice: Brain rejects ENTITY_LIST without a type
-/// filter in v1.0 with `entity_type_id filter is required in v1.0 ENTITY_LIST`
+/// filter with `entity_type_id filter is required for ENTITY_LIST`
 /// (HTTP 400). It is `#[serde(default)]` here so the 400 comes from Brain with
 /// its own wording rather than from a deserialisation failure, but a caller
 /// that omits it gets an error, not an unfiltered list.
@@ -524,7 +521,7 @@ pub struct TraverseResponseDto {
 }
 
 impl TraverseResponseDto {
-    /// Fold the streamed `RELATION_TRAVERSE` frames into one response. v1 emits a
+    /// Fold the streamed `RELATION_TRAVERSE` frames into one response. Brain emits a
     /// single final frame; this aggregates defensively — paths flatten across
     /// frames, `truncated` is true if any frame hit a bound, `total_paths` comes
     /// from the final frame's running total.
@@ -940,21 +937,11 @@ impl UpdateEntityBody {
 
 /// `POST /v1/entities/{id}/rename` body.
 ///
-/// Separate from the update above because a rename is the one revision with a
-/// question of its own: what happens to the name being replaced.
+/// The replaced canonical spelling becomes an alias.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenameEntityBody {
-    /// The new canonical display name.
     pub new_canonical_name: String,
-    /// Keep the old canonical name as an alias instead of dropping it.
-    /// Defaults to keeping it: a name an entity was known by is how a later
-    /// mention still resolves, and losing it silently breaks resolution.
-    #[serde(default = "default_move_to_alias")]
-    pub move_to_alias: bool,
-}
-
-const fn default_move_to_alias() -> bool {
-    true
 }
 
 impl RenameEntityBody {
@@ -970,7 +957,6 @@ impl RenameEntityBody {
         Ok(EntityRenameRequest {
             entity_id: parse_uuid(id)?,
             new_canonical_name,
-            move_to_alias: self.move_to_alias,
 
             act_as: None,
         })
@@ -1221,19 +1207,6 @@ mod entity_authoring_tests {
     }
 
     #[test]
-    fn rename_keeps_the_old_name_as_an_alias_by_default() {
-        let req = RenameEntityBody {
-            new_canonical_name: "Ada King".into(),
-            move_to_alias: default_move_to_alias(),
-        }
-        .to_request(ID)
-        .unwrap();
-        // A name an entity was known by is how a later mention still
-        // resolves; losing it should be asked for.
-        assert!(req.move_to_alias);
-    }
-
-    #[test]
     fn merge_refuses_an_entity_merged_into_itself() {
         let err = MergeEntityBody {
             merged: ID.into(),
@@ -1285,7 +1258,6 @@ mod entity_authoring_tests {
         assert!(
             RenameEntityBody {
                 new_canonical_name: String::new(),
-                move_to_alias: true,
             }
             .to_request(ID)
             .is_err()
