@@ -420,11 +420,17 @@ const MOCK_KEY_SPACE_ID: [u8; 16] = {
 /// The HELLO/WELCOME/AUTH/AUTH_OK exchange. `false` when the client said BYE
 /// instead of authenticating.
 async fn handshake(sock: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
-    handshake_into(sock, buf, MOCK_KEY_SPACE_ID).await
+    handshake_into(sock, buf, MOCK_KEY_SPACE_ID, None).await
 }
 
-/// [`handshake`], authenticating the connection into `space_id`.
-async fn handshake_into(sock: &mut TcpStream, buf: &mut Vec<u8>, space_id: [u8; 16]) -> bool {
+/// [`handshake`], authenticating the connection into `space_id`, which the
+/// key binds by `space_name` when it has one.
+async fn handshake_into(
+    sock: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    space_id: [u8; 16],
+    space_name: Option<&str>,
+) -> bool {
     let hello_frame = read_frame(sock, buf).await.expect("hello");
     let hello: HelloPayload = from_cbor_bytes(&hello_frame.payload).expect("decode hello");
     let welcome = WelcomePayload {
@@ -449,6 +455,7 @@ async fn handshake_into(sock: &mut TcpStream, buf: &mut Vec<u8>, space_id: [u8; 
     let auth_ok = AuthOkPayload {
         // whoami surfaces these handshake fields directly (no wire op).
         space_id,
+        space_name: space_name.map(Into::into),
         bound_shard_id: 0,
         permissions: SpacePermissions {
             can_act_as: false,
@@ -1460,7 +1467,7 @@ async fn spawn_named_key_mock() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let bound = brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE);
-                if !handshake_into(&mut sock, &mut buf, bound).await {
+                if !handshake_into(&mut sock, &mut buf, bound, Some(NAMED_KEY_SPACE)).await {
                     return;
                 }
                 while let Ok(f) = read_frame(&mut sock, &mut buf).await {
@@ -1752,7 +1759,8 @@ async fn whoami_reflects_handshake_metadata() {
 /// A key bound by name — as the control plane mints a hosted key — is the
 /// tenant on its own connection, and still names its space as delegation
 /// does: by the name Brain derives the storage id from, never by that id.
-/// The name is learnt once per pooled credential.
+/// The name comes with the connection's AUTH_OK; the edge never lists the
+/// namespace's spaces to find it.
 #[tokio::test]
 async fn whoami_names_a_key_bound_space_by_its_name() {
     let (addr, listed) = spawn_named_key_mock().await;
@@ -1777,8 +1785,8 @@ async fn whoami_names_a_key_bound_space_by_its_name() {
     }
     assert_eq!(
         listed.load(Ordering::Relaxed),
-        1,
-        "the name is cached per credential"
+        0,
+        "the name comes from AUTH_OK, not a listing"
     );
 }
 

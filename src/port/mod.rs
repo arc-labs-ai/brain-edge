@@ -1,11 +1,9 @@
 //! Credential resolution and trusted request scope.
 
-pub mod key_space;
 pub mod op;
 pub mod scoped;
 pub mod space_names;
 
-pub use key_space::KeySpace;
 pub use op::Op;
 pub use scoped::Scoped;
 
@@ -119,13 +117,14 @@ pub struct ResolvedCredential {
     /// place to carry a subject, so the end user it names is Brain's view of
     /// the connection itself.
     pub act_as: Option<ActAs>,
-    /// The name the credential's own key gives its space, when the connection
-    /// is the tenant (`act_as` is `None`) and its key binds the space by name.
+    /// The name the credential's own key binds its space by, when the
+    /// connection is the tenant (`act_as` is `None`) and its key binds the
+    /// space by name.
     ///
     /// A resolver leaves this `None`; [`crate::EdgeState::resolve`] fills it
-    /// from Brain. It is the same string a delegating deployment sends as
-    /// `act_as.space` for that space, so one key names its space identically
-    /// through either deployment.
+    /// from the connection's `AUTH_OK`. It is the same string a delegating
+    /// deployment sends as `act_as.space` for that space, so one key names its
+    /// space identically through either deployment.
     pub key_space: Option<Arc<str>>,
 }
 
@@ -170,8 +169,9 @@ impl ResolvedCredential {
     }
 
     /// The id the deployment names this request's space by, given Brain's
-    /// storage id for it: [`Self::space_name`] under delegation, otherwise
-    /// Brain's id, which is then the space's only name.
+    /// storage id for it: [`Self::space_name`] whenever the space has one.
+    /// Only a key minted by storage id has no name, and its storage id is the
+    /// id it was minted with rather than one Brain derived.
     #[must_use]
     pub fn public_space_id(&self, brain_space_id: &str) -> String {
         self.space_name().unwrap_or(brain_space_id).to_owned()

@@ -55,7 +55,6 @@ use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
 use crate::metrics::{self, AcquireOutcome, EngineCallKind, EngineCallOutcome, EvictionReason};
-use crate::port::KeySpace;
 
 /// Configuration for a [`BrainPool`].
 #[derive(Clone, Debug)]
@@ -81,9 +80,6 @@ pub struct BrainPoolConfig {
 struct PoolEntry {
     pool: OnceCell<Arc<Pool>>,
     last_used_secs: AtomicU64,
-    /// The name the credential's own key gives its space, once learnt. A key's
-    /// binding never changes, so it lives and dies with the pool.
-    key_space: ArcSwap<KeySpace>,
 }
 
 /// Monotonic origin for cache recency. An NTP step backwards on a wall clock
@@ -356,7 +352,6 @@ impl BrainPool {
             let new_entry = Arc::new(PoolEntry {
                 pool: OnceCell::new(),
                 last_used_secs: AtomicU64::new(monotonic_secs()),
-                key_space: ArcSwap::from_pointee(KeySpace::Unknown),
             });
 
             // Publish via RCU (copy-on-write + compare-and-swap retry). If a
@@ -498,36 +493,6 @@ impl BrainPool {
             }
         });
         publish_cache_size(pools.load().len());
-    }
-
-    /// What has been learnt about the space `credential`'s own key binds.
-    ///
-    /// [`KeySpace::Unknown`] until [`Self::learn_key_space`] records it, and
-    /// for a credential with no cached pool. Always [`KeySpace::Unnamed`] in
-    /// shared mode: the service principal's own space is no tenant's.
-    #[must_use]
-    pub fn key_space(&self, credential: &str) -> KeySpace {
-        match &self.mode {
-            Mode::PerCredential(pools) => pools
-                .load()
-                .get(credential)
-                .map_or(KeySpace::Unknown, |entry| {
-                    KeySpace::clone(&entry.key_space.load())
-                }),
-            Mode::Shared { .. } => KeySpace::Unnamed,
-        }
-    }
-
-    /// Record what Brain said about the space `credential`'s own key binds.
-    /// A credential with no cached pool records nothing; its next pool learns
-    /// it again.
-    pub fn learn_key_space(&self, credential: &str, space: KeySpace) {
-        let Mode::PerCredential(pools) = &self.mode else {
-            return;
-        };
-        if let Some(entry) = pools.load().get(credential) {
-            entry.key_space.store(Arc::new(space));
-        }
     }
 
     /// Drop credentials idle beyond `config.idle_ttl`. Called by a background

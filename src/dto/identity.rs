@@ -157,6 +157,7 @@ mod identity_tests {
                 can_resolve: false,
             },
             namespace: "acme".into(),
+            space_name: None,
             server_features: ServerFeatures {
                 max_payload_size: 1 << 20,
                 max_concurrent_streams: 64,

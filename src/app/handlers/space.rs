@@ -41,7 +41,6 @@ pub async fn create(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.create_space(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    edge.learn_key_space(&ident, &resp.space);
     let status = if resp.created {
         StatusCode::CREATED
     } else {

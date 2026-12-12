@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
-use brain_edge::port::{CredentialResolver, ResolvedCredential};
+use brain_edge::port::{BearerResolver, CredentialResolver, ResolvedCredential};
 use brain_edge::{ApiError, EdgeConfig, EdgeState};
 use tower::ServiceExt;
 
@@ -422,11 +422,12 @@ async fn validation_runs_before_authentication() {
 
 #[tokio::test]
 async fn the_self_host_default_forwards_the_bearer() {
-    let state = EdgeState::new(config());
-
     let mut headers = HeaderMap::new();
     headers.insert("authorization", "Bearer brain_abc".parse().expect("header"));
-    let ident = state.resolve(&headers).await.expect("bearer accepted");
+    let ident = BearerResolver
+        .resolve(&headers)
+        .await
+        .expect("bearer accepted");
 
     assert_eq!(ident.credential, "brain_abc");
     assert!(
