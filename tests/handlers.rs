@@ -36,12 +36,13 @@ use brain_db_sdk::wire::types::{
     EntityGetResponse, EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView,
     ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
     GetCapabilitiesResponse, GraphEdge, GraphFetchResponseFrame, GraphNode, HelloPayload,
-    InferenceKind, InferenceStep, LinkResponse, MemoryEdgeWire, MemoryInspectRequest,
-    MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
-    PingRequest, PlanResponseFrame, PlanStatus, PlanStep, PongResponse, ReasonResponseFrame,
-    ReasonStatus, RecallRequest, RecallResponseFrame, RelationCreateRequest, RelationGetResponse,
-    RelationListFromResponseFrame, RelationListToResponseFrame, RelationSupersedeRequest,
-    RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, SchemaGetResponse,
+    InferenceKind, InferenceStep, LinkResponse, MatchedStatement, MemoryEdgeWire,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
+    MemoryListResponseFrame, MemoryResult, PingRequest, PlanResponseFrame, PlanStatus, PlanStep,
+    PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest, RecallResponseFrame,
+    RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
+    RelationListToResponseFrame, RelationSupersedeRequest, RelationTraverseResponseFrame,
+    RelationView, ResolutionOutcomeWire, RetrieverNameWire, SchemaGetResponse,
     SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
     SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, ServerFeatures,
     SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
@@ -183,6 +184,7 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         last_accessed_at_unix_nanos: 1,
         edges: None,
         contributing_retrievers: vec![],
+        matched_statements: vec![],
         fused_score: 0.7,
         rerank_score: None,
         salience_initial: 0.5,
@@ -560,6 +562,28 @@ async fn answer_credential_put(sock: &mut TcpStream, f: &Frame, sid: u32) {
     .await;
 }
 
+fn statement_recall_hit() -> MemoryResult {
+    MemoryResult {
+        similarity_score: 0.0,
+        fused_score: 0.0635,
+        rerank_score: Some(4.25),
+        contributing_retrievers: vec![RetrieverNameWire::Statement],
+        matched_statements: vec![
+            MatchedStatement {
+                text: "Settings uses dark mode".into(),
+                subject: "Settings".into(),
+                event_at_unix_nanos: Some(1_000_000_001),
+            },
+            MatchedStatement {
+                text: "Dark mode reduces glare".into(),
+                subject: "Dark mode".into(),
+                event_at_unix_nanos: None,
+            },
+        ],
+        ..sample_memory_result(0xAA, "first hit")
+    }
+}
+
 async fn dispatch(sock: &mut TcpStream, f: &Frame) {
     let sid = f.stream_id;
     let op = f.opcode;
@@ -618,15 +642,10 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 claims_next_cursor: Vec::new(),
                 evidence_complete: true,
                 // Brain's ranking order: the first hit was found by the
-                // lexical lane only, so its semantic cosine is 0 while its
+                // statement lane only, so its semantic cosine is 0 while its
                 // fused score leads.
                 memories: vec![
-                    MemoryResult {
-                        similarity_score: 0.0,
-                        fused_score: 0.0635,
-                        rerank_score: Some(4.25),
-                        ..sample_memory_result(0xAA, "first hit")
-                    },
+                    statement_recall_hit(),
                     MemoryResult {
                         similarity_score: 0.977,
                         fused_score: 0.0312,
@@ -4011,12 +4030,17 @@ async fn passthrough_recall_keeps_every_field() {
             "confidence": 0.8, "salience": 0.5, "kind": "semantic",
             "space_id": null, "session_id": 0,
             "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
-            "edges": null, "contributing_retrievers": [], "fused_score": 0.0635,
+            "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
+            "matched_statements": [
+                {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64},
+                {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null}
+            ],
             "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
             "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
             "occurred_at_unix_nanos": null, "edges_out_count": 0, "edges_in_count": 0
         })
     );
+    assert_eq!(body["memories"][1]["matched_statements"], json!([]));
 }
 
 fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {

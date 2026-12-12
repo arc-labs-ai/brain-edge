@@ -13,7 +13,7 @@ use brain_db_sdk::wire::types::{
     EncodeGraphEdge, EncodeGraphNode, EncodeResponse, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord, EncodeTrace, EncodeTraceArtifacts,
     EncodeTraceStage, EncodeTraceStageStatus, EncodeVectorDirectRequest, ForgetResponse,
-    MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
+    MatchedStatement, MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
     MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest,
     MemoryListSortWire, MemoryListTimeAxisWire, MemoryResult, RankedItemKindWire,
     RecallCandidateKind, RecallResponseFrame as RecallResponseFrameWire, RecallScopeWire,
@@ -190,6 +190,7 @@ pub enum RetrieverNameDto {
     Semantic,
     Lexical,
     Graph,
+    Statement,
     Unknown,
 }
 
@@ -199,6 +200,7 @@ impl From<RetrieverNameWire> for RetrieverNameDto {
             RetrieverNameWire::Semantic => Self::Semantic,
             RetrieverNameWire::Lexical => Self::Lexical,
             RetrieverNameWire::Graph => Self::Graph,
+            RetrieverNameWire::Statement => Self::Statement,
             RetrieverNameWire::Unknown => Self::Unknown,
         }
     }
@@ -508,9 +510,8 @@ pub struct MemoryHit {
     pub memory_id: String,
     pub text: String,
     /// Cosine similarity between the query and this memory from the semantic
-    /// retriever lane only. `0` when the hit was found only by another lane
-    /// (lexical or graph), so it is not the ranking score and does not
-    /// descend down the list.
+    /// retriever lane only, or `0` when the hit came from other lanes.
+    /// Hit order is independent of this score.
     pub similarity_score: f32,
     /// Reciprocal-rank fusion of every retriever lane that found this hit:
     /// the primary ranking score, higher first. An unbounded sum, not a
@@ -538,6 +539,8 @@ pub struct MemoryHit {
     pub last_accessed_at_unix_nanos: u64,
     pub edges: Option<Vec<RecallEdgeDto>>,
     pub contributing_retrievers: Vec<RetrieverNameDto>,
+    /// Extracted statements that helped surface this hit. Empty when none matched.
+    pub matched_statements: Vec<MatchedStatementDto>,
     pub salience_initial: f32,
     pub access_count: u32,
     pub lsn: u64,
@@ -546,6 +549,27 @@ pub struct MemoryHit {
     pub occurred_at_unix_nanos: Option<u64>,
     pub edges_out_count: u32,
     pub edges_in_count: u32,
+}
+
+/// An extracted statement that helped retrieve a memory.
+#[derive(Debug, Serialize)]
+pub struct MatchedStatementDto {
+    /// The rendered subject, predicate and object.
+    pub text: String,
+    /// The subject spelling cited by the recalled memory.
+    pub subject: String,
+    /// The statement's event time, or `null` when it has none.
+    pub event_at_unix_nanos: Option<u64>,
+}
+
+impl From<MatchedStatement> for MatchedStatementDto {
+    fn from(statement: MatchedStatement) -> Self {
+        Self {
+            text: statement.text,
+            subject: statement.subject,
+            event_at_unix_nanos: statement.event_at_unix_nanos,
+        }
+    }
 }
 
 impl MemoryHit {
@@ -563,6 +587,11 @@ impl MemoryHit {
                 .contributing_retrievers
                 .into_iter()
                 .map(Into::into)
+                .collect(),
+            matched_statements: m
+                .matched_statements
+                .into_iter()
+                .map(MatchedStatementDto::from)
                 .collect(),
             salience_initial: m.salience_initial,
             access_count: m.access_count,
@@ -2082,6 +2111,7 @@ mod memory_tests {
             last_accessed_at_unix_nanos: 1,
             edges: None,
             contributing_retrievers: vec![],
+            matched_statements: vec![],
             fused_score: 0.7,
             rerank_score: None,
             salience_initial: 0.5,
