@@ -950,6 +950,21 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let receipt = match self
+            .receipt
+            .as_deref()
+            .map(|(_, receipt)| ReceiptDto::try_from(receipt))
+            .transpose()
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let mut response = Self::from_brain(&error).into_response();
+                if let Some((id, _)) = self.receipt.as_deref() {
+                    set_request_id(response.headers_mut(), *id);
+                }
+                return response;
+            }
+        };
         let request_id = current_request_id();
         let instance = current_instance();
         let credential_put = CREDENTIAL_PUT.try_with(|()| ()).is_ok();
@@ -1001,10 +1016,7 @@ impl IntoResponse for ApiError {
             engine_code: self.engine_code,
             expected: details.and_then(|detail| detail.expected.as_deref()),
             actual: details.and_then(|detail| detail.actual.as_deref()),
-            receipt: self
-                .receipt
-                .as_deref()
-                .map(|(_, receipt)| ReceiptDto::from(receipt)),
+            receipt,
             quota_reset,
         };
         let mut response = (status, Json(problem)).into_response();

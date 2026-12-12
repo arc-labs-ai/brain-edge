@@ -578,12 +578,7 @@ impl BrainPool {
         let hello = HelloPayload {
             client_id: "brain-db-sdk-rust".to_string(),
             protocol_version: 1,
-            capabilities: HelloCapabilities {
-                streaming: true,
-                compression_zstd: false,
-                server_push: false,
-            },
-            client_connection_token: None,
+            capabilities: HelloCapabilities { streaming: true },
         };
         let hello_frame = Frame::new(Opcode::Hello.as_u16(), FLAG_EOS, 0, to_cbor_bytes(&hello));
         if write_frame(&mut stream, &hello_frame).await.is_err() {

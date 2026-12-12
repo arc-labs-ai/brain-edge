@@ -10,11 +10,12 @@
 
 use std::collections::BTreeMap;
 
-use brain_db_sdk::Receipt;
 use brain_db_sdk::wire::envelope::{ProviderUsage, ReceiptOutcome, SchemaDecl};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::ErrorCodeWire;
-use serde::Serialize;
+use brain_db_sdk::{BrainError, Receipt};
+use serde::de::value::{Error as DecodeError, U16Deserializer};
+use serde::{Deserialize, Serialize};
 
 use crate::error::engine_code_slug;
 
@@ -203,14 +204,20 @@ pub enum ReceiptOutcomeDto {
     Failed { code: &'static str },
 }
 
-impl From<ReceiptOutcome> for ReceiptOutcomeDto {
-    fn from(outcome: ReceiptOutcome) -> Self {
-        let name = |code| engine_code_slug(ErrorCodeWire::from_raw(code));
-        match outcome {
+impl TryFrom<ReceiptOutcome> for ReceiptOutcomeDto {
+    type Error = BrainError;
+
+    fn try_from(outcome: ReceiptOutcome) -> Result<Self, Self::Error> {
+        let name = |code| {
+            ErrorCodeWire::deserialize(U16Deserializer::<DecodeError>::new(code))
+                .map(engine_code_slug)
+                .map_err(|error| BrainError::Protocol(format!("invalid receipt outcome: {error}")))
+        };
+        Ok(match outcome {
             ReceiptOutcome::Ok => Self::Ok,
-            ReceiptOutcome::Refused { code } => Self::Refused { code: name(code) },
-            ReceiptOutcome::Failed { code } => Self::Failed { code: name(code) },
-        }
+            ReceiptOutcome::Refused { code } => Self::Refused { code: name(code)? },
+            ReceiptOutcome::Failed { code } => Self::Failed { code: name(code)? },
+        })
     }
 }
 
@@ -234,9 +241,12 @@ impl From<&SchemaDecl> for SchemaDeclDto {
     }
 }
 
-impl From<&Receipt> for ReceiptDto {
-    fn from(r: &Receipt) -> Self {
-        Self {
+impl TryFrom<&Receipt> for ReceiptDto {
+    type Error = BrainError;
+
+    fn try_from(r: &Receipt) -> Result<Self, Self::Error> {
+        let outcome = ReceiptOutcomeDto::try_from(r.outcome)?;
+        Ok(Self {
             op: operation_name(r.op),
             server_request_id: r.server_request_id.to_string(),
             replayed: r.replayed,
@@ -265,8 +275,8 @@ impl From<&Receipt> for ReceiptDto {
                 .collect(),
             schema_version: r.schema_version,
             schema_decl: r.schema_decl.as_ref().map(SchemaDeclDto::from),
-            outcome: ReceiptOutcomeDto::from(r.outcome),
-        }
+            outcome,
+        })
     }
 }
 
@@ -306,7 +316,7 @@ mod receipt_tests {
     /// value is a name.
     #[test]
     fn the_receipt_names_everything_and_carries_no_brain_ids() {
-        let json = serde_json::to_value(ReceiptDto::from(&receipt())).unwrap();
+        let json = serde_json::to_value(ReceiptDto::try_from(&receipt()).unwrap()).unwrap();
         assert_eq!(json["op"], "recall");
         assert_eq!(
             json["server_request_id"],
@@ -337,7 +347,7 @@ mod receipt_tests {
         r.op = 0x7fff;
         r.stages_us = BTreeMap::from([(200, 1)]);
         r.schema_decl = Some(SchemaDecl { kind: 99, id: 1 });
-        let json = serde_json::to_value(ReceiptDto::from(&r)).unwrap();
+        let json = serde_json::to_value(ReceiptDto::try_from(&r).unwrap()).unwrap();
         assert_eq!(json["op"], "unknown");
         assert_eq!(json["stages_us"], serde_json::json!({"unknown": 1}));
         assert_eq!(json["schema_decl"]["kind"], "unknown");

@@ -63,7 +63,7 @@ impl SchemaSeverityDto {
 impl TryFrom<u8> for SchemaSeverityDto {
     type Error = String;
 
-    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+    fn try_from(raw: u8) -> Result<Self, <Self as TryFrom<u8>>::Error> {
         match raw {
             0 => Ok(Self::Info),
             1 => Ok(Self::Warning),

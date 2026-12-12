@@ -194,9 +194,17 @@ struct Body<T> {
 
 impl<T: Serialize> IntoResponse for ReceiptJson<T> {
     fn into_response(self) -> Response {
+        let receipt = match ReceiptDto::try_from(&self.metadata.receipt) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let mut response = ApiError::from_brain(&error).into_response();
+                self.metadata.apply_headers(response.headers_mut());
+                return response;
+            }
+        };
         let mut response = Json(Body {
             value: self.value,
-            receipt: ReceiptDto::from(&self.metadata.receipt),
+            receipt,
             trace_id: self.metadata.trace_id.map(|id| crate::dto::hex_encode(&id)),
         })
         .into_response();

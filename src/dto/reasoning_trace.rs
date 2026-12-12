@@ -30,7 +30,6 @@ fn direction_name(d: PlanTraceDirection) -> &'static str {
     match d {
         PlanTraceDirection::Forward => "forward",
         PlanTraceDirection::Backward => "backward",
-        PlanTraceDirection::Unknown => "unknown",
     }
 }
 

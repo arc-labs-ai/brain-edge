@@ -35,9 +35,9 @@ use brain_db_sdk::wire::types::{
     EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest, EntityCreateResponse,
     EntityGetResponse, EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView,
     ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
-    GetCapabilitiesResponse, GraphEdge, GraphFetchResponseFrame, GraphNode, HelloPayload,
-    InferenceKind, InferenceStep, LinkResponse, MatchedStatement, MemoryEdgeWire,
-    MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
+    GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
+    GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, LinkResponse, MatchedStatement,
+    MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
     MemoryListResponseFrame, MemoryResult, PingRequest, PlanResponseFrame, PlanStatus, PlanStep,
     PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest, RecallResponseFrame,
     RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
@@ -1058,7 +1058,7 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
             &GraphFetchResponseFrame {
                 nodes: vec![GraphNode {
                     id: id16(0x07),
-                    kind: 0, // entity
+                    kind: GraphNodeKindWire::Entity,
                     label: "Alice".into(),
                     type_qname: "brain:Person".into(),
                 }],
@@ -1078,7 +1078,7 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
                 edges: vec![GraphEdge {
                     from_id: id16(0x07),
                     to_id: id16(0x08),
-                    kind: 0, // relation
+                    kind: GraphEdgeKindWire::Relation,
                     label: "brain:knows".into(),
                 }],
                 next_cursor: vec![0x2a, 0xff],

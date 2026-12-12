@@ -10,8 +10,8 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EdgeKindWire, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode, LinkResponse,
-    UnlinkResponse, WireMemoryId,
+    EdgeKindWire, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
+    GraphNode, GraphNodeKindWire, LinkResponse, UnlinkResponse, WireMemoryId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,53 +143,10 @@ impl From<UnlinkResponse> for UnlinkResponseDto {
 const GRAPH_DEFAULT_LIMIT: u32 = 200;
 const GRAPH_MAX_LIMIT: u32 = 500;
 
-/// Node-kind bytes (mirror the wire `GraphNodeKindWire`).
-const NODE_ENTITY: u8 = 0;
-const NODE_STATEMENT: u8 = 1;
-const NODE_MEMORY: u8 = 2;
-/// Edge-kind bytes (mirror the wire `GraphEdgeKindWire`).
-const EDGE_MENTIONS: u8 = 3;
-/// The eight memory↔memory builtin kinds occupy `4..=11`, one byte per kind,
-/// laid out as `EDGE_MEMORY_BASE + EdgeKindWire as u8` — so the byte alone
-/// identifies the link and `edge_kind_str` can name it after the shift.
-const EDGE_MEMORY_BASE: u8 = 4;
-const EDGE_MEMORY_LAST: u8 = EDGE_MEMORY_BASE + 7;
-
-/// Name a graph-export edge kind.
-fn graph_edge_kind_str(kind: u8) -> Option<&'static str> {
-    Some(match kind {
-        0 => "relation",
-        1 => "fact",
-        2 => "has_statement",
-        EDGE_MENTIONS => "mentions",
-        EDGE_MEMORY_BASE..=EDGE_MEMORY_LAST => {
-            return memory_edge_kind(kind).map(edge_kind_str);
-        }
-        _ => return None,
-    })
-}
-
-/// The `EdgeKindWire` behind a memory↔memory export byte, if it is one.
-fn memory_edge_kind(kind: u8) -> Option<EdgeKindWire> {
-    if !(EDGE_MEMORY_BASE..=EDGE_MEMORY_LAST).contains(&kind) {
-        return None;
-    }
-    Some(match kind - EDGE_MEMORY_BASE {
-        0 => EdgeKindWire::Caused,
-        1 => EdgeKindWire::FollowedBy,
-        2 => EdgeKindWire::DerivedFrom,
-        3 => EdgeKindWire::SimilarTo,
-        4 => EdgeKindWire::Contradicts,
-        5 => EdgeKindWire::Supports,
-        6 => EdgeKindWire::References,
-        _ => EdgeKindWire::PartOf,
-    })
-}
-
 /// Render a 16-byte node id per its kind: memory ids are 128-bit decimals
 /// (matching `/v1/memories` + `/v1/recall`); entity/statement ids are UUIDs.
-fn node_id_str(id: &[u8; 16], kind: u8) -> String {
-    if kind == NODE_MEMORY {
+fn node_id_str(id: &[u8; 16], kind: GraphNodeKindWire) -> String {
+    if kind == GraphNodeKindWire::Memory {
         mem_id_decimal(id)
     } else {
         uuid_string(id)
@@ -263,22 +220,19 @@ pub struct GraphNodeDto {
     pub type_qname: String,
 }
 
-impl TryFrom<GraphNode> for GraphNodeDto {
-    type Error = String;
-
-    fn try_from(n: GraphNode) -> Result<Self, Self::Error> {
+impl From<GraphNode> for GraphNodeDto {
+    fn from(n: GraphNode) -> Self {
         let kind = match n.kind {
-            NODE_ENTITY => "entity",
-            NODE_STATEMENT => "statement",
-            NODE_MEMORY => "memory",
-            kind => return Err(format!("invalid graph node kind: {kind}")),
+            GraphNodeKindWire::Entity => "entity",
+            GraphNodeKindWire::Statement => "statement",
+            GraphNodeKindWire::Memory => "memory",
         };
-        Ok(Self {
+        Self {
             id: node_id_str(&n.id, n.kind),
             kind,
             label: n.label,
             type_qname: n.type_qname,
-        })
+        }
     }
 }
 
@@ -297,29 +251,31 @@ pub struct GraphEdgeDto {
     pub label: String,
 }
 
-impl TryFrom<GraphEdge> for GraphEdgeDto {
-    type Error = String;
+impl From<GraphEdge> for GraphEdgeDto {
+    fn from(e: GraphEdge) -> Self {
+        use GraphEdgeKindWire as Edge;
+        use GraphNodeKindWire::{Entity, Memory, Statement};
 
-    fn try_from(e: GraphEdge) -> Result<Self, Self::Error> {
-        let kind = graph_edge_kind_str(e.kind)
-            .ok_or_else(|| format!("invalid graph edge kind: {}", e.kind))?;
-        // `mentions` runs memory→entity; the eight builtin kinds run
-        // memory→memory; everything else is entity/statement→entity/statement.
-        // The id-space matters: memory ids render as 128-bit decimals, the
-        // rest as UUIDs, so a mis-inferred end would print an unmatchable id.
-        let (from_kind, to_kind) = if e.kind == EDGE_MENTIONS {
-            (NODE_MEMORY, NODE_ENTITY)
-        } else if memory_edge_kind(e.kind).is_some() {
-            (NODE_MEMORY, NODE_MEMORY)
-        } else {
-            (NODE_ENTITY, NODE_ENTITY)
+        let (kind, from_kind, to_kind) = match e.kind {
+            Edge::Relation => ("relation", Entity, Entity),
+            Edge::Fact => ("fact", Entity, Entity),
+            Edge::HasStatement => ("has_statement", Entity, Statement),
+            Edge::Mentions => ("mentions", Memory, Entity),
+            Edge::Caused => (edge_kind_str(EdgeKindWire::Caused), Memory, Memory),
+            Edge::FollowedBy => (edge_kind_str(EdgeKindWire::FollowedBy), Memory, Memory),
+            Edge::DerivedFrom => (edge_kind_str(EdgeKindWire::DerivedFrom), Memory, Memory),
+            Edge::SimilarTo => (edge_kind_str(EdgeKindWire::SimilarTo), Memory, Memory),
+            Edge::Contradicts => (edge_kind_str(EdgeKindWire::Contradicts), Memory, Memory),
+            Edge::Supports => (edge_kind_str(EdgeKindWire::Supports), Memory, Memory),
+            Edge::References => (edge_kind_str(EdgeKindWire::References), Memory, Memory),
+            Edge::PartOf => (edge_kind_str(EdgeKindWire::PartOf), Memory, Memory),
         };
-        Ok(Self {
+        Self {
             from_id: node_id_str(&e.from_id, from_kind),
             to_id: node_id_str(&e.to_id, to_kind),
             kind,
             label: e.label,
-        })
+        }
     }
 }
 
@@ -335,7 +291,7 @@ pub struct GraphPageDto {
 }
 
 impl GraphPageDto {
-    pub fn from_frames(frames: Vec<GraphFetchResponseFrame>) -> Result<Self, String> {
+    pub fn from_frames(frames: Vec<GraphFetchResponseFrame>) -> Self {
         let next = frames
             .last()
             .map(|f| f.next_cursor.clone())
@@ -344,18 +300,14 @@ impl GraphPageDto {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         for f in frames {
-            for node in f.nodes {
-                nodes.push(GraphNodeDto::try_from(node)?);
-            }
-            for edge in f.edges {
-                edges.push(GraphEdgeDto::try_from(edge)?);
-            }
+            nodes.extend(f.nodes.into_iter().map(GraphNodeDto::from));
+            edges.extend(f.edges.into_iter().map(GraphEdgeDto::from));
         }
-        Ok(Self {
+        Self {
             nodes,
             edges,
             next_cursor: next,
-        })
+        }
     }
 }
 
@@ -420,30 +372,29 @@ mod graph_tests {
     }
 
     #[test]
-    fn memory_edge_bytes_name_each_kind_and_read_both_ends_as_memories() {
+    fn memory_edge_kinds_name_each_kind_and_read_both_ends_as_memories() {
         let mut a = [0u8; 16];
         a[15] = 11;
         let mut b = [0u8; 16];
         b[15] = 12;
         let expected = [
-            (4u8, "caused"),
-            (5, "followed_by"),
-            (6, "derived_from"),
-            (7, "similar_to"),
-            (8, "contradicts"),
-            (9, "supports"),
-            (10, "references"),
-            (11, "part_of"),
+            (GraphEdgeKindWire::Caused, "caused"),
+            (GraphEdgeKindWire::FollowedBy, "followed_by"),
+            (GraphEdgeKindWire::DerivedFrom, "derived_from"),
+            (GraphEdgeKindWire::SimilarTo, "similar_to"),
+            (GraphEdgeKindWire::Contradicts, "contradicts"),
+            (GraphEdgeKindWire::Supports, "supports"),
+            (GraphEdgeKindWire::References, "references"),
+            (GraphEdgeKindWire::PartOf, "part_of"),
         ];
-        for (byte, name) in expected {
-            let e = GraphEdgeDto::try_from(GraphEdge {
+        for (kind, name) in expected {
+            let e = GraphEdgeDto::from(GraphEdge {
                 from_id: a,
                 to_id: b,
-                kind: byte,
+                kind,
                 label: name.to_string(),
-            })
-            .unwrap();
-            assert_eq!(e.kind, name, "byte {byte}");
+            });
+            assert_eq!(e.kind, name, "kind {kind:?}");
             // Both ends are memories → 128-bit decimals, never UUIDs.
             assert_eq!(e.from_id, "11");
             assert_eq!(e.to_id, "12");
@@ -452,47 +403,32 @@ mod graph_tests {
 
     #[test]
     fn foreign_graph_classifiers_are_refused() {
-        assert!(
-            GraphEdgeDto::try_from(GraphEdge {
-                from_id: [0; 16],
-                to_id: [0; 16],
-                kind: 99,
-                label: String::new(),
-            })
-            .is_err()
-        );
-        assert!(
-            GraphNodeDto::try_from(GraphNode {
-                id: [0; 16],
-                kind: 99,
-                label: String::new(),
-                type_qname: String::new(),
-            })
-            .is_err()
-        );
+        use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
+
+        let foreign = to_cbor_bytes(&99u8);
+        assert!(from_cbor_bytes::<GraphEdgeKindWire>(&foreign).is_err());
+        assert!(from_cbor_bytes::<GraphNodeKindWire>(&foreign).is_err());
     }
 
     #[test]
     fn entity_node_is_uuid_memory_node_is_decimal() {
         let mut id = [0u8; 16];
         id[15] = 5;
-        let ent = GraphNodeDto::try_from(GraphNode {
+        let ent = GraphNodeDto::from(GraphNode {
             id,
-            kind: NODE_ENTITY,
+            kind: GraphNodeKindWire::Entity,
             label: "Sarah Chen".into(),
             type_qname: "brain:Person".into(),
-        })
-        .unwrap();
+        });
         assert_eq!(ent.kind, "entity");
         assert_eq!(ent.id, "00000000-0000-0000-0000-000000000005");
 
-        let mem = GraphNodeDto::try_from(GraphNode {
+        let mem = GraphNodeDto::from(GraphNode {
             id,
-            kind: NODE_MEMORY,
+            kind: GraphNodeKindWire::Memory,
             label: "a memory".into(),
             type_qname: String::new(),
-        })
-        .unwrap();
+        });
         assert_eq!(mem.kind, "memory");
         assert_eq!(mem.id, "5"); // 128-bit decimal, not UUID
     }
@@ -502,13 +438,12 @@ mod graph_tests {
         let mut mem = [0u8; 16];
         mem[15] = 7;
         let ent = [0x11u8; 16];
-        let e = GraphEdgeDto::try_from(GraphEdge {
+        let e = GraphEdgeDto::from(GraphEdge {
             from_id: mem,
             to_id: ent,
-            kind: EDGE_MENTIONS,
+            kind: GraphEdgeKindWire::Mentions,
             label: String::new(),
-        })
-        .unwrap();
+        });
         assert_eq!(e.kind, "mentions");
         assert_eq!(e.from_id, "7"); // memory → decimal
         assert!(e.to_id.contains('-')); // entity → uuid
@@ -518,13 +453,12 @@ mod graph_tests {
     fn relation_edge_both_ends_uuid() {
         let a = [0x01u8; 16];
         let b = [0x02u8; 16];
-        let e = GraphEdgeDto::try_from(GraphEdge {
+        let e = GraphEdgeDto::from(GraphEdge {
             from_id: a,
             to_id: b,
-            kind: 0,
+            kind: GraphEdgeKindWire::Relation,
             label: "brain:works_at".into(),
-        })
-        .unwrap();
+        });
         assert_eq!(e.kind, "relation");
         assert!(e.from_id.contains('-') && e.to_id.contains('-'));
     }

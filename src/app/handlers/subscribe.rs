@@ -154,15 +154,21 @@ pub async fn subscribe(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.subscribe(&req, &options).await;
     let (mut subscription, metadata) = split_answer(out)?;
-    let receipt_event = match Event::default().event("receipt").json_data(OpeningReceipt {
-        receipt: ReceiptDto::from(metadata.receipt()),
-    }) {
+    let receipt_event = ReceiptDto::try_from(metadata.receipt())
+        .map_err(|error| ApiError::from_brain(&error))
+        .and_then(|receipt| {
+            Event::default()
+                .event("receipt")
+                .json_data(OpeningReceipt { receipt })
+                .map_err(|error| ApiError::internal(error.to_string()))
+        });
+    let receipt_event = match receipt_event {
         Ok(event) => event,
         Err(error) => {
             if let Err(teardown) = subscription.unsubscribe(&CallOptions::default()).await {
                 debug!(error = %teardown, "unsubscribe on teardown did not complete");
             }
-            return Err(metadata.refusal(ApiError::internal(error.to_string())));
+            return Err(metadata.refusal(error));
         }
     };
 

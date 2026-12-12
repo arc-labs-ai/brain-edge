@@ -941,6 +941,7 @@ impl UpdateEntityBody {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenameEntityBody {
+    /// The spelling to install as the canonical name.
     pub new_canonical_name: String,
 }
 
