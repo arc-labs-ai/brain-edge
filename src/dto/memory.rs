@@ -1685,6 +1685,8 @@ impl RecallTraceDto {
                 cue_latency_ms: t.embed.cue_latency_ms,
                 query_latency_ms: t.embed.query_latency_ms,
                 query_reused_cue: t.embed.query_reused_cue,
+                query_hedge_fired: t.embed.query_hedge_fired,
+                query_hedge_won: t.embed.query_hedge_won,
             },
         }
     }
@@ -2022,6 +2024,11 @@ pub struct RecallTraceEmbedDto {
     pub cue_latency_ms: f64,
     pub query_latency_ms: f64,
     pub query_reused_cue: bool,
+    /// The query embed was still open at the deployment's hedge delay and
+    /// sent its one duplicate request; `query_latency_ms` covers both.
+    pub query_hedge_fired: bool,
+    /// The query vector came from the hedge rather than the first request.
+    pub query_hedge_won: bool,
 }
 
 #[cfg(test)]
@@ -3178,7 +3185,9 @@ mod recall_trace_tests {
                 embed: RecallTraceEmbed {
                     cue_latency_ms: 1.25,
                     query_latency_ms: 0.0,
-                    query_reused_cue: true,
+                    query_reused_cue: false,
+                    query_hedge_fired: true,
+                    query_hedge_won: true,
                 },
             })),
         }
@@ -3212,6 +3221,23 @@ mod recall_trace_tests {
             json["assembly"]["order_into_resolution"],
             serde_json::json!(["7", "9"])
         );
+        assert_eq!(json["embed"]["query_hedge_fired"], true);
+        assert_eq!(json["embed"]["query_hedge_won"], true);
+    }
+
+    /// A hedge that never fired still reports both flags, as `false`.
+    #[test]
+    fn an_unfired_hedge_reports_false() {
+        let mut frame = frame_with_trace();
+        if let Some(trace) = frame.trace.as_mut() {
+            trace.embed.query_hedge_fired = false;
+            trace.embed.query_hedge_won = false;
+        }
+        let dto =
+            RecallResponseDto::from_frames(vec![frame], &SpaceNames::own([0; 16], "own".into()));
+        let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
+        assert_eq!(json["embed"]["query_hedge_fired"], false);
+        assert_eq!(json["embed"]["query_hedge_won"], false);
     }
 
     /// Brain's storage id for a space read never reaches the caller: the

@@ -3999,6 +3999,8 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["estimated_remaining"], 0);
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
     assert_eq!(body["trace"]["resolution"]["outcome"], "not_declared");
+    assert_eq!(body["trace"]["embed"]["query_hedge_fired"], false);
+    assert_eq!(body["trace"]["embed"]["query_hedge_won"], false);
     // The hit lives in a space that is not the request's own and that no
     // name Brain lists derives, so its space is unnamed rather than Brain's
     // storage id.
