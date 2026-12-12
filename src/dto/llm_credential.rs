@@ -88,12 +88,7 @@ pub struct LlmCredentialDto {
     /// Display-safe tail (e.g. `…4f2a`) so an operator can tell which key is
     /// installed. Not reversible into the key.
     pub fingerprint: String,
-    pub created_at_unix_secs: u64,
-}
-
-/// Brain reports nanoseconds; this surface has always reported seconds.
-fn secs_from_nanos(nanos: u64) -> u64 {
-    nanos / 1_000_000_000
+    pub created_at_unix_nanos: u64,
 }
 
 /// Stored credential returned after registration.
@@ -103,7 +98,7 @@ pub struct PutLlmCredentialDto {
     pub model: String,
     pub base_url: String,
     pub fingerprint: String,
-    pub created_at: u64,
+    pub created_at_unix_nanos: u64,
 }
 
 impl From<LlmCredentialPutResponse> for PutLlmCredentialDto {
@@ -113,7 +108,7 @@ impl From<LlmCredentialPutResponse> for PutLlmCredentialDto {
             model: r.model,
             base_url: r.base_url,
             fingerprint: r.fingerprint,
-            created_at: secs_from_nanos(r.created_at_unix_nanos),
+            created_at_unix_nanos: r.created_at_unix_nanos,
         }
     }
 }
@@ -125,7 +120,7 @@ impl From<LlmCredentialView> for LlmCredentialDto {
             model: r.model,
             base_url: r.base_url,
             fingerprint: r.fingerprint,
-            created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
+            created_at_unix_nanos: r.created_at_unix_nanos,
         }
     }
 }
@@ -236,15 +231,19 @@ mod tests {
             model: "gpt-4o-mini".into(),
             base_url: "https://api.openai.com".into(),
             fingerprint: "…4f2a".into(),
-            created_at_unix_secs: 7,
+            created_at_unix_nanos: 7_000_000_000,
         };
         let json = serde_json::to_string(&dto).unwrap();
         assert!(json.contains("…4f2a"));
+        assert!(
+            json.contains(r#""created_at_unix_nanos":7000000000"#),
+            "{json}"
+        );
         assert!(!json.contains("api_key"), "{json}");
     }
 }
 
-/// `POST /v1/llm-credential/{test,verify}` response — what the provider said
+/// `POST /v1/llm-credential/verify` response — what the provider said
 /// about a key.
 ///
 /// Three outcomes, not two. "The provider says this key is bad" and "I could

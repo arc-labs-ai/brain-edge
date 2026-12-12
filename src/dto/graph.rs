@@ -17,17 +17,18 @@ use serde::{Deserialize, Serialize};
 
 use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, uuid_string};
 
-/// Parse an edge-kind name (snake or lower case) to its wire variant.
+/// Parse an edge-kind name to its wire variant; only the exact snake_case
+/// names are accepted.
 fn parse_edge_kind(s: &str) -> Result<EdgeKindWire, String> {
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
+    Ok(match s {
         "caused" => EdgeKindWire::Caused,
-        "followed_by" | "followedby" => EdgeKindWire::FollowedBy,
-        "derived_from" | "derivedfrom" => EdgeKindWire::DerivedFrom,
-        "similar_to" | "similarto" => EdgeKindWire::SimilarTo,
+        "followed_by" => EdgeKindWire::FollowedBy,
+        "derived_from" => EdgeKindWire::DerivedFrom,
+        "similar_to" => EdgeKindWire::SimilarTo,
         "contradicts" => EdgeKindWire::Contradicts,
         "supports" => EdgeKindWire::Supports,
         "references" => EdgeKindWire::References,
-        "part_of" | "partof" => EdgeKindWire::PartOf,
+        "part_of" => EdgeKindWire::PartOf,
         other => return Err(format!("unknown edge kind `{other}`")),
     })
 }

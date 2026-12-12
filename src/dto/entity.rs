@@ -76,8 +76,8 @@ impl ResolveEntityBody {
 pub struct ResolveEntityResponseDto {
     /// The resolution outcome: `resolved`, `created`, `ambiguous`, `not_found`.
     pub outcome: &'static str,
-    /// Which resolver tier matched (`1..=5`; `0` if unresolved).
-    pub tier: u8,
+    /// Which resolver tier decided the outcome; `none` when no tier matched.
+    pub tier: ResolutionTierDto,
     /// Match confidence in `[0,1]`.
     pub confidence: f32,
     /// The resolved (or created) entity id as a UUID; `null` when unresolved or
@@ -85,6 +85,40 @@ pub struct ResolveEntityResponseDto {
     pub entity_id: Option<String>,
     /// Ranked candidate entity ids (UUIDs) when `ambiguous`; empty otherwise.
     pub candidate_ids: Vec<String>,
+}
+
+/// The resolver tier that decided an entity resolve, cheapest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionTierDto {
+    /// No tier matched.
+    None,
+    /// The canonical name or an alias matched exactly.
+    Exact,
+    /// A trigram fuzzy match on the name.
+    Fuzzy,
+    /// The nearest entity embedding.
+    Embedding,
+    /// A second-opinion check chose between candidates.
+    Disambiguated,
+    /// Nothing matched and a new entity was created.
+    Created,
+    /// A tier this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for ResolutionTierDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::None,
+            1 => Self::Exact,
+            2 => Self::Fuzzy,
+            3 => Self::Embedding,
+            4 => Self::Disambiguated,
+            5 => Self::Created,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl From<EntityResolveResponse> for ResolveEntityResponseDto {
@@ -102,7 +136,7 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
         };
         Self {
             outcome,
-            tier: r.tier,
+            tier: ResolutionTierDto::from(r.tier),
             confidence: r.confidence,
             entity_id: bound.then(|| uuid_string(&r.resolved_entity)),
             candidate_ids: r.candidate_ids.iter().map(uuid_string).collect(),
@@ -398,9 +432,9 @@ pub struct TraverseBody {
 
 /// The traversal-direction wire byte (`0` = outgoing, `1` = incoming, `2` = both).
 fn traverse_direction_wire(raw: &str) -> Result<u8, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "outgoing" | "out" => Ok(0),
-        "incoming" | "in" => Ok(1),
+    match raw {
+        "" | "outgoing" => Ok(0),
+        "incoming" => Ok(1),
         "both" => Ok(2),
         _ => Err("direction must be one of: outgoing, incoming, both".into()),
     }
@@ -655,6 +689,7 @@ mod entity_tests {
         };
         let dto = ResolveEntityResponseDto::from(resolved);
         assert_eq!(dto.outcome, "resolved");
+        assert_eq!(serde_json::to_value(dto.tier).unwrap(), "exact");
         assert_eq!(
             dto.entity_id.as_deref(),
             Some("00000000-0000-0000-0000-000000000009")
@@ -670,6 +705,8 @@ mod entity_tests {
         };
         let dto = ResolveEntityResponseDto::from(ambiguous);
         assert_eq!(dto.outcome, "ambiguous");
+        assert_eq!(serde_json::to_value(dto.tier).unwrap(), "none");
+        assert_eq!(ResolutionTierDto::from(9), ResolutionTierDto::Unknown);
         assert!(dto.entity_id.is_none());
         assert_eq!(dto.candidate_ids.len(), 2);
     }

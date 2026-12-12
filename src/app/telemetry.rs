@@ -10,6 +10,7 @@ use opentelemetry::trace::TraceContextExt;
 use serde::Serialize;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::dto::receipt::ReceiptDto;
 use crate::{ApiError, ResolvedCredential};
 
 /// Resolve transport headers against the effective Brain identity.
@@ -171,6 +172,11 @@ pub fn set_request_id(headers: &mut HeaderMap, id: ServerRequestId) {
 }
 
 /// A translated body with its native receipt.
+///
+/// The body reports the receipt as [`ReceiptDto`]; the native
+/// [`Receipt`] rides on the response's extensions, so an in-process consumer
+/// (the hosted gateway's metering) reads Brain's own record rather than
+/// parsing the JSON.
 #[derive(Debug)]
 pub struct ReceiptJson<T> {
     value: T,
@@ -178,10 +184,10 @@ pub struct ReceiptJson<T> {
 }
 
 #[derive(Serialize)]
-struct Body<'a, T> {
+struct Body<T> {
     #[serde(flatten)]
     value: T,
-    receipt: &'a Receipt,
+    receipt: ReceiptDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_id: Option<String>,
 }
@@ -190,11 +196,12 @@ impl<T: Serialize> IntoResponse for ReceiptJson<T> {
     fn into_response(self) -> Response {
         let mut response = Json(Body {
             value: self.value,
-            receipt: &self.metadata.receipt,
+            receipt: ReceiptDto::from(&self.metadata.receipt),
             trace_id: self.metadata.trace_id.map(|id| crate::dto::hex_encode(&id)),
         })
         .into_response();
         self.metadata.apply_headers(response.headers_mut());
+        response.extensions_mut().insert(self.metadata.receipt);
         response
     }
 }

@@ -15,12 +15,14 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EdgeEventPayload, EventType, GraphEventPayload, StageKind, StageOutcome, StagePayload,
-    SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
+    EdgeEventPayload, EdgeKindWire, EventType, GraphEventPayload, StageKind, StageOutcome,
+    StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{parse_memory_id, uuid_string};
+use super::graph::edge_kind_str;
+use super::memory::MemoryKindDto;
+use super::{mem_id_decimal, parse_memory_id, uuid_string};
 
 /// Default inflight budget when the caller does not say. Bounds how far ahead
 /// Brain may run of a slow reader.
@@ -35,7 +37,7 @@ pub struct SubscribeQuery {
     /// Only events from these sessions. Comma-separated `u64`s.
     #[serde(default)]
     pub sessions: Option<String>,
-    /// Only events for these memory kinds. Comma-separated kind bytes.
+    /// Only events for these memory kinds. Comma-separated kind names.
     #[serde(default)]
     pub kinds: Option<String>,
     /// Only events for these memory ids. Comma-separated decimal ids.
@@ -71,9 +73,6 @@ impl SubscribeQuery {
             s.parse::<u64>()
                 .map_err(|_| format!("`{s}` is not a session id"))
         })?;
-        // Accepts the kind byte or its name, since the rest of the contract
-        // carries `kind` as a byte while a hand-written URL reads better with
-        // the word.
         let kinds = csv(self.kinds.as_ref(), memory_kind)?;
         let memory_ids = csv(self.memories.as_ref(), parse_memory_id)?;
 
@@ -206,7 +205,8 @@ pub enum GraphEventDto {
     },
     StatementCreated {
         statement_id: String,
-        kind: u8,
+        /// The statement kind's name, as `kind` on a statement read.
+        kind: &'static str,
         subject: String,
         predicate: String,
         confidence: f32,
@@ -281,7 +281,7 @@ impl From<GraphEventPayload> for GraphEventDto {
             },
             GraphEventPayload::StatementCreated(e) => Self::StatementCreated {
                 statement_id: uuid_string(&e.statement_id),
-                kind: e.kind,
+                kind: statement_kind_name(e.kind),
                 subject: uuid_string(&e.subject),
                 predicate: e.predicate,
                 confidence: e.confidence,
@@ -319,36 +319,129 @@ impl From<GraphEventPayload> for GraphEventDto {
     }
 }
 
+/// The 1-based statement-kind byte a `statement_created` event carries, named
+/// as a statement read names it.
+fn statement_kind_name(raw: u8) -> &'static str {
+    match raw {
+        1 => "fact",
+        2 => "preference",
+        3 => "event",
+        4 => "attribute",
+        5 => "relation",
+        6 => "directive",
+        0 => "unknown",
+        _ => "custom",
+    }
+}
+
+/// What an end of a memory-graph edge is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeEndKindDto {
+    Memory,
+    Entity,
+    /// An end this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for EdgeEndKindDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::Memory,
+            1 => Self::Entity,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl EdgeEndKindDto {
+    /// The id of an end of this kind: a memory id is a decimal string, an
+    /// entity id a UUID.
+    fn id(self, raw: &[u8; 16]) -> String {
+        match self {
+            Self::Memory => mem_id_decimal(raw),
+            Self::Entity | Self::Unknown => uuid_string(raw),
+        }
+    }
+}
+
+/// Whether a caller asserted an edge or Brain derived it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeOriginDto {
+    Explicit,
+    AutoDerived,
+    /// An origin this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for EdgeOriginDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::Explicit,
+            1 => Self::AutoDerived,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The name of an edge event's kind: a memory↔memory link name
+/// (`caused` … `part_of`), `mentions`, or `relation` for a typed relation,
+/// whose type is `relation_type_id`.
+fn edge_event_kind(tag: u8, byte: u8) -> &'static str {
+    match tag {
+        0 => match byte {
+            0 => edge_kind_str(EdgeKindWire::Caused),
+            1 => edge_kind_str(EdgeKindWire::FollowedBy),
+            2 => edge_kind_str(EdgeKindWire::DerivedFrom),
+            3 => edge_kind_str(EdgeKindWire::SimilarTo),
+            4 => edge_kind_str(EdgeKindWire::Contradicts),
+            5 => edge_kind_str(EdgeKindWire::Supports),
+            6 => edge_kind_str(EdgeKindWire::References),
+            7 => edge_kind_str(EdgeKindWire::PartOf),
+            _ => "unknown",
+        },
+        1 => "mentions",
+        2 => "relation",
+        _ => "unknown",
+    }
+}
+
 /// A memory-graph edge event.
 #[derive(Debug, Serialize)]
 pub struct EdgeEventDto {
-    pub from_kind: u8,
+    pub from_kind: EdgeEndKindDto,
+    /// A memory id (decimal) or an entity id (UUID), per `from_kind`.
     pub from_id: String,
-    pub to_kind: u8,
+    pub to_kind: EdgeEndKindDto,
+    /// A memory id (decimal) or an entity id (UUID), per `to_kind`.
     pub to_id: String,
-    pub edge_kind_tag: u8,
-    pub edge_kind_byte: u8,
+    /// `caused` | `followed_by` | `derived_from` | `similar_to` |
+    /// `contradicts` | `supports` | `references` | `part_of` | `mentions` |
+    /// `relation` | `unknown`.
+    pub kind: &'static str,
     pub relation_type_id: Option<u32>,
     pub weight: f32,
     pub relation_id: Option<String>,
     pub superseded_relation_id: Option<String>,
-    pub origin: u8,
+    pub origin: EdgeOriginDto,
 }
 
 impl From<EdgeEventPayload> for EdgeEventDto {
     fn from(e: EdgeEventPayload) -> Self {
+        let from_kind = EdgeEndKindDto::from(e.from_kind);
+        let to_kind = EdgeEndKindDto::from(e.to_kind);
         Self {
-            from_kind: e.from_kind,
-            from_id: uuid_string(&e.from_id),
-            to_kind: e.to_kind,
-            to_id: uuid_string(&e.to_id),
-            edge_kind_tag: e.edge_kind_tag,
-            edge_kind_byte: e.edge_kind_byte,
+            from_kind,
+            from_id: from_kind.id(&e.from_id),
+            to_kind,
+            to_id: to_kind.id(&e.to_id),
+            kind: edge_event_kind(e.edge_kind_tag, e.edge_kind_byte),
             relation_type_id: e.relation_type_id,
             weight: e.weight,
             relation_id: e.relation_id.as_ref().map(uuid_string),
             superseded_relation_id: e.superseded_relation_id.as_ref().map(uuid_string),
-            origin: e.origin,
+            origin: EdgeOriginDto::from(e.origin),
         }
     }
 }
@@ -399,7 +492,7 @@ pub struct SubscriptionEventDto {
     pub memory_id: String,
     pub session_id: u64,
     pub text: String,
-    pub kind: u8,
+    pub kind: MemoryKindDto,
     pub salience: f32,
     pub timestamp_unix_nanos: u64,
     /// The feed position. Also the SSE `id:`, so `Last-Event-ID` resumes here.
@@ -423,7 +516,7 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
             memory_id: e.memory_id.to_string(),
             session_id: e.session_id,
             text: e.text,
-            kind: e.kind as u8,
+            kind: MemoryKindDto::from(e.kind),
             salience: e.salience,
             timestamp_unix_nanos: e.timestamp_unix_nanos,
             lsn: e.lsn,
@@ -454,6 +547,7 @@ mod subscribe_tests {
     use super::*;
     use brain_db_sdk::wire::types::{
         EntityCreatedEvent, MemoryKindWire, StageAuditStatus, StageExtractorPayload,
+        StatementCreatedEvent,
     };
 
     fn query() -> SubscribeQuery {
@@ -464,7 +558,7 @@ mod subscribe_tests {
     fn filters_parse_as_comma_separated_lists() {
         let q = SubscribeQuery {
             sessions: Some("1, 2 ,3".into()),
-            kinds: Some("semantic,2".into()),
+            kinds: Some("semantic,consolidated".into()),
             memories: Some("7".into()),
             ..query()
         };
@@ -473,7 +567,6 @@ mod subscribe_tests {
         assert_eq!(
             req.filter.kinds.unwrap(),
             vec![MemoryKindWire::Semantic, MemoryKindWire::Consolidated],
-            "a kind is accepted by name or by byte"
         );
         assert_eq!(req.filter.memory_ids.unwrap().len(), 1);
     }
@@ -594,6 +687,59 @@ mod subscribe_tests {
         assert_eq!(json["graph"]["type"], "entity_created");
         assert_eq!(json["graph"]["canonical_name"], "Ada");
         assert!(json["graph"]["entity_id"].as_str().unwrap().contains('-'));
+        assert_eq!(json["kind"], "semantic");
+    }
+
+    #[test]
+    fn a_statement_created_event_names_its_kind() {
+        let mut e = event(EventType::StatementCreated);
+        e.graph_payload = Some(GraphEventPayload::StatementCreated(StatementCreatedEvent {
+            statement_id: [3u8; 16],
+            kind: 2,
+            subject: [4u8; 16],
+            predicate: "brain:prefers".into(),
+            confidence: 0.9,
+        }));
+        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
+        assert_eq!(json["graph"]["kind"], "preference");
+        assert_eq!(statement_kind_name(0), "unknown");
+        assert_eq!(statement_kind_name(9), "custom");
+    }
+
+    #[test]
+    fn an_edge_event_names_its_ends_kind_and_origin() {
+        let mut memory = [0u8; 16];
+        memory[15] = 42;
+        let mut e = event(EventType::EdgeAdded);
+        e.edge_payload = Some(EdgeEventPayload {
+            from_kind: 0,
+            from_id: memory,
+            to_kind: 1,
+            to_id: [5u8; 16],
+            edge_kind_tag: 1,
+            edge_kind_byte: 0,
+            relation_type_id: None,
+            weight: 1.0,
+            relation_id: None,
+            superseded_relation_id: None,
+            origin: 1,
+        });
+        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
+        let edge = &json["edge"];
+        assert_eq!(edge["from_kind"], "memory");
+        assert_eq!(edge["from_id"], "42", "a memory end is a decimal memory id");
+        assert_eq!(edge["to_kind"], "entity");
+        assert_eq!(edge["to_id"], "05050505-0505-0505-0505-050505050505");
+        assert_eq!(edge["kind"], "mentions");
+        assert_eq!(edge["origin"], "auto_derived");
+        assert!(edge.get("edge_kind_tag").is_none() && edge.get("edge_kind_byte").is_none());
+
+        assert_eq!(edge_event_kind(0, 1), "followed_by");
+        assert_eq!(edge_event_kind(2, 9), "relation");
+        assert_eq!(edge_event_kind(0, 99), "unknown");
+        assert_eq!(edge_event_kind(7, 0), "unknown");
+        assert_eq!(EdgeOriginDto::from(0), EdgeOriginDto::Explicit);
+        assert_eq!(EdgeEndKindDto::from(4), EdgeEndKindDto::Unknown);
     }
 
     #[test]

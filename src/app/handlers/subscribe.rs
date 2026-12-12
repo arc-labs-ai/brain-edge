@@ -45,6 +45,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
@@ -55,6 +56,7 @@ use tracing::{Instrument, debug, warn};
 
 use crate::app::extract::ApiQuery;
 use crate::app::telemetry::{call_options, split_answer};
+use crate::dto::receipt::ReceiptDto;
 use crate::dto::subscribe::{SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto};
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -107,8 +109,8 @@ impl<T> Stream for SseStream<T> {
 }
 
 #[derive(serde::Serialize)]
-struct OpeningReceipt<'a> {
-    receipt: &'a brain_db_sdk::Receipt,
+struct OpeningReceipt {
+    receipt: ReceiptDto,
 }
 
 /// `GET /v1/subscribe` — the caller's change feed, as Server-Sent Events.
@@ -120,7 +122,14 @@ pub async fn subscribe(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<SubscribeQuery>,
-) -> Result<(HeaderMap, Sse<SseStream<SubscriptionEventDto>>), ApiError> {
+) -> Result<
+    (
+        HeaderMap,
+        Extension<brain_db_sdk::Receipt>,
+        Sse<SseStream<SubscriptionEventDto>>,
+    ),
+    ApiError,
+> {
     // An automatic browser reconnect resends the last id it saw; the original
     // `?from_lsn=` is still in the URL and would rewind the feed, so the
     // header wins.
@@ -146,7 +155,7 @@ pub async fn subscribe(
     let out = client.subscribe(&req, &options).await;
     let (mut subscription, metadata) = split_answer(out)?;
     let receipt_event = match Event::default().event("receipt").json_data(OpeningReceipt {
-        receipt: metadata.receipt(),
+        receipt: ReceiptDto::from(metadata.receipt()),
     }) {
         Ok(event) => event,
         Err(error) => {
@@ -242,5 +251,8 @@ pub async fn subscribe(
 
     let mut headers = HeaderMap::new();
     metadata.apply_headers(&mut headers);
-    Ok((headers, Sse::new(SseStream::new(rx))))
+    // The native receipt rides on the response for in-process consumers, as
+    // on every JSON answer.
+    let receipt = Extension(metadata.receipt().clone());
+    Ok((headers, receipt, Sse::new(SseStream::new(rx))))
 }

@@ -150,7 +150,8 @@ SIGNATURE = re.compile(
     r"\s*\((?P<args>.*?)\)\s*->\s*Result<\s*"
     r"(?:"
     r"\(\s*StatusCode\s*,\s*(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_created>\w+)>\s*\)"
-    r"|(?:\(\s*HeaderMap\s*,\s*)?Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*\)?"
+    r"|(?:\(\s*HeaderMap\s*,\s*)?(?:Extension<[^>]*>\s*,\s*)?"
+    r"Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*,?\s*\)?"
     r"|(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_json>\w+)>"
     r"|(?P<passthrough>Response)\s*,"
     r")",
@@ -260,6 +261,12 @@ def shape(ty: str) -> str:
     m = re.match(r"^Vec<(.+)>$", ty)
     if m:
         return f"list({shape(m.group(1))})"
+    m = re.match(r"^Box<(.+)>$", ty)
+    if m:
+        return shape(m.group(1))
+    m = re.match(r"^(?:BTreeMap|HashMap)<\s*(?:String|&'static str|&str)\s*,\s*(.+)>$", ty)
+    if m:
+        return f"map(string, {shape(m.group(1))})"
     if ty in ("String", "&str", "&'static str"):
         return "string"
     if ty == "bool":
@@ -436,7 +443,7 @@ def collect(src: Path) -> dict:
 
     def leaf(sh: str) -> str:
         while True:
-            m = re.match(r"^(?:opt|list)\((.*)\)$", sh)
+            m = re.match(r"^(?:opt|list)\((.*)\)$", sh) or re.match(r"^map\(string, (.*)\)$", sh)
             if not m:
                 return sh
             sh = m.group(1)

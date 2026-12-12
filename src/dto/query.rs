@@ -109,25 +109,10 @@ pub struct QueryBody {
     pub fusion: Option<FusionConfigDto>,
 }
 
-/// The storage byte for a statement kind name, as the SDK defines it.
-///
-/// OFF BY ONE UNTIL NOW, and silently: this held its own table reading
-/// `fact => 1, preference => 2, …`, which is the LIST route's filter byte —
-/// a different encoding, where `0` means "no filter" and every kind is
-/// therefore shifted up by one. `QueryRequest.kind_filter` is a LIST, so an
-/// empty vec already means "no filter" and the bytes in it are plain storage
-/// bytes: `Fact = 0`.
-///
-/// The cost was a query that filtered for the wrong kind and said nothing
-/// about it. Asking for `fact` planned `kind in [Preference]`; asking for
-/// `directive` sent byte 6, which is not a kind at all. Confirmed against the
-/// live engine, whose own plan text printed the kind it had actually been
-/// given.
-///
-/// Derived from `StatementKindWire` rather than written out again, so the two
-/// cannot drift apart a second time.
+/// The storage byte for a statement kind name. `QueryRequest.kind_filter` is
+/// a list of plain storage bytes (`fact` = 0), and an empty list is no filter.
 fn kind_byte(raw: &str) -> Result<u8, String> {
-    let kind = match raw.trim().to_ascii_lowercase().as_str() {
+    let kind = match raw {
         "fact" => StatementKindWire::Fact,
         "preference" => StatementKindWire::Preference,
         "event" => StatementKindWire::Event,
@@ -140,7 +125,7 @@ fn kind_byte(raw: &str) -> Result<u8, String> {
 }
 
 fn retriever(raw: &str) -> Result<RetrieverWire, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "semantic" => RetrieverWire::Semantic,
         "lexical" => RetrieverWire::Lexical,
         "graph" => RetrieverWire::Graph,
@@ -157,21 +142,17 @@ impl QueryBody {
     pub fn to_request(self) -> Result<QueryRequest, String> {
         // Empty or an explicit "auto" both mean let Brain route; anything else
         // pins the list.
-        let retrievers = if self.retrievers.is_empty()
-            || self
-                .retrievers
-                .iter()
-                .any(|r| r.trim().eq_ignore_ascii_case("auto"))
-        {
-            RetrieverSelectionWire::Auto
-        } else {
-            RetrieverSelectionWire::Explicit(
-                self.retrievers
-                    .iter()
-                    .map(|r| retriever(r))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-        };
+        let retrievers =
+            if self.retrievers.is_empty() || self.retrievers.iter().any(|r| r == "auto") {
+                RetrieverSelectionWire::Auto
+            } else {
+                RetrieverSelectionWire::Explicit(
+                    self.retrievers
+                        .iter()
+                        .map(|r| retriever(r))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
 
         Ok(QueryRequest {
             text: self.text,

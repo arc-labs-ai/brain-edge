@@ -1,6 +1,7 @@
 //! HTTP problem responses and native error translation.
 
 use crate::app::telemetry::set_request_id;
+use crate::dto::receipt::ReceiptDto;
 use axum::Json;
 use axum::extract::{MatchedPath, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -81,7 +82,7 @@ struct Problem<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     actual: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    receipt: Option<&'a Receipt>,
+    receipt: Option<ReceiptDto>,
     #[serde(flatten)]
     quota_reset: Option<QuotaResetBody>,
 }
@@ -200,7 +201,10 @@ fn retry_after_secs(ms: u32) -> u32 {
     ms.div_ceil(1000).max(1)
 }
 
-fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
+/// The snake_case name of a Brain error code, `unknown` for one this edge does
+/// not know.
+#[must_use]
+pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
     match code {
         ErrorCodeWire::InvalidArgument => "invalid_argument",
         ErrorCodeWire::SpaceRequired => "space_required",
@@ -1007,7 +1011,10 @@ impl IntoResponse for ApiError {
             engine_code: self.engine_code,
             expected: details.and_then(|detail| detail.expected.as_deref()),
             actual: details.and_then(|detail| detail.actual.as_deref()),
-            receipt: self.receipt.as_deref().map(|(_, receipt)| receipt),
+            receipt: self
+                .receipt
+                .as_deref()
+                .map(|(_, receipt)| ReceiptDto::from(receipt)),
             quota_reset,
         };
         let mut response = (status, Json(problem)).into_response();
@@ -1015,8 +1022,9 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if let Some((id, _)) = self.receipt.as_deref() {
-            set_request_id(response.headers_mut(), *id);
+        if let Some((id, receipt)) = self.receipt.map(|boxed| *boxed) {
+            set_request_id(response.headers_mut(), id);
+            response.extensions_mut().insert(receipt);
         }
         if let Some(value) = retry_after.filter(|_| {
             !credential_put

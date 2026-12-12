@@ -3,8 +3,11 @@
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Json;
-use brain_db_sdk::wire::types::{MemoryInspectRequest, RecallScopeWire};
-use brain_db_sdk::{EncodeBuilder, ForgetBuilder, RecallBuilder};
+use std::time::Duration;
+
+use brain_db_sdk::wire::types::{MemoryInspectRequest, SpaceListRequest};
+use brain_db_sdk::{BrainClient, CallOptions, EncodeBuilder, ForgetBuilder, RecallBuilder};
+use tracing::debug;
 
 use crate::app::extract::{ApiJson, ApiQuery};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
@@ -15,7 +18,13 @@ use crate::dto::memory::{
 };
 use crate::dto::parse_memory_id;
 use crate::error::ApiError;
+use crate::port::ResolvedCredential;
+use crate::port::space_names::{SpaceNames, foreign_spaces};
 use crate::state::EdgeState;
+
+/// Bound on the space-name lookup a namespace-scoped recall makes; past it the
+/// recall answers with those spaces unnamed.
+const SPACE_NAMES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `POST /v1/memories` — store a memory.
 pub async fn encode(
@@ -27,7 +36,7 @@ pub async fn encode(
     let client = state.client_for(&ident.credential).await?;
 
     let mut builder = EncodeBuilder::new(body.text)
-        .wait(body.wait)
+        .wait(body.wait.into())
         .allow_duplicates(body.allow_duplicates);
     if let Some(sess) = body.session {
         builder = builder.session(sess);
@@ -40,7 +49,8 @@ pub async fn encode(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.encode(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(EncodeResponseDto::from(resp)))
+    let spaces = SpaceNames::of(&ident, client.connection());
+    Ok(metadata.json(EncodeResponseDto::new(resp, spaces.own_id().to_owned())))
 }
 
 /// `POST /v1/recall` — recall memories for a cue.
@@ -49,6 +59,8 @@ pub async fn recall(
     headers: HeaderMap,
     ApiJson(body): ApiJson<RecallBody>,
 ) -> Result<ReceiptJson<RecallResponseDto>, ApiError> {
+    let kind_filter = body.kind_filter().map_err(ApiError::bad_request)?;
+    let claims_cursor = body.claims_cursor().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
 
@@ -62,17 +74,8 @@ pub async fn recall(
     if let Some(subject) = body.subject {
         builder = builder.subject(subject);
     }
-    if let Some(scope) = body.scope.as_deref() {
-        let scope = match scope.to_ascii_lowercase().as_str() {
-            "space" => RecallScopeWire::Space,
-            "namespace" => RecallScopeWire::Namespace,
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "scope must be \"space\" or \"namespace\", got {other:?}"
-                )));
-            }
-        };
-        builder = builder.scope(scope);
+    if let Some(scope) = body.scope {
+        builder = builder.scope(scope.into());
     }
     let mut req = builder.trace(body.include_trace.unwrap_or(false)).build();
     req.confidence_threshold = body
@@ -81,20 +84,60 @@ pub async fn recall(
     req.session_filter = body.session_filter;
     req.age_bound_unix_nanos = body.age_bound_unix_nanos;
     req.as_of_record_time_unix_nanos = body.as_of_record_time_unix_nanos;
-    req.kind_filter = body.kind_filter;
+    req.kind_filter = kind_filter;
     req.salience_floor = body.salience_floor.unwrap_or(req.salience_floor);
-    req.want = body.want;
+    req.want = body.want.map(Into::into);
     req.resolved_cell = body
         .resolved_cell
         .map(TryInto::try_into)
         .transpose()
         .map_err(ApiError::bad_request)?;
-    req.claims_cursor = body.claims_cursor;
+    req.claims_cursor = claims_cursor;
     ident.scope(&mut req);
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.recall_frames(&req, &options).await;
     let (frames, metadata) = split_answer(out)?;
-    Ok(metadata.json(RecallResponseDto::from_frames(frames)))
+    let mut spaces = SpaceNames::of(&ident, client.connection());
+    if foreign_spaces(&frames, spaces.own_storage_id()) {
+        spaces = with_namespace_names(spaces, &client, &ident).await;
+    }
+    Ok(metadata.json(RecallResponseDto::from_frames(frames, &spaces)))
+}
+
+/// `spaces` with the other spaces of the request's namespace named, from one
+/// space listing made as the request's identity.
+///
+/// A listing Brain refuses, or one that does not answer within
+/// [`SPACE_NAMES_TIMEOUT`], leaves those spaces unnamed: the recall itself
+/// already succeeded.
+async fn with_namespace_names(
+    spaces: SpaceNames,
+    client: &BrainClient,
+    ident: &ResolvedCredential,
+) -> SpaceNames {
+    let request = SpaceListRequest {
+        limit: 0,
+        act_as: ident.act_as.clone(),
+    };
+    let listing = tokio::time::timeout(
+        SPACE_NAMES_TIMEOUT,
+        client.list_spaces(&request, &CallOptions::default()),
+    )
+    .await;
+    match listing {
+        Ok(Ok(listed)) => spaces.with_listed(
+            ident.namespace(client.connection()),
+            listed.value.spaces.iter().map(|s| s.space.as_str()),
+        ),
+        Ok(Err(error)) => {
+            debug!(%error, "space names for a namespace recall were refused");
+            spaces
+        }
+        Err(_) => {
+            debug!("space names for a namespace recall timed out");
+            spaces
+        }
+    }
 }
 
 /// `GET /v1/memories` — paginated enumeration of the caller's memories.
@@ -113,7 +156,8 @@ pub async fn list(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.memory_list_frames(&req, &options).await;
     let (frames, metadata) = split_answer(out)?;
-    Ok(metadata.json(MemoryListPageDto::from_frames(frames)))
+    let spaces = SpaceNames::of(&ident, client.connection());
+    Ok(metadata.json(MemoryListPageDto::from_frames(frames, spaces.own_id())))
 }
 
 /// `GET /v1/memories/{id}/inspect` — one memory's durable write-artifact
@@ -180,7 +224,8 @@ pub async fn encode_vector(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.encode_vector_direct(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(EncodeResponseDto::from(resp)))
+    let spaces = SpaceNames::of(&ident, client.connection());
+    Ok(metadata.json(EncodeResponseDto::new(resp, spaces.own_id().to_owned())))
 }
 
 /// `POST /v1/procedural/materialize` — render the caller's directives into a

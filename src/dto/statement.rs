@@ -71,7 +71,7 @@ fn claim_state_str(state: ClaimStateWire) -> &'static str {
 /// The 1-based LIST filter byte for a kind name (`0` = "no filter"). Mirrors the
 /// storage byte + 1 (`fact = 1`, `preference = 2`, …).
 fn kind_list_filter_byte(raw: &str) -> Result<u8, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "fact" => 1,
         "preference" => 2,
         "event" => 3,
@@ -102,8 +102,8 @@ pub enum StatementValueDto {
     Bool { value: bool },
     /// A unix-nanos timestamp value.
     UnixNanos { value: u64 },
-    /// Opaque bytes (JSON array of byte values).
-    Blob { value: Vec<u8> },
+    /// Opaque bytes, as a lowercase hex string.
+    Blob { value: String },
 }
 
 impl From<StatementValueWire> for StatementValueDto {
@@ -114,7 +114,9 @@ impl From<StatementValueWire> for StatementValueDto {
             StatementValueWire::Float(f) => Self::Float { value: f },
             StatementValueWire::Bool(b) => Self::Bool { value: b },
             StatementValueWire::UnixNanos(n) => Self::UnixNanos { value: n },
-            StatementValueWire::Blob(b) => Self::Blob { value: b },
+            StatementValueWire::Blob(b) => Self::Blob {
+                value: hex_encode(&b),
+            },
         }
     }
 }
@@ -232,8 +234,72 @@ pub struct StatementDetailDto {
     pub schema_version: u32,
     /// When it was tombstoned (unix nanos; `0` = not tombstoned).
     pub tombstoned_at_unix_nanos: u64,
-    /// The tombstone reason code (`0` = none).
-    pub tombstone_reason: u8,
+    /// Why it was tombstoned; `none` while it is live.
+    pub tombstone_reason: TombstoneReasonDto,
+}
+
+/// Why Brain tombstoned a statement or relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TombstoneReasonDto {
+    /// Not tombstoned.
+    None,
+    /// The memory it was extracted from was forgotten.
+    SourceMemoryForgotten,
+    /// A caller retired it.
+    UserRequest,
+    /// A schema change invalidated it.
+    SchemaInvalidation,
+    /// Its extractor withdrew it.
+    ExtractorRetraction,
+    /// A caller retracted it; it is physically reclaimed after the grace period.
+    Retract,
+    /// It outlived its predicate's retention; it is physically reclaimed after
+    /// the grace period.
+    RetentionExpired,
+    /// A reason this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for TombstoneReasonDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::None,
+            1 => Self::SourceMemoryForgotten,
+            2 => Self::UserRequest,
+            3 => Self::SchemaInvalidation,
+            4 => Self::ExtractorRetraction,
+            5 => Self::Retract,
+            6 => Self::RetentionExpired,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The audit reason a caller gives for retiring a statement or relation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireReasonDto {
+    /// The memory it was extracted from was forgotten.
+    SourceMemoryForgotten,
+    /// The caller is retiring it by hand.
+    #[default]
+    UserRequest,
+    /// A schema change invalidated it.
+    SchemaInvalidation,
+    /// Its extractor withdrew it.
+    ExtractorRetraction,
+}
+
+impl From<RetireReasonDto> for u8 {
+    fn from(reason: RetireReasonDto) -> Self {
+        match reason {
+            RetireReasonDto::SourceMemoryForgotten => 1,
+            RetireReasonDto::UserRequest => 2,
+            RetireReasonDto::SchemaInvalidation => 3,
+            RetireReasonDto::ExtractorRetraction => 4,
+        }
+    }
 }
 
 impl From<StatementView> for StatementDetailDto {
@@ -258,7 +324,7 @@ impl From<StatementView> for StatementDetailDto {
             extracted_at_unix_nanos: v.extracted_at_unix_nanos,
             schema_version: v.schema_version,
             tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
-            tombstone_reason: v.tombstone_reason,
+            tombstone_reason: TombstoneReasonDto::from(v.tombstone_reason),
         }
     }
 }
@@ -531,16 +597,21 @@ mod statement_tests {
     }
 }
 
-impl From<StatementValueDto> for StatementValueWire {
-    fn from(v: StatementValueDto) -> Self {
-        match v {
+impl TryFrom<StatementValueDto> for StatementValueWire {
+    type Error = String;
+
+    /// A blob value that is not hex is refused.
+    fn try_from(v: StatementValueDto) -> Result<Self, String> {
+        Ok(match v {
             StatementValueDto::Text { value } => Self::Text(value),
             StatementValueDto::Integer { value } => Self::Integer(value),
             StatementValueDto::Float { value } => Self::Float(value),
             StatementValueDto::Bool { value } => Self::Bool(value),
             StatementValueDto::UnixNanos { value } => Self::UnixNanos(value),
-            StatementValueDto::Blob { value } => Self::Blob(value),
-        }
+            StatementValueDto::Blob { value } => {
+                Self::Blob(hex_decode(&value).map_err(|_| "a blob value must be hex".to_owned())?)
+            }
+        })
     }
 }
 
@@ -553,7 +624,7 @@ impl StatementObjectDto {
     pub fn to_wire(self) -> Result<StatementObjectWire, String> {
         Ok(match self {
             Self::Entity { id } => StatementObjectWire::EntityRef(parse_uuid(&id)?),
-            Self::Value { value } => StatementObjectWire::Value(value.into()),
+            Self::Value { value } => StatementObjectWire::Value(value.try_into()?),
             // Decimal in, matching what the read hands out.
             Self::Memory { id } => {
                 StatementObjectWire::MemoryRef(parse_memory_id(&id)?.to_be_bytes())
@@ -619,7 +690,7 @@ const fn default_confidence() -> f32 {
 
 /// The 1-based storage byte for a statement kind.
 fn kind_byte(raw: &str) -> Result<StatementKindWire, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "fact" => StatementKindWire::Fact,
         "preference" => StatementKindWire::Preference,
         "event" => StatementKindWire::Event,
@@ -705,36 +776,14 @@ impl SupersedeStatementBody {
 }
 
 /// `DELETE /v1/statements/{id}` and `POST /v1/statements/{id}/retract` query.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct StatementRetireQuery {
-    /// Why the row was retired, from Brain's closed audit set:
-    /// `1=SourceMemoryForgotten / 2=UserRequest / 3=SchemaInvalidation /
-    /// 4=ExtractorRetraction`.
-    ///
-    /// Defaults to `UserRequest` rather than to `0`. Zero is not a member of
-    /// the set — Brain refuses it — so the old default made an omitted
-    /// `reason` fail the request outright, and a caller retiring a row by
-    /// hand is exactly what `UserRequest` describes.
-    #[serde(default = "user_request_reason")]
-    pub reason: u8,
+    /// Why the row was retired; `user_request` when omitted.
+    #[serde(default)]
+    pub reason: RetireReasonDto,
     /// A human note kept alongside it.
     #[serde(default)]
     pub message: Option<String>,
-}
-
-/// `TombstoneReason::UserRequest`, the audit code for a retirement a caller
-/// asked for.
-fn user_request_reason() -> u8 {
-    2
-}
-
-impl Default for StatementRetireQuery {
-    fn default() -> Self {
-        Self {
-            reason: user_request_reason(),
-            message: None,
-        }
-    }
 }
 
 impl StatementRetireQuery {
@@ -745,7 +794,7 @@ impl StatementRetireQuery {
     pub fn to_tombstone(&self, id: &str) -> Result<StatementTombstoneRequest, String> {
         Ok(StatementTombstoneRequest {
             statement_id: parse_uuid(id)?,
-            reason: self.reason,
+            reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
             act_as: None,
@@ -759,7 +808,7 @@ impl StatementRetireQuery {
     pub fn to_retract(&self, id: &str) -> Result<StatementRetractRequest, String> {
         Ok(StatementRetractRequest {
             statement_id: parse_uuid(id)?,
-            reason: self.reason,
+            reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
             act_as: None,
@@ -993,8 +1042,20 @@ mod statement_authoring_tests {
             StatementValueWire::Blob(vec![1, 2]),
         ] {
             let dto = StatementValueDto::from(v.clone());
-            assert_eq!(StatementValueWire::from(dto), v);
+            assert_eq!(StatementValueWire::try_from(dto).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn a_blob_value_is_hex_both_ways() {
+        let dto = StatementValueDto::from(StatementValueWire::Blob(vec![0x01, 0xab]));
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap(),
+            serde_json::json!({"type": "blob", "value": "01ab"})
+        );
+        assert!(
+            StatementValueWire::try_from(StatementValueDto::Blob { value: "zz".into() }).is_err()
+        );
     }
 
     #[test]
@@ -1079,7 +1140,7 @@ mod statement_authoring_tests {
     #[test]
     fn retire_carries_the_reason_to_both_verbs() {
         let q = StatementRetireQuery {
-            reason: 3,
+            reason: RetireReasonDto::SchemaInvalidation,
             message: Some("wrong".into()),
         };
         let t = q.to_tombstone(SID).unwrap();

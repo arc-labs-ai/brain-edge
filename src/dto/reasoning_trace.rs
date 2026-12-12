@@ -16,11 +16,23 @@
 //! so a reader that already understands one trace understands this one.
 
 use brain_db_sdk::wire::types::{
-    PlanTrace, PlanTraceMeetingPoint, PlanTraceNode, ReasonTrace, ReasonTraceBase,
-    ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceIdWithText,
-    ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk,
+    PlanTrace, PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode, ReasonTrace,
+    ReasonTraceBase, ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate,
+    ReasonTraceIdWithText, ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk,
 };
 use serde_json::{Value, json};
+
+use super::graph::edge_kind_str;
+
+/// Which search of a PLAN visited a node: `forward` from the start, `backward`
+/// from the goal, or `unknown`.
+fn direction_name(d: PlanTraceDirection) -> &'static str {
+    match d {
+        PlanTraceDirection::Forward => "forward",
+        PlanTraceDirection::Backward => "backward",
+        PlanTraceDirection::Unknown => "unknown",
+    }
+}
 
 /// A trace as the string the response carries, or `None` when there is none.
 ///
@@ -48,7 +60,7 @@ fn plan_trace_node_json(n: &PlanTraceNode) -> Value {
     json!({
         "memory_id": n.memory_id.to_string(),
         "text": n.text,
-        "direction": n.direction as u8,
+        "direction": direction_name(n.direction),
         "depth": n.depth,
         "parent_edge": n.parent_edge.map(|id| id.to_string()),
         "alignment_score": n.alignment_score,
@@ -113,7 +125,7 @@ fn reason_trace_edge_candidate_json(e: &ReasonTraceEdgeCandidate) -> Value {
     json!({
         "memory_id": e.memory_id.to_string(),
         "text": e.text,
-        "edge_kind": e.edge_kind as u8,
+        "edge_kind": edge_kind_str(e.edge_kind),
         "depth": e.depth,
         "from_memory_id": e.from_memory_id.to_string(),
         "raw_score": e.raw_score,
@@ -237,7 +249,7 @@ mod reasoning_trace_tests {
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["explored"][0]["memory_id"], json!(id.to_string()));
         assert_eq!(v["explored"][0]["parent_edge"], json!(id.to_string()));
-        assert_eq!(v["explored"][0]["direction"], json!(1));
+        assert_eq!(v["explored"][0]["direction"], json!("backward"));
         assert_eq!(v["meeting_points"][0]["memory_id"], json!(id.to_string()));
         assert_eq!(v["meeting_points"][0]["included_in_result"], json!(true));
     }
@@ -295,6 +307,7 @@ mod reasoning_trace_tests {
             v["walk"]["considered"][0]["from_memory_id"],
             json!(id.to_string())
         );
+        assert_eq!(v["walk"]["considered"][0]["edge_kind"], json!("supports"));
         for bucket in [
             "dropped_by_edge_kind",
             "dropped_by_tombstone",

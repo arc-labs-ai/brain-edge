@@ -2,8 +2,30 @@
 //!
 //! Deliberately identical to the Arc cloud gateway's data-plane contract, so the
 //! same SDK/curl works against a self-hosted `brain-edge` and the hosted API —
-//! only the base URL changes. 128-bit ids are decimal strings (they exceed the
-//! JS safe-integer range); 16-byte ids are hyphenated UUID strings.
+//! only the base URL changes.
+//!
+//! # Value conventions
+//!
+//! Every route follows these; a field that departs from them is a defect.
+//!
+//! - **Ids.** 128-bit memory ids are decimal strings (they exceed the JS
+//!   safe-integer range); 16-byte ids are hyphenated lowercase UUID strings.
+//! - **Spaces.** A space is named by the id the deployment addresses it with
+//!   (`space_id`: the control-plane id on the hosted gateway, the key's space
+//!   name on a self-host edge) and by its human-readable name (`space` on
+//!   whoami: the slug where the deployment has slugs, otherwise equal to
+//!   `space_id`). Brain's internal storage id for a space never appears.
+//! - **Enumerations** are lowercase `snake_case` names, never numbers, in
+//!   requests and responses. A request must send one of the documented names.
+//!   A response may carry a name a client was not built with — Brain gains
+//!   kinds, stages and states over time, and a value the edge itself does not
+//!   recognise is sent as `"unknown"` — so a client decodes any unrecognised
+//!   name to an `unknown` variant of its own rather than failing the response.
+//!   Bit sets (`flags`) stay integers.
+//! - **Opaque bytes** — cursors, fingerprints, blobs, trace ids — are
+//!   lowercase hex strings. A cursor is sent back exactly as received; an
+//!   absent cursor means there is no further page.
+//! - **Timestamps** are integers named for their unit, `<name>_unix_nanos`.
 
 pub mod entity;
 pub mod graph;
@@ -13,6 +35,7 @@ pub mod memory;
 pub mod query;
 pub mod reasoning;
 pub mod reasoning_trace;
+pub mod receipt;
 pub mod relation;
 pub mod schema;
 pub mod session;
@@ -37,13 +60,13 @@ where
     Ok(if items.is_empty() { None } else { Some(items) })
 }
 
-/// Decode an HTTP memory kind selector.
+/// Decode an HTTP memory kind selector: one of the memory kind names.
 pub fn memory_kind(raw: &str) -> Result<brain_db_sdk::wire::types::MemoryKindWire, String> {
     use brain_db_sdk::wire::types::MemoryKindWire;
-    match raw.to_ascii_lowercase().as_str() {
-        "0" | "episodic" => Ok(MemoryKindWire::Episodic),
-        "1" | "semantic" => Ok(MemoryKindWire::Semantic),
-        "2" | "consolidated" => Ok(MemoryKindWire::Consolidated),
+    match raw {
+        "episodic" => Ok(MemoryKindWire::Episodic),
+        "semantic" => Ok(MemoryKindWire::Semantic),
+        "consolidated" => Ok(MemoryKindWire::Consolidated),
         _ => Err(format!("`{raw}` is not a memory kind")),
     }
 }

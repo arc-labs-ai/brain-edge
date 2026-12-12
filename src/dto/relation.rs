@@ -13,6 +13,7 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::statement::RetireReasonDto;
 use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default page size for the list endpoint when the client omits `limit`.
@@ -157,10 +158,10 @@ pub struct ListRelationsQuery {
 
 /// The resolved side + limit for a relation-list query.
 fn parse_side(raw: &str) -> Result<RelationSide, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "from" | "outgoing" | "out" => Ok(RelationSide::From),
-        "to" | "incoming" | "in" => Ok(RelationSide::To),
-        _ => Err("direction must be one of: from (outgoing), to (incoming)".into()),
+    match raw {
+        "" | "from" => Ok(RelationSide::From),
+        "to" => Ok(RelationSide::To),
+        _ => Err("direction must be one of: from, to".into()),
     }
 }
 
@@ -336,15 +337,17 @@ mod relation_tests {
             .unwrap(),
             RelationSide::To
         );
-        assert_eq!(
-            ListRelationsQuery {
-                direction: "incoming".into(),
-                ..Default::default()
-            }
-            .side()
-            .unwrap(),
-            RelationSide::To
-        );
+        for other in ["incoming", "outgoing", "TO", "sideways"] {
+            assert!(
+                ListRelationsQuery {
+                    direction: other.into(),
+                    ..Default::default()
+                }
+                .side()
+                .is_err(),
+                "{other}"
+            );
+        }
         assert!(
             ListRelationsQuery {
                 direction: "sideways".into(),
@@ -560,35 +563,17 @@ impl SupersedeRelationBody {
 
 /// `DELETE /v1/relations/{id}` query.
 ///
-/// Mirrors [`StatementRetireQuery`](super::statement::StatementRetireQuery):
-/// a retired relation and a retired statement are classified by the same
-/// closed audit set, so one trail reads the same way for both.
-#[derive(Debug, Deserialize)]
+/// Takes the same audit reasons as
+/// [`StatementRetireQuery`](super::statement::StatementRetireQuery), so one
+/// trail reads the same way for statements and relations.
+#[derive(Debug, Default, Deserialize)]
 pub struct TombstoneRelationQuery {
-    /// Why it is being retired, from Brain's closed audit set:
-    /// `1=SourceMemoryForgotten / 2=UserRequest / 3=SchemaInvalidation /
-    /// 4=ExtractorRetraction`. Defaults to `UserRequest`, which is what a
-    /// caller retiring an edge by hand is doing.
-    #[serde(default = "user_request_reason")]
-    pub reason: u8,
+    /// Why it is being retired; `user_request` when omitted.
+    #[serde(default)]
+    pub reason: RetireReasonDto,
     /// A human note kept alongside it.
     #[serde(default)]
     pub message: Option<String>,
-}
-
-/// `TombstoneReason::UserRequest`, the audit code for a retirement a caller
-/// asked for.
-fn user_request_reason() -> u8 {
-    2
-}
-
-impl Default for TombstoneRelationQuery {
-    fn default() -> Self {
-        Self {
-            reason: user_request_reason(),
-            message: None,
-        }
-    }
 }
 
 impl TombstoneRelationQuery {
@@ -599,7 +584,7 @@ impl TombstoneRelationQuery {
     pub fn to_request(&self, id: &str) -> Result<RelationTombstoneRequest, String> {
         Ok(RelationTombstoneRequest {
             relation_id: parse_uuid(id)?,
-            reason: self.reason,
+            reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
             act_as: None,
@@ -788,13 +773,12 @@ mod relation_authoring_tests {
 
     #[test]
     fn tombstone_defaults_to_a_reason_brain_accepts() {
-        // The old default was `0`, which is not a member of Brain's audit set:
-        // omitting `reason` made the request fail outright.
+        // An omitted reason is the caller retiring the edge by hand.
         let bare = TombstoneRelationQuery::default().to_request(RID).unwrap();
         assert_eq!((bare.reason, bare.reason_message.as_str()), (2, ""));
 
         let given = TombstoneRelationQuery {
-            reason: 3,
+            reason: RetireReasonDto::SchemaInvalidation,
             message: Some("superseded by hand".into()),
         }
         .to_request(RID)
@@ -809,5 +793,17 @@ mod relation_authoring_tests {
                 .to_request("nope")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn tombstone_reason_is_a_name_and_a_number_is_refused() {
+        let parse = |query: &str| {
+            let uri: axum::http::Uri = format!("/v1/relations/x?{query}").parse().unwrap();
+            axum::extract::Query::<TombstoneRelationQuery>::try_from_uri(&uri).map(|q| q.0)
+        };
+        let q = parse("reason=extractor_retraction").unwrap();
+        assert_eq!(q.to_request(RID).unwrap().reason, 4);
+        assert!(parse("reason=3").is_err());
+        assert!(parse("reason=ExtractorRetraction").is_err());
     }
 }

@@ -3,6 +3,7 @@
 pub mod key_space;
 pub mod op;
 pub mod scoped;
+pub mod space_names;
 
 pub use key_space::KeySpace;
 pub use op::Op;

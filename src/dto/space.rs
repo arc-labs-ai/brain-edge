@@ -25,6 +25,7 @@
 use brain_db_sdk::wire::types::{
     Known, SpaceCounts, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest,
     SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceStateResponse, StoreClassBytes,
+    UnknownReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,13 +83,10 @@ pub fn delete_space_request() -> SpaceDeleteRequest {
 
 #[derive(Debug, Serialize)]
 pub struct SpaceProvisionDto {
-    /// The human-readable structured space string (e.g.
-    /// `"support-bot:user123"`), NOT the derived 16-byte id.
-    ///
-    /// Named `space`, not `space_id`: on the whoami and session DTOs
-    /// `space_id` is the id the deployment names the space by and
-    /// `brain_space_id` is the derived id rendered as a UUID.
-    pub space: String,
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`:
+    /// the space string Brain derives its storage id from, never that
+    /// storage id.
+    pub space_id: String,
     /// Whether THIS call created it. The op is idempotent, so a create for an
     /// existing space succeeds with `false` rather than failing — and a caller
     /// cannot tell the two apart from the rest of the body. A create that makes
@@ -103,7 +101,7 @@ pub struct SpaceProvisionDto {
 impl From<SpaceCreateResponse> for SpaceProvisionDto {
     fn from(r: SpaceCreateResponse) -> Self {
         Self {
-            space: r.space,
+            space_id: r.space,
             created: r.created,
             created_at_unix_nanos: r.created_at_unix_nanos,
             last_active_unix_nanos: r.last_active_unix_nanos,
@@ -115,13 +113,10 @@ impl From<SpaceCreateResponse> for SpaceProvisionDto {
 
 #[derive(Debug, Serialize)]
 pub struct SpaceSummaryDto {
-    /// The human-readable structured space string (e.g.
-    /// `"support-bot:user123"`), NOT the derived 16-byte id.
-    ///
-    /// Named `space`, not `space_id`: on the whoami and session DTOs
-    /// `space_id` is the id the deployment names the space by and
-    /// `brain_space_id` is the derived id rendered as a UUID.
-    pub space: String,
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`:
+    /// the space string Brain derives its storage id from, never that
+    /// storage id.
+    pub space_id: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
     pub memory_count: u64,
@@ -146,7 +141,7 @@ impl From<SpaceListResponse> for ListSpacesResponseDto {
                 .spaces
                 .into_iter()
                 .map(|s| SpaceSummaryDto {
-                    space: s.space,
+                    space_id: s.space,
                     created_at_unix_nanos: s.created_at_unix_nanos,
                     last_active_unix_nanos: s.last_active_unix_nanos,
                     memory_count: s.memory_count,
@@ -160,13 +155,10 @@ impl From<SpaceListResponse> for ListSpacesResponseDto {
 
 #[derive(Debug, Serialize)]
 pub struct SpaceErasedDto {
-    /// The human-readable structured space string (e.g.
-    /// `"support-bot:user123"`), NOT the derived 16-byte id.
-    ///
-    /// Named `space`, not `space_id`: on the whoami and session DTOs
-    /// `space_id` is the id the deployment names the space by and
-    /// `brain_space_id` is the derived id rendered as a UUID.
-    pub space: String,
+    /// The id the deployment names the space by, as `WhoamiDto::space_id`:
+    /// the space string Brain derives its storage id from, never that
+    /// storage id.
+    pub space_id: String,
     /// `false` when the space had no registry row — already erased, or never
     /// written to.
     pub existed: bool,
@@ -176,7 +168,7 @@ pub struct SpaceErasedDto {
 impl From<SpaceDeleteResponse> for SpaceErasedDto {
     fn from(r: SpaceDeleteResponse) -> Self {
         Self {
-            space: r.space,
+            space_id: r.space,
             existed: r.existed,
             memories_forgotten: r.memories_forgotten,
         }
@@ -296,10 +288,9 @@ mod space_tests {
         }))
         .unwrap();
         for key in [
-            // , not : the JSON name changed with the wire
-            // name, so this guard is the thing that had to be updated on
-            // purpose rather than a break discovered by a caller.
-            "space",
+            // The space is named `space_id`, as on whoami, sessions and
+            // memories; `space` is whoami's human-readable name.
+            "space_id",
             "created",
             "created_at_unix_nanos",
             "last_active_unix_nanos",
@@ -308,23 +299,143 @@ mod space_tests {
         ] {
             assert!(json.get(key).is_some(), "missing `{key}` from the wire");
         }
+        assert!(json.get("space").is_none(), "{json}");
+        assert_eq!(json["space_id"], "sp");
     }
 }
 
 /// Current scoped statistics returned by Brain.
 #[derive(Debug, Serialize)]
 pub struct SpaceStateDto {
-    pub counts: Known<SpaceCounts>,
-    pub stored_bytes: Known<StoreClassBytes>,
+    pub counts: KnownCountsDto,
+    pub stored_bytes: KnownBytesDto,
     pub stats_epoch: u64,
+}
+
+/// The space's row counts, or why Brain cannot state them right now.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KnownCountsDto {
+    Exact { value: SpaceCountsDto },
+    Unknown { reason: UnknownReasonDto },
+}
+
+/// The space's logical bytes per store class, or why Brain cannot state them
+/// right now.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KnownBytesDto {
+    Exact { value: StoreClassBytesDto },
+    Unknown { reason: UnknownReasonDto },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SpaceCountsDto {
+    pub memories: u64,
+    pub entities: u64,
+    pub relations: u64,
+    pub sessions: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct StoreClassBytesDto {
+    pub records: u64,
+    pub vectors: u64,
+    pub lexical: u64,
+    pub graph: u64,
+}
+
+/// Why a statistic is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownReasonDto {
+    Rebuilding,
+    Unavailable,
+}
+
+impl From<UnknownReason> for UnknownReasonDto {
+    fn from(reason: UnknownReason) -> Self {
+        match reason {
+            UnknownReason::Rebuilding => Self::Rebuilding,
+            UnknownReason::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<Known<SpaceCounts>> for KnownCountsDto {
+    fn from(known: Known<SpaceCounts>) -> Self {
+        match known {
+            Known::Exact { value } => Self::Exact {
+                value: SpaceCountsDto {
+                    memories: value.memories,
+                    entities: value.entities,
+                    relations: value.relations,
+                    sessions: value.sessions,
+                },
+            },
+            Known::Unknown { reason } => Self::Unknown {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+impl From<Known<StoreClassBytes>> for KnownBytesDto {
+    fn from(known: Known<StoreClassBytes>) -> Self {
+        match known {
+            Known::Exact { value } => Self::Exact {
+                value: StoreClassBytesDto {
+                    records: value.records,
+                    vectors: value.vectors,
+                    lexical: value.lexical,
+                    graph: value.graph,
+                },
+            },
+            Known::Unknown { reason } => Self::Unknown {
+                reason: reason.into(),
+            },
+        }
+    }
 }
 
 impl From<SpaceStateResponse> for SpaceStateDto {
     fn from(value: SpaceStateResponse) -> Self {
         Self {
-            counts: value.counts,
-            stored_bytes: value.stored_bytes,
+            counts: value.counts.into(),
+            stored_bytes: value.stored_bytes.into(),
             stats_epoch: value.stats_epoch,
         }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn state_renders_known_and_unknown_statistics_by_name() {
+        let json = serde_json::to_value(SpaceStateDto::from(SpaceStateResponse {
+            counts: Known::Exact {
+                value: SpaceCounts {
+                    memories: 3,
+                    entities: 2,
+                    relations: 1,
+                    sessions: 0,
+                },
+            },
+            stored_bytes: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            stats_epoch: 7,
+        }))
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "counts": {"state": "exact", "value": {"memories": 3, "entities": 2, "relations": 1, "sessions": 0}},
+                "stored_bytes": {"state": "unknown", "reason": "rebuilding"},
+                "stats_epoch": 7
+            })
+        );
     }
 }

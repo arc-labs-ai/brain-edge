@@ -12,8 +12,7 @@
 //! session it was written into share one representation.
 //!
 //! Each response names its space as `GET /v1/whoami` does: `space_id` is the
-//! id the deployment names the space by, and `brain_space_id` is Brain's
-//! storage id. The two are equal on a self-host edge.
+//! id the deployment names the space by. Brain's storage id never appears.
 
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
@@ -94,8 +93,6 @@ pub fn delete_session_request(id: u64, query: &DeleteSessionQuery) -> SessionDel
 pub struct SessionProvisionDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
-    pub brain_space_id: String,
     pub session_id: u64,
     /// Whether THIS call created it; the op is idempotent.
     pub created: bool,
@@ -108,10 +105,8 @@ impl SessionProvisionDto {
     /// Brain's answer, with the space named for `ident`'s deployment.
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionCreateResponse) -> Self {
-        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: ident.public_space_id(&brain_space_id),
-            brain_space_id,
+            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
             session_id: r.session_id,
             created: r.created,
             created_at_unix_nanos: r.created_at_unix_nanos,
@@ -134,8 +129,6 @@ pub struct SessionSummaryDto {
 pub struct ListSessionsResponseDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
-    pub brain_space_id: String,
     pub sessions: Vec<SessionSummaryDto>,
 }
 
@@ -143,10 +136,8 @@ impl ListSessionsResponseDto {
     /// Brain's page, with the space named for `ident`'s deployment.
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionListResponse) -> Self {
-        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: ident.public_space_id(&brain_space_id),
-            brain_space_id,
+            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
             sessions: r
                 .sessions
                 .into_iter()
@@ -166,8 +157,6 @@ impl ListSessionsResponseDto {
 pub struct SessionErasedDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    /// Brain's storage id for the space, as `WhoamiDto::brain_space_id`.
-    pub brain_space_id: String,
     pub session_id: u64,
     /// `false` when the session had no row — already erased, or never written
     /// to.
@@ -179,10 +168,8 @@ impl SessionErasedDto {
     /// Brain's answer, with the space named for `ident`'s deployment.
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionDeleteResponse) -> Self {
-        let brain_space_id = uuid_string(&r.space_id);
         Self {
-            space_id: ident.public_space_id(&brain_space_id),
-            brain_space_id,
+            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
             session_id: r.session_id,
             existed: r.existed,
             memories_forgotten: r.memories_forgotten,
@@ -264,6 +251,31 @@ mod session_tests {
             json["space_id"].as_str().unwrap().contains('-'),
             "a space id IS a uuid, unlike the session id beside it"
         );
+    }
+
+    /// A key bound by name names its space by that name; Brain's storage id
+    /// never reaches the body.
+    #[test]
+    fn a_named_space_is_reported_by_its_name_only() {
+        let space = "01a26961-64f5-7c00-bb01-0def32cfc36b";
+        let storage = brain_db_sdk::derive_space_id("acme", space);
+        let named = ResolvedCredential {
+            key_space: Some(space.into()),
+            ..self_host()
+        };
+        let dto = SessionErasedDto::for_identity(
+            &named,
+            SessionDeleteResponse {
+                space_id: storage,
+                session_id: 3,
+                existed: true,
+                memories_forgotten: 2,
+            },
+        );
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["space_id"], space);
+        assert!(json.get("brain_space_id").is_none(), "{json}");
+        assert!(!json.to_string().contains(&uuid_string(&storage)), "{json}");
     }
 
     #[test]

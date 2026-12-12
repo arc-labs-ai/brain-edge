@@ -1,0 +1,356 @@
+//! The receipt Brain attaches to every answer, as the HTTP surface reports it.
+//!
+//! Accounting only: which operation ran, where its time went, what it read and
+//! wrote, and how it ended. The identity it ran under is not repeated here —
+//! `GET /v1/whoami` reports that — and Brain's internal namespace and space
+//! ids never leave the edge. Every enumerated value is a lowercase name.
+
+// Field names are the API; see `dto/space.rs` for the manifest note.
+#![allow(missing_docs)]
+
+use std::collections::BTreeMap;
+
+use brain_db_sdk::Receipt;
+use brain_db_sdk::wire::envelope::{ProviderUsage, ReceiptOutcome, SchemaDecl};
+use brain_db_sdk::wire::opcode::Opcode;
+use brain_db_sdk::wire::types::ErrorCodeWire;
+use serde::Serialize;
+
+use crate::error::engine_code_slug;
+
+/// Receipt stage names, indexed by Brain's stage code.
+const STAGES: [&str; 12] = [
+    "queue", "admit", "route", "embed", "plan", "retrieve", "rank", "wal", "apply", "index",
+    "execute", "respond",
+];
+
+/// Operation names, by the request opcode Brain records on the receipt.
+const OPERATIONS: [(Opcode, &str); 70] = [
+    (Opcode::EncodeReq, "encode"),
+    (Opcode::RecallReq, "recall"),
+    (Opcode::PlanReq, "plan"),
+    (Opcode::ReasonReq, "reason"),
+    (Opcode::ForgetReq, "forget"),
+    (Opcode::LinkReq, "link"),
+    (Opcode::UnlinkReq, "unlink"),
+    (Opcode::MemoryListReq, "memory_list"),
+    (Opcode::MemoryInspectReq, "memory_inspect"),
+    (Opcode::EncodeVectorDirectReq, "encode_vector_direct"),
+    (Opcode::SubscribeReq, "subscribe"),
+    (Opcode::UnsubscribeReq, "unsubscribe"),
+    (Opcode::TxnBegin, "txn_begin"),
+    (Opcode::TxnCommit, "txn_commit"),
+    (Opcode::TxnAbort, "txn_abort"),
+    (Opcode::SpaceCreateReq, "space_create"),
+    (Opcode::SpaceListReq, "space_list"),
+    (Opcode::SpaceDeleteReq, "space_delete"),
+    (Opcode::SessionCreateReq, "session_create"),
+    (Opcode::SessionListReq, "session_list"),
+    (Opcode::SessionDeleteReq, "session_delete"),
+    (Opcode::LlmCredentialPutReq, "llm_credential_put"),
+    (Opcode::LlmCredentialGetReq, "llm_credential_get"),
+    (Opcode::LlmCredentialDeleteReq, "llm_credential_delete"),
+    (Opcode::LlmCredentialVerifyReq, "llm_credential_verify"),
+    (Opcode::EmbedCredentialPutReq, "embed_credential_put"),
+    (Opcode::EmbedCredentialGetReq, "embed_credential_get"),
+    (Opcode::EmbedCredentialDeleteReq, "embed_credential_delete"),
+    (Opcode::SpaceStateReq, "space_state"),
+    (Opcode::ReceiptLookupReq, "receipt_lookup"),
+    (Opcode::GetCapabilitiesReq, "get_capabilities"),
+    (Opcode::SchemaUploadReq, "schema_upload"),
+    (Opcode::SchemaGetReq, "schema_get"),
+    (Opcode::SchemaListReq, "schema_list"),
+    (Opcode::SchemaValidateReq, "schema_validate"),
+    (Opcode::SchemaDropReq, "schema_drop"),
+    (Opcode::SchemaReplaceReq, "schema_replace"),
+    (Opcode::ExtractorListReq, "extractor_list"),
+    (Opcode::EntityCreateReq, "entity_create"),
+    (Opcode::EntityGetReq, "entity_get"),
+    (Opcode::EntityResolveReq, "entity_resolve"),
+    (Opcode::EntityListReq, "entity_list"),
+    (Opcode::EntityUpdateReq, "entity_update"),
+    (Opcode::EntityRenameReq, "entity_rename"),
+    (Opcode::EntityMergeReq, "entity_merge"),
+    (Opcode::EntityUnmergeReq, "entity_unmerge"),
+    (Opcode::EntityTombstoneReq, "entity_tombstone"),
+    (Opcode::EntityTypeListReq, "entity_type_list"),
+    (Opcode::StatementCreateReq, "statement_create"),
+    (Opcode::StatementGetReq, "statement_get"),
+    (Opcode::StatementListReq, "statement_list"),
+    (Opcode::StatementSupersedeReq, "statement_supersede"),
+    (Opcode::StatementTombstoneReq, "statement_tombstone"),
+    (Opcode::StatementRetractReq, "statement_retract"),
+    (Opcode::StatementHistoryReq, "statement_history"),
+    (
+        Opcode::StatementResolveConflictReq,
+        "statement_resolve_conflict",
+    ),
+    (Opcode::StatementVoidReq, "statement_void"),
+    (Opcode::StatementRetierReq, "statement_retier"),
+    (Opcode::RelationCreateReq, "relation_create"),
+    (Opcode::RelationListFromReq, "relation_list_from"),
+    (Opcode::RelationListToReq, "relation_list_to"),
+    (Opcode::RelationGetReq, "relation_get"),
+    (Opcode::RelationSupersedeReq, "relation_supersede"),
+    (Opcode::RelationTombstoneReq, "relation_tombstone"),
+    (Opcode::RelationTraverseReq, "relation_traverse"),
+    (Opcode::QueryExplainReq, "query_explain"),
+    (Opcode::QueryTraceReq, "query_trace"),
+    (Opcode::GraphFetchReq, "graph_fetch"),
+    (Opcode::MaterializeProceduralReq, "materialize_procedural"),
+    (
+        Opcode::AdminListMergeProposalsReq,
+        "admin_list_merge_proposals",
+    ),
+];
+
+/// The name of the operation `op` identifies; `unknown` for one this edge
+/// does not know.
+#[must_use]
+pub fn operation_name(op: u16) -> &'static str {
+    OPERATIONS
+        .iter()
+        .find_map(|(opcode, name)| (opcode.as_u16() == op).then_some(*name))
+        .unwrap_or("unknown")
+}
+
+/// `receipt` on a JSON response, an SSE `receipt` event and a problem body.
+#[derive(Debug, Serialize)]
+pub struct ReceiptDto {
+    /// The operation Brain ran, by name (`encode`, `recall`, ...).
+    pub op: &'static str,
+    /// Brain's id for this request (32 lowercase hex digits), also sent as
+    /// the `brain-server-request-id` header.
+    pub server_request_id: String,
+    /// `true` when Brain answered from an earlier request with the same
+    /// idempotency key rather than running the operation again.
+    pub replayed: bool,
+    /// Microseconds spent per pipeline stage, keyed by stage name.
+    pub stages_us: BTreeMap<&'static str, u64>,
+    pub total_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memories_read: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memories_written: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows_scanned: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_written: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_calls: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embed_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub provider_usage: Vec<ProviderUsageDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_decl: Option<SchemaDeclDto>,
+    pub outcome: ReceiptOutcomeDto,
+}
+
+/// One model's share of the provider calls an operation made.
+#[derive(Debug, Serialize)]
+pub struct ProviderUsageDto {
+    pub model: String,
+    pub calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+}
+
+/// The schema declaration an operation touched.
+#[derive(Debug, Serialize)]
+pub struct SchemaDeclDto {
+    pub kind: SchemaDeclKindDto,
+    pub id: u64,
+}
+
+/// What kind of declaration [`SchemaDeclDto`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaDeclKindDto {
+    EntityType,
+    Predicate,
+    RelationType,
+    Unknown,
+}
+
+impl From<u8> for SchemaDeclKindDto {
+    fn from(kind: u8) -> Self {
+        match kind {
+            1 => Self::EntityType,
+            2 => Self::Predicate,
+            3 => Self::RelationType,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// How the operation ended. A refusal or failure names Brain's error code.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReceiptOutcomeDto {
+    Ok,
+    Refused { code: &'static str },
+    Failed { code: &'static str },
+}
+
+impl From<ReceiptOutcome> for ReceiptOutcomeDto {
+    fn from(outcome: ReceiptOutcome) -> Self {
+        let name = |code| engine_code_slug(ErrorCodeWire::from_raw(code));
+        match outcome {
+            ReceiptOutcome::Ok => Self::Ok,
+            ReceiptOutcome::Refused { code } => Self::Refused { code: name(code) },
+            ReceiptOutcome::Failed { code } => Self::Failed { code: name(code) },
+        }
+    }
+}
+
+impl From<&ProviderUsage> for ProviderUsageDto {
+    fn from(usage: &ProviderUsage) -> Self {
+        Self {
+            model: usage.model.clone(),
+            calls: usage.calls,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+        }
+    }
+}
+
+impl From<&SchemaDecl> for SchemaDeclDto {
+    fn from(decl: &SchemaDecl) -> Self {
+        Self {
+            kind: SchemaDeclKindDto::from(decl.kind),
+            id: decl.id,
+        }
+    }
+}
+
+impl From<&Receipt> for ReceiptDto {
+    fn from(r: &Receipt) -> Self {
+        Self {
+            op: operation_name(r.op),
+            server_request_id: r.server_request_id.to_string(),
+            replayed: r.replayed,
+            stages_us: r
+                .stages_us
+                .iter()
+                .map(|(code, micros)| {
+                    let name = STAGES.get(usize::from(*code)).copied().unwrap_or("unknown");
+                    (name, *micros)
+                })
+                .collect(),
+            total_us: r.total_us,
+            memories_read: r.memories_read,
+            memories_written: r.memories_written,
+            rows_scanned: r.rows_scanned,
+            bytes_read: r.bytes_read,
+            bytes_written: r.bytes_written,
+            provider_calls: r.provider_calls,
+            embed_tokens: r.embed_tokens,
+            cache_hits: r.cache_hits,
+            cache_misses: r.cache_misses,
+            provider_usage: r
+                .provider_usage
+                .iter()
+                .map(ProviderUsageDto::from)
+                .collect(),
+            schema_version: r.schema_version,
+            schema_decl: r.schema_decl.as_ref().map(SchemaDeclDto::from),
+            outcome: ReceiptOutcomeDto::from(r.outcome),
+        }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use brain_db_sdk::ServerRequestId;
+
+    fn receipt() -> Receipt {
+        Receipt {
+            op: Opcode::RecallReq.as_u16(),
+            namespace: Some([0x11; 16]),
+            space: Some([0x22; 16]),
+            server_request_id: ServerRequestId(0xabc),
+            replayed: false,
+            stages_us: BTreeMap::from([(0, 5), (5, 40)]),
+            total_us: 50,
+            memories_read: Some(3),
+            memories_written: None,
+            rows_scanned: None,
+            bytes_read: None,
+            bytes_written: None,
+            provider_calls: None,
+            embed_tokens: None,
+            cache_hits: None,
+            cache_misses: None,
+            provider_usage: Vec::new(),
+            schema_version: None,
+            schema_decl: Some(SchemaDecl { kind: 2, id: 9 }),
+            outcome: ReceiptOutcome::Refused {
+                code: ErrorCodeWire::InvalidArgument as u16,
+            },
+        }
+    }
+
+    /// Brain's namespace and space ids stay inside the edge; every enumerated
+    /// value is a name.
+    #[test]
+    fn the_receipt_names_everything_and_carries_no_brain_ids() {
+        let json = serde_json::to_value(ReceiptDto::from(&receipt())).unwrap();
+        assert_eq!(json["op"], "recall");
+        assert_eq!(
+            json["server_request_id"],
+            "00000000000000000000000000000abc"
+        );
+        assert_eq!(
+            json["stages_us"],
+            serde_json::json!({"queue": 5, "retrieve": 40})
+        );
+        assert_eq!(json["memories_read"], 3);
+        assert_eq!(
+            json["schema_decl"],
+            serde_json::json!({"kind": "predicate", "id": 9})
+        );
+        assert_eq!(
+            json["outcome"],
+            serde_json::json!({"kind": "refused", "code": "invalid_argument"})
+        );
+        assert!(json.get("namespace").is_none(), "{json}");
+        assert!(json.get("space").is_none(), "{json}");
+        let text = json.to_string();
+        assert!(!text.contains("2222"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_operation_or_stage_is_named_unknown() {
+        let mut r = receipt();
+        r.op = 0x7fff;
+        r.stages_us = BTreeMap::from([(200, 1)]);
+        r.schema_decl = Some(SchemaDecl { kind: 99, id: 1 });
+        let json = serde_json::to_value(ReceiptDto::from(&r)).unwrap();
+        assert_eq!(json["op"], "unknown");
+        assert_eq!(json["stages_us"], serde_json::json!({"unknown": 1}));
+        assert_eq!(json["schema_decl"]["kind"], "unknown");
+    }
+
+    #[test]
+    fn every_request_opcode_has_a_distinct_name() {
+        let mut names: Vec<_> = OPERATIONS.iter().map(|(_, name)| *name).collect();
+        names.sort_unstable();
+        let total = names.len();
+        names.dedup();
+        assert_eq!(names.len(), total);
+        assert_eq!(operation_name(Opcode::EncodeReq.as_u16()), "encode");
+        assert_eq!(operation_name(Opcode::TxnCommit.as_u16()), "txn_commit");
+    }
+}

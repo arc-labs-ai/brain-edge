@@ -1722,9 +1722,10 @@ async fn whoami_reflects_handshake_metadata() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["namespace"], "acme");
     assert_eq!(body["space_id"], "11000000-0000-0000-0000-00000000002a");
-    // Self-host names a space by Brain's own id and has no slug.
-    assert_eq!(body["brain_space_id"], body["space_id"]);
-    assert!(body["space"].is_null());
+    // A key bound by storage id alone is named by that id, and a self-host
+    // deployment has no slugs, so `space` is the same name.
+    assert_eq!(body["space"], body["space_id"]);
+    assert!(body.get("brain_space_id").is_none(), "{body}");
     assert_eq!(body["permissions"]["can_encode"], true);
     assert_eq!(body["permissions"]["can_admin"], false);
 }
@@ -1747,11 +1748,11 @@ async fn whoami_names_a_key_bound_space_by_its_name() {
             let _ = write!(hex, "{b:02x}");
             hex
         });
-        assert_eq!(
-            body["brain_space_id"]
-                .as_str()
-                .map(|id| id.replace('-', "")),
-            Some(hex)
+        assert_eq!(body["space"], NAMED_KEY_SPACE);
+        assert!(body.get("brain_space_id").is_none(), "{body}");
+        assert!(
+            !body.to_string().replace('-', "").contains(&hex),
+            "Brain's storage id leaked: {body}"
         );
         assert_eq!(body["permissions"]["can_admin"], false);
     }
@@ -1857,19 +1858,20 @@ async fn session_mutations_use_fresh_native_request_identity() {
     }
 }
 
-/// Self-host names a session's space by Brain's own id, under both names.
+/// A self-host key bound by storage id alone has no other name for its space,
+/// so sessions name it by that id.
 #[tokio::test]
 async fn session_responses_name_a_self_hosted_space_by_brain_s_id() {
     let state = mock_state().await;
     for (status, body) in session_responses(state).await {
         assert!(status.is_success(), "{status} {body}");
         assert_eq!(body["space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
-        assert_eq!(body["brain_space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
+        assert!(body.get("brain_space_id").is_none(), "{body}");
     }
 }
 
 /// Under delegation a session's space is named by the id the deployment gave
-/// it, as whoami names it, and Brain's storage id rides beside it.
+/// it, as whoami names it; Brain's storage id never appears.
 #[tokio::test]
 async fn session_responses_name_a_delegated_space_as_whoami_does() {
     let state = EdgeState::with_resolver(config(spawn_mock().await), Arc::new(DelegatingResolver));
@@ -1879,7 +1881,10 @@ async fn session_responses_name_a_delegated_space_as_whoami_does() {
     for (status, body) in session_responses(state).await {
         assert!(status.is_success(), "{status} {body}");
         assert_eq!(body["space_id"], whoami["space_id"], "{body}");
-        assert_eq!(body["brain_space_id"], SESSION_BRAIN_SPACE_UUID, "{body}");
+        assert!(
+            !body.to_string().contains(SESSION_BRAIN_SPACE_UUID),
+            "{body}"
+        );
     }
 }
 
@@ -1915,15 +1920,17 @@ async fn passthrough_receipt_in_body_and_header() {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     );
     assert_eq!(receipt["server_request_id"], id);
-    assert_eq!(receipt["op"], Opcode::EncodeReq.as_u16());
+    assert_eq!(receipt["op"], "encode");
+    assert!(receipt.get("namespace").is_none(), "{receipt}");
+    assert!(receipt.get("space").is_none(), "{receipt}");
     assert_eq!(receipt["memories_written"], 1);
     assert_eq!(receipt["stages_us"], serde_json::json!({"respond": 4}));
     assert_eq!(receipt["outcome"], serde_json::json!({"kind": "ok"}));
     assert!(receipt.get("rows_scanned").is_none(), "{receipt}");
 
-    for (method, path, request, opcode) in [
-        ("POST", "/v1/recall", Some(RECALL_BODY), Opcode::RecallReq),
-        ("GET", "/v1/memories", None, Opcode::MemoryListReq),
+    for (method, path, request, op) in [
+        ("POST", "/v1/recall", Some(RECALL_BODY), "recall"),
+        ("GET", "/v1/memories", None, "memory_list"),
     ] {
         let (status, headers, body) =
             send_with_headers(mock_state().await, method, path, request).await;
@@ -1931,7 +1938,7 @@ async fn passthrough_receipt_in_body_and_header() {
         let id = headers["brain-server-request-id"].to_str().unwrap();
         assert_eq!(id.len(), 32);
         assert_eq!(body["receipt"]["server_request_id"], id);
-        assert_eq!(body["receipt"]["op"], opcode.as_u16());
+        assert_eq!(body["receipt"]["op"], op);
         assert_eq!(body["receipt"]["outcome"], json!({"kind": "ok"}));
     }
 }
@@ -2100,6 +2107,7 @@ async fn entity_resolve_binds_id() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["outcome"], "resolved");
+    assert_eq!(body["tier"], "exact");
     assert_eq!(body["entity_id"], "07070707-0707-0707-0707-070707070707");
 }
 
@@ -2149,6 +2157,28 @@ async fn relation_list_from_side() {
 }
 
 #[tokio::test]
+async fn enumerated_request_values_accept_only_their_names() {
+    // A number, a capitalised name or an alternate spelling is refused before
+    // Brain is asked.
+    for path in [
+        "/v1/relations/11111111-1111-1111-1111-111111111111?reason=2",
+        "/v1/relations/11111111-1111-1111-1111-111111111111?reason=UserRequest",
+        "/v1/statements/20202020-2020-2020-2020-202020202020?reason=4",
+    ] {
+        let (status, _) = send(mock_state().await, "DELETE", path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let (status, _) = send(
+        mock_state().await,
+        "GET",
+        "/v1/entities/11111111-1111-1111-1111-111111111111/relations?direction=outgoing",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn relation_list_to_side() {
     // The `to`/incoming branch (RelationListToReq) — the one ports.rs never
     // reaches. Same shape as `from`, dispatched through the other wire op.
@@ -2184,8 +2214,8 @@ async fn passthrough_list_keeps_every_field() {
             *row,
             json!({
                 "memory_id": u128::from_be_bytes([tag; 16]).to_string(),
-                "space_id": "00000000-0000-0000-0000-000000000000",
-                "session_id": 0, "text": "row", "kind": 1, "state": 0,
+                "space_id": "11000000-0000-0000-0000-00000000002a",
+                "session_id": 0, "text": "row", "kind": "semantic", "state": "active",
                 "created_at_unix_nanos": 10, "occurred_at_unix_nanos": 0,
                 "last_accessed_at_unix_nanos": 11, "salience": 0.5, "access_count": 2,
                 "source_request_id": "00000000000000000000000000000000",
@@ -2234,7 +2264,7 @@ async fn memory_inspect_404s_an_id_the_engine_does_not_have() {
     assert_eq!(body["engine_code"], "memory_not_found");
     assert_eq!(
         body["receipt"]["outcome"],
-        serde_json::json!({"kind": "refused", "code": ErrorCodeWire::MemoryNotFound as u16})
+        serde_json::json!({"kind": "refused", "code": "memory_not_found"})
     );
 }
 
@@ -2450,6 +2480,7 @@ async fn statement_get_returns_detail() {
     assert_eq!(body["statement_id"], "20202020-2020-2020-2020-202020202020");
     assert_eq!(body["kind"], "fact");
     assert_eq!(body["predicate"], "brain:works_at");
+    assert_eq!(body["tombstone_reason"], "none");
 }
 
 #[tokio::test]
@@ -2556,7 +2587,7 @@ async fn erasing_a_space_without_a_body_succeeds() {
     let (status, body) = send(state, "DELETE", "/v1/spaces", None).await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["space_id"], "acme:prod");
     assert_eq!(body["existed"], true);
     assert_eq!(body["memories_forgotten"], 7);
 }
@@ -3226,14 +3257,14 @@ async fn provisioning_a_space_creates_it_once_and_replays_idempotently() {
 
     let (status, body) = send(state.clone(), "POST", "/v1/spaces", None).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["space_id"], "acme:prod");
     assert_eq!(body["created"], true);
     assert_eq!(body["created_at_unix_nanos"], 1_700_000_000_u64);
     assert_eq!(body["memory_count"], 0);
 
     let (status, body) = send(state, "POST", "/v1/spaces", Some("{}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["space"], "acme:prod");
+    assert_eq!(body["space_id"], "acme:prod");
     assert_eq!(body["created"], false);
 
     assert_eq!(
@@ -3378,7 +3409,7 @@ async fn assert_credential_registered(
         .as_object_mut()
         .and_then(|fields| fields.remove("receipt"))
         .expect("a registration carries its receipt");
-    assert_eq!(receipt["op"], Opcode::LlmCredentialPutReq.as_u16());
+    assert_eq!(receipt["op"], "llm_credential_put");
     assert_eq!(
         body,
         serde_json::json!({
@@ -3386,7 +3417,7 @@ async fn assert_credential_registered(
             "model": model,
             "base_url": base_url,
             "fingerprint": "…-key",
-            "created_at": 7,
+            "created_at_unix_nanos": 7_999_999_999_u64,
         })
     );
 }
@@ -3920,7 +3951,7 @@ async fn passthrough_encode_keeps_every_field() {
         mock_state().await,
         "POST",
         "/v1/memories",
-        Some(r#"{"text":"remember this","wait":1}"#),
+        Some(r#"{"text":"remember this","wait":"derived"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3932,10 +3963,18 @@ async fn passthrough_encode_keeps_every_field() {
         body,
         json!({
             "memory_id": "12345", "was_deduplicated": false, "salience": 0.42,
-            "kind": 1, "created_at_unix_nanos": 1_700_000_000, "auto_edges_added": 2,
-            "lsn": 1, "space_id": "31313131-3131-3131-3131-313131313131", "session_id": 17,
+            "kind": "semantic", "created_at_unix_nanos": 1_700_000_000, "auto_edges_added": 2,
+            "lsn": 1, "space_id": "11000000-0000-0000-0000-00000000002a", "session_id": 17,
             "edges_out_count": 2, "embedding_model_fp": "42424242424242424242424242424242",
-            "pending_stages": [2], "has_active_schema": true, "trace": sample_encode_trace()
+            "pending_stages": ["extractor"], "has_active_schema": true,
+            "trace": {
+                "stages": [],
+                "artifacts": {
+                    "entities": [], "statements": [], "relations": [], "indexes": [],
+                    "dedup": {"was_deduplicated": false, "matched_memory_id": null}
+                },
+                "total_latency_us": 22
+            }
         })
     );
 }
@@ -3951,24 +3990,24 @@ async fn passthrough_recall_keeps_every_field() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["shape"], "passages");
-    assert_eq!(
-        body["shape_disposition"],
-        json!(brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared)
-    );
+    assert_eq!(body["shape_disposition"], "not_declared");
     assert_eq!(body["claims"], json!([]));
-    assert_eq!(body["claims_next_cursor"], json!([]));
+    assert!(body.get("claims_next_cursor").is_none(), "{body}");
     assert_eq!(body["evidence_complete"], true);
     assert_eq!(body["is_final"], true);
     assert_eq!(body["cumulative_count"], 2);
     assert_eq!(body["estimated_remaining"], 0);
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
-    assert!(body["trace"].is_object());
+    assert_eq!(body["trace"]["resolution"]["outcome"], "not_declared");
+    // The hit lives in a space that is not the request's own and that no
+    // name Brain lists derives, so its space is unnamed rather than Brain's
+    // storage id.
     assert_eq!(
         body["memories"][0],
         json!({
             "memory_id": "170", "text": "first hit", "similarity_score": 0.0,
-            "confidence": 0.8, "salience": 0.5, "kind": 1,
-            "space_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "session_id": 0,
+            "confidence": 0.8, "salience": 0.5, "kind": "semantic",
+            "space_id": null, "session_id": 0,
             "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
             "edges": null, "contributing_retrievers": [], "fused_score": 0.0635,
             "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,

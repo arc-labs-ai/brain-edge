@@ -39,8 +39,38 @@ pub struct SchemaErrorDto {
     pub line: u32,
     pub column: u32,
     pub length: u32,
-    /// `0` info / `1` warning / `2` error. Always `2` in v1.
-    pub severity: u8,
+    pub severity: SchemaSeverityDto,
+}
+
+/// How serious a schema finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaSeverityDto {
+    Info,
+    Warning,
+    Error,
+    /// A severity this edge does not recognise.
+    Unknown,
+}
+
+impl SchemaSeverityDto {
+    /// Whether a finding of this severity keeps the document from being
+    /// stored: an error does, and so does a severity this edge cannot rank.
+    #[must_use]
+    pub fn blocks_storage(self) -> bool {
+        matches!(self, Self::Error | Self::Unknown)
+    }
+}
+
+impl From<u8> for SchemaSeverityDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::Info,
+            1 => Self::Warning,
+            2 => Self::Error,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl From<&SchemaValidationErrorWire> for SchemaErrorDto {
@@ -51,7 +81,7 @@ impl From<&SchemaValidationErrorWire> for SchemaErrorDto {
             line: e.line,
             column: e.column,
             length: e.length,
-            severity: e.severity,
+            severity: SchemaSeverityDto::from(e.severity),
         }
     }
 }
@@ -97,7 +127,7 @@ pub struct SchemaUploadBody {
     /// Where this document declares: `"namespace"` (the default — the
     /// tenant's base, which every space resolves) or `"space"` (an overlay at
     /// the caller's effective space, which only that space resolves).
-    /// Case-insensitive; anything else is rejected.
+    /// Anything else is rejected.
     ///
     /// Deliberately NOT inferred from the effective space. Nearly every
     /// request names a space, so inferring the scope from it would silently
@@ -171,7 +201,7 @@ pub struct SchemaReplaceBody {
     /// Which scope this operation applies at: `"namespace"` (the default —
     /// the tenant's base, which every space resolves) or `"space"` (an
     /// overlay at the caller's effective space, which only that space
-    /// resolves). Case-insensitive; anything else is rejected.
+    /// resolves). Anything else is rejected.
     ///
     /// Deliberately NOT inferred from the effective space — see
     /// [`parse_scope`].
@@ -235,7 +265,7 @@ impl SchemaGetQuery {
 pub fn parse_scope(scope: Option<&str>) -> Result<SchemaScope, ApiError> {
     match scope {
         None => Ok(SchemaScope::Namespace),
-        Some(s) => match s.to_ascii_lowercase().as_str() {
+        Some(s) => match s {
             "namespace" => Ok(SchemaScope::Namespace),
             "space" => Ok(SchemaScope::Space),
             other => Err(ApiError::bad_request(format!(
@@ -367,11 +397,12 @@ mod schema_tests {
     }
 
     #[test]
-    fn upload_scope_is_parsed_case_insensitively() {
+    fn upload_scope_accepts_exactly_its_names() {
+        for scope in ["SPACE", "Namespace"] {
+            assert!(parse_scope(Some(scope)).is_err(), "{scope}");
+        }
         for (text, want) in [
             ("space", SchemaScope::Space),
-            ("SPACE", SchemaScope::Space),
-            ("Namespace", SchemaScope::Namespace),
             ("namespace", SchemaScope::Namespace),
         ] {
             let req = SchemaUploadBody {
@@ -432,7 +463,8 @@ mod schema_tests {
         assert_eq!(dto.code, "E001");
         assert_eq!(dto.message, "undeclared type");
         assert_eq!((dto.line, dto.column, dto.length), (3, 5, 7));
-        assert_eq!(dto.severity, 2);
+        assert_eq!(dto.severity, SchemaSeverityDto::Error);
+        assert_eq!(serde_json::to_value(dto.severity).unwrap(), "error");
     }
 
     #[test]
@@ -598,10 +630,31 @@ pub struct ExtractorDto {
     pub extractor_id: u32,
     pub namespace: String,
     pub name: String,
-    /// `0` = pattern, `1` = classifier, `2` = llm.
-    pub kind: u8,
+    pub kind: ExtractorKindDto,
     pub schema_version: u32,
     pub created_at_unix_nanos: u64,
+}
+
+/// How an extractor reads a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractorKindDto {
+    Pattern,
+    Classifier,
+    Llm,
+    /// A kind this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for ExtractorKindDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pattern,
+            1 => Self::Classifier,
+            2 => Self::Llm,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// `GET /v1/extractors` response.
@@ -625,7 +678,7 @@ impl From<ExtractorListResponseFrame> for ListExtractorsResponseDto {
                     extractor_id: i.extractor_id,
                     namespace: i.namespace,
                     name: i.name,
-                    kind: i.kind,
+                    kind: ExtractorKindDto::from(i.kind),
                     schema_version: i.schema_version,
                     created_at_unix_nanos: i.created_at_unix_nanos,
                 })
@@ -657,7 +710,7 @@ pub struct SchemaDropQuery {
     #[serde(default)]
     pub force: bool,
     /// Which scope to narrow: `"namespace"` (the default — the tenant's base)
-    /// or `"space"` (the caller's effective space). Case-insensitive.
+    /// or `"space"` (the caller's effective space). Anything else is rejected.
     ///
     /// A narrowing reaches exactly the declarations the named scope made, so
     /// dropping at the base leaves every space's overlay standing and
@@ -718,13 +771,34 @@ impl SchemaDropQuery {
     }
 }
 
+/// The kind of declaration a schema drop names; the same names as the
+/// `{kind}` path segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaDropTargetDto {
+    Predicate,
+    RelationType,
+    /// A kind this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for SchemaDropTargetDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            schema_drop_target::PREDICATE => Self::Predicate,
+            schema_drop_target::RELATION_TYPE => Self::RelationType,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// `DELETE /v1/schema/{kind}/{name}` response.
 #[derive(Debug, Serialize)]
 pub struct SchemaDropResponseDto {
     pub namespace: String,
     /// The new active version, or `0` when nothing was dropped.
     pub schema_version: u32,
-    pub target_kind: u8,
+    pub target_kind: SchemaDropTargetDto,
     pub target_name: String,
     /// `false` with `live_rows > 0` means the type is still in use and
     /// `force` was not set — nothing was changed.
@@ -740,7 +814,7 @@ impl From<SchemaDropResponse> for SchemaDropResponseDto {
         Self {
             namespace: r.namespace,
             schema_version: r.schema_version,
-            target_kind: r.target_kind,
+            target_kind: SchemaDropTargetDto::from(r.target_kind),
             target_name: r.target_name,
             dropped: r.dropped,
             live_rows: r.live_rows,
@@ -839,7 +913,8 @@ mod schema_introspection_tests {
         });
         assert_eq!(dto.total, 1);
         assert_eq!(dto.items[0].extractor_id, 7);
-        assert_eq!(dto.items[0].kind, 2, "2 = llm");
+        assert_eq!(dto.items[0].kind, ExtractorKindDto::Llm);
+        assert_eq!(serde_json::to_value(dto.items[0].kind).unwrap(), "llm");
     }
 
     #[test]
@@ -910,5 +985,9 @@ mod schema_introspection_tests {
         assert!(!dto.dropped);
         assert_eq!(dto.live_rows, 12);
         assert_eq!(dto.schema_version, 0, "nothing was bumped");
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap()["target_kind"],
+            "predicate"
+        );
     }
 }

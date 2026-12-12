@@ -14,9 +14,6 @@ use crate::dto::schema::{
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// The severity Brain marks a blocking validation error with.
-const SEVERITY_ERROR: u8 = 2;
-
 /// Refuse a write whose document did not become the active schema.
 ///
 /// Brain reports a rejected document inside a SUCCESSFUL wire response: the
@@ -37,12 +34,12 @@ fn ensure_stored(
 ) -> Result<(), ApiError> {
     let blocking = errors
         .iter()
-        .filter(|e| e.severity >= SEVERITY_ERROR)
+        .filter(|e| e.severity.blocks_storage())
         .count();
     if blocking > 0 {
         let first = errors
             .iter()
-            .find(|e| e.severity >= SEVERITY_ERROR)
+            .find(|e| e.severity.blocks_storage())
             .map_or_else(String::new, |e| e.message.clone());
         let plural = if blocking == 1 { "error" } else { "errors" };
         return Err(ApiError::schema_rejected(format!(
@@ -228,11 +225,13 @@ pub async fn drop(
 
 #[cfg(test)]
 mod stored_tests {
-    use super::{SEVERITY_ERROR, ensure_stored};
-    use crate::dto::schema::SchemaErrorDto;
+    use super::ensure_stored;
+    use crate::dto::schema::{SchemaErrorDto, SchemaSeverityDto};
     use axum::http::StatusCode;
 
-    fn err(message: &str, severity: u8) -> SchemaErrorDto {
+    const SEVERITY_ERROR: SchemaSeverityDto = SchemaSeverityDto::Error;
+
+    fn err(message: &str, severity: SchemaSeverityDto) -> SchemaErrorDto {
         SchemaErrorDto {
             code: "Syntax".to_string(),
             message: message.to_string(),
@@ -315,7 +314,11 @@ mod stored_tests {
     fn a_non_blocking_note_does_not_refuse_a_stored_document() {
         // Severities below error are advisory. A warning on a schema that DID
         // land must not be turned into a refusal.
-        ensure_stored(3, &[err("deprecated attribute form", 1)], false)
-            .expect("a warning on a stored schema is not a refusal");
+        ensure_stored(
+            3,
+            &[err("deprecated attribute form", SchemaSeverityDto::Warning)],
+            false,
+        )
+        .expect("a warning on a stored schema is not a refusal");
     }
 }

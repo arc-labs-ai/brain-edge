@@ -57,11 +57,11 @@ enum Resolved {
 }
 
 fn parse_strategy(s: &str) -> Result<PlanStrategy, String> {
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
+    Ok(match s {
         "auto" => PlanStrategy::Auto,
-        "astar" | "a_star" | "a*" => PlanStrategy::AStar,
+        "a_star" => PlanStrategy::AStar,
         "mcts" => PlanStrategy::Mcts,
-        "attractor_rollout" | "attractor" => PlanStrategy::AttractorRollout,
+        "attractor_rollout" => PlanStrategy::AttractorRollout,
         other => return Err(format!("unknown plan strategy `{other}`")),
     })
 }
@@ -394,7 +394,7 @@ mod reasoning_tests {
             max_steps: 12,
             max_wall_time_ms: 2_000,
             max_branches: 16,
-            strategy: Some(" A* ".into()),
+            strategy: Some("a_star".into()),
             include_trace: Some(true),
         };
         let req = body.to_request().unwrap();
@@ -405,6 +405,9 @@ mod reasoning_tests {
         assert_eq!(req.budget.max_wall_time_ms, 2_000);
         assert_eq!(req.budget.max_branches_explored, 16);
         assert!(req.trace, "include_trace must reach the wire request");
+        for other in ["A*", "astar", "attractor", "AUTO"] {
+            assert!(parse_strategy(other).is_err(), "{other}");
+        }
     }
 
     #[test]
