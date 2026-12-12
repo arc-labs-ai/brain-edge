@@ -145,11 +145,13 @@ impl From<StageKind> for StageKindDto {
     }
 }
 
-/// Which spaces a recall reads.
+/// The requested read scope for recall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallScopeDto {
+    /// Read the caller's exact space.
     Space,
+    /// Refused by Brain with InvalidArgument.
     Namespace,
 }
 
@@ -417,9 +419,9 @@ pub struct RecallBody {
     pub max_results: Option<u32>,
     #[serde(default)]
     pub subject: Option<String>,
-    /// Read scope: `space` (default — the caller's own space) or `namespace`
-    /// (every space in the caller's namespace, fanned out across shards and
-    /// merged).
+    /// Recall reads the caller's exact space when `scope` is omitted or `space`.
+    /// Brain refuses `namespace` with InvalidArgument ("recall requires exactly one space").
+    /// See `brain-db/crates/brain-server/src/network/dispatch.rs:1062`.
     #[serde(default)]
     pub scope: Option<RecallScopeDto>,
     /// Ask for Brain's read-pipeline trace alongside the hits: which
@@ -531,9 +533,8 @@ pub struct MemoryHit {
     /// ask sees exactly the response it always saw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<RecallGraphDto>,
-    /// The space the memory lives in, as the deployment names it: the
-    /// request's own space, or under a namespace-scoped recall another space
-    /// of the namespace. `null` for a space whose name the edge cannot learn.
+    /// The deployment's name for the memory's space, or `null` if the edge
+    /// cannot determine the name.
     pub space_id: Option<String>,
     pub session_id: u64,
     pub last_accessed_at_unix_nanos: u64,
