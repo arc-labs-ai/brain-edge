@@ -23,9 +23,10 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    Known, SpaceCounts, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest,
-    SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceStateResponse, StoreClassBytes,
-    UnknownReason,
+    Known, LifecycleFailureCause, LifecycleStage, SpaceCounts, SpaceCreateRequest,
+    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest,
+    SpaceListResponse, SpaceStateResponse, SpaceStatusFailure, SpaceStatusResponse,
+    StoreClassBytes, UnknownReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -404,6 +405,66 @@ impl From<SpaceStateResponse> for SpaceStateDto {
             counts: value.counts.into(),
             stored_bytes: value.stored_bytes.into(),
             stats_epoch: value.stats_epoch,
+        }
+    }
+}
+
+/// Settlement watermarks and outstanding work for one exact space.
+#[derive(Debug, Serialize)]
+pub struct SpaceStatusDto {
+    pub accepted_write_lsn: String,
+    pub settled_through_lsn: String,
+    pub settled: bool,
+    pub extraction_pending: String,
+    pub entity_resolution_pending: String,
+    pub statement_indexing_pending: String,
+    pub lexical_publication_pending: String,
+    pub statement_vectors_queued: String,
+    pub statement_vectors_in_flight: String,
+    pub auto_edges_pending: String,
+    pub temporal_edges_pending: String,
+    pub failed_writes: String,
+    pub first_failure: Option<SpaceStatusFailureDto>,
+    pub latest_failure: Option<SpaceStatusFailureDto>,
+}
+
+impl From<SpaceStatusResponse> for SpaceStatusDto {
+    fn from(value: SpaceStatusResponse) -> Self {
+        Self {
+            accepted_write_lsn: value.accepted_write_lsn.to_string(),
+            settled_through_lsn: value.settled_through_lsn.to_string(),
+            settled: value.settled,
+            extraction_pending: value.extraction_pending.to_string(),
+            entity_resolution_pending: value.entity_resolution_pending.to_string(),
+            statement_indexing_pending: value.statement_indexing_pending.to_string(),
+            lexical_publication_pending: value.lexical_publication_pending.to_string(),
+            statement_vectors_queued: value.statement_vectors_queued.to_string(),
+            statement_vectors_in_flight: value.statement_vectors_in_flight.to_string(),
+            auto_edges_pending: value.auto_edges_pending.to_string(),
+            temporal_edges_pending: value.temporal_edges_pending.to_string(),
+            failed_writes: value.failed_writes.to_string(),
+            first_failure: value.first_failure.map(Into::into),
+            latest_failure: value.latest_failure.map(Into::into),
+        }
+    }
+}
+
+/// A write that reached a terminal failure during derivation.
+#[derive(Debug, Serialize)]
+pub struct SpaceStatusFailureDto {
+    pub write_lsn: String,
+    pub member: u32,
+    pub stage: LifecycleStage,
+    pub cause: LifecycleFailureCause,
+}
+
+impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
+    fn from(value: SpaceStatusFailure) -> Self {
+        Self {
+            write_lsn: value.write_lsn.to_string(),
+            member: value.member,
+            stage: value.stage,
+            cause: value.cause,
         }
     }
 }

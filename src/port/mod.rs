@@ -46,8 +46,8 @@ pub const SUBJECT_MAX_BYTES: usize = 256;
 
 /// Read the end user this request acts for from [`SUBJECT_HEADER`].
 ///
-/// An absent header yields the empty string, which files the request under the
-/// credential's own identity and leaves nothing per-subject to erase.
+/// An absent header yields the empty string for subjectless operations.
+/// Delegated memory creation requires a subject.
 ///
 /// The value is returned exactly as sent — never trimmed, truncated or
 /// case-folded. A subject that does not survive unchanged is a different
@@ -67,8 +67,7 @@ pub fn subject_from_headers(headers: &HeaderMap) -> Result<String, ApiError> {
     if bytes.is_empty() {
         return Err(ApiError::bad_request(format!(
             "`{name}` was sent empty: it must name the end user this request \
-             acts for. Omit the header entirely to file the request under the \
-             credential's own identity."
+             acts for."
         )));
     }
     if bytes.len() > SUBJECT_MAX_BYTES {
@@ -129,6 +128,18 @@ pub struct ResolvedCredential {
 }
 
 impl ResolvedCredential {
+    /// Require the end user for delegated ENCODE.
+    pub fn require_encode_subject(&self) -> Result<(), ApiError> {
+        if self
+            .act_as
+            .as_ref()
+            .is_some_and(|actor| actor.subject.is_empty())
+        {
+            return Err(ApiError::missing_subject_header());
+        }
+        Ok(())
+    }
+
     /// Stamp this identity onto a request, replacing whatever `act_as` it
     /// carried.
     ///

@@ -3,18 +3,22 @@
 //! The resolved credential selects the effective space. The state route
 //! checks its path against that space before forwarding the request.
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
-use brain_db_sdk::wire::types::SpaceStateRequest;
+use brain_db_sdk::BrainClient;
+use brain_db_sdk::wire::types::{SpaceStateRequest, SpaceStatusRequest};
 
 use crate::app::extract::{ApiQuery, BodylessRoute, NoBody};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::space::{
     CreateSpaceBody, ListSpacesQuery, ListSpacesResponseDto, SpaceErasedDto, SpaceProvisionDto,
-    SpaceStateDto, delete_space_request,
+    SpaceStateDto, SpaceStatusDto, delete_space_request,
 };
 use crate::error::ApiError;
+use crate::port::ResolvedCredential;
 use crate::state::EdgeState;
 
 /// `POST /v1/spaces` — provision the caller's space (`SPACE_CREATE`).
@@ -107,17 +111,40 @@ pub async fn state(
     headers: HeaderMap,
     Path(space): Path<String>,
 ) -> Result<ReceiptJson<SpaceStateDto>, ApiError> {
-    let identity = edge.resolve(&headers).await?;
-    let client = edge.client_for(&identity.credential).await?;
-    let storage_id = crate::dto::uuid_string(&identity.space_id(client.connection()));
-    if space != identity.public_space_id(&storage_id)
-        && edge.space_slug(&identity).await?.as_deref() != Some(space.as_str())
-    {
-        return Err(ApiError::not_found("space not found"));
-    }
+    let (identity, client) = resolve_addressed_space(&edge, &headers, &space).await?;
     let mut request = SpaceStateRequest { act_as: None };
     identity.scope(&mut request);
     let options = call_options(&headers, &identity, client.connection())?;
     let (value, metadata) = split_answer(client.space_state(&request, &options).await)?;
     Ok(metadata.json(SpaceStateDto::from(value)))
+}
+
+/// `GET /v1/spaces/{space}/status` — settlement status for the caller's addressed space.
+pub async fn status(
+    State(edge): State<EdgeState>,
+    headers: HeaderMap,
+    Path(space): Path<String>,
+) -> Result<ReceiptJson<SpaceStatusDto>, ApiError> {
+    let (identity, client) = resolve_addressed_space(&edge, &headers, &space).await?;
+    let mut request = SpaceStatusRequest { act_as: None };
+    identity.scope(&mut request);
+    let options = call_options(&headers, &identity, client.connection())?;
+    let (value, metadata) = split_answer(client.space_status(&request, &options).await)?;
+    Ok(metadata.json(SpaceStatusDto::from(value)))
+}
+
+async fn resolve_addressed_space(
+    edge: &EdgeState,
+    headers: &HeaderMap,
+    space: &str,
+) -> Result<(ResolvedCredential, Arc<BrainClient>), ApiError> {
+    let identity = edge.resolve(headers).await?;
+    let client = edge.client_for(&identity.credential).await?;
+    let storage_id = crate::dto::uuid_string(&identity.space_id(client.connection()));
+    if space != identity.public_space_id(&storage_id)
+        && edge.space_slug(&identity).await?.as_deref() != Some(space)
+    {
+        return Err(ApiError::not_found("space not found"));
+    }
+    Ok((identity, client))
 }

@@ -311,6 +311,7 @@ define_data_routes! {
                 .delete(handlers::space::delete),
         )
         .route("/v1/spaces/{space}/state", get(handlers::space::state))
+        .route("/v1/spaces/{space}/status", get(handlers::space::status))
         // session lifecycle — SESSION_CREATE / SESSION_LIST / SESSION_DELETE
         // (0x0073-0x0075). A session has an id, so create and delete name one.
         .route(

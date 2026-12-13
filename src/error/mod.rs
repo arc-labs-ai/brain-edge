@@ -607,6 +607,14 @@ impl ApiError {
         Self::local_bad_request("request.malformed", message)
     }
 
+    /// A delegated memory write without its end-user header.
+    pub fn missing_subject_header() -> Self {
+        Self::local_bad_request(
+            "scope.subject_required",
+            "X-Brain-Subject is required for delegated memory writes",
+        )
+    }
+
     /// A malformed HTTP idempotency key.
     pub fn invalid_idempotency_key() -> Self {
         Self::local_bad_request(

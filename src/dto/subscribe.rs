@@ -6,23 +6,23 @@
 //! route is SSE rather than a JSON response — see the handler for why this is
 //! not a WebSocket and how teardown works.
 //!
-//! Every event carries its `lsn`, which is also the SSE `id:` field. A client
-//! that reconnects with `Last-Event-ID` resumes from the event after that one,
-//! so a dropped connection costs nothing. `?from_lsn=` is the explicit form of
-//! the same thing.
+//! Lifecycle and lag frames carry opaque exact-space journal cursors as SSE
+//! IDs. Reconnect with `Last-Event-ID` or set `from_cursor` for an initial replay.
 
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EdgeEventPayload, EdgeKindWire, EventType, GraphEventPayload, StageKind, StageOutcome,
-    StagePayload, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
+    EdgeEventPayload, EdgeKindWire, EventType, GraphEventPayload, LaggedEvent, LifecycleEvent,
+    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, StageKind,
+    StageOutcome, StagePayload, SubscribeRequest, SubscriptionCursor, SubscriptionEvent,
+    SubscriptionFilter,
 };
 use serde::{Deserialize, Serialize};
 
 use super::graph::edge_kind_str;
 use super::memory::MemoryKindDto;
-use super::{mem_id_decimal, parse_memory_id, uuid_string};
+use super::{mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default inflight budget when the caller does not say. Bounds how far ahead
 /// Brain may run of a slow reader.
@@ -46,11 +46,9 @@ pub struct SubscribeQuery {
     /// Replay history before following the live feed.
     #[serde(default)]
     pub include_history: bool,
-    /// Resume after this LSN. `Last-Event-ID` sets the same thing on an SSE
-    /// reconnect, and takes precedence when both are present — the browser
-    /// sends it automatically and it is the more specific statement.
+    /// Resume after this journal cursor. `Last-Event-ID` takes precedence.
     #[serde(default)]
-    pub from_lsn: Option<u64>,
+    pub from_cursor: Option<String>,
     /// How far ahead of a slow reader Brain may run.
     #[serde(default)]
     pub max_inflight: Option<u32>,
@@ -63,11 +61,11 @@ impl SubscribeQuery {
     /// the client sent one.
     ///
     /// # Errors
-    /// A filter list contains an item that is not a number of the right kind.
+    /// A filter or the selected cursor is invalid.
     pub fn to_request(
         &self,
         space_id: [u8; 16],
-        resume_from: Option<u64>,
+        resume_from: Option<&str>,
     ) -> Result<SubscribeRequest, String> {
         let sessions = csv(self.sessions.as_ref(), |s| {
             s.parse::<u64>()
@@ -94,19 +92,41 @@ impl SubscribeQuery {
                 memory_ids,
             },
             include_history: self.include_history,
-            // `Last-Event-ID` wins: the browser resends it on an automatic
-            // reconnect, where the original `?from_lsn=` is still in the URL
-            // and would rewind the feed to where it started.
-            from_lsn: resume_from.or(self.from_lsn),
+            from_cursor: resume_from
+                .or(self.from_cursor.as_deref())
+                .map(parse_cursor)
+                .transpose()?,
             max_inflight: self.max_inflight.unwrap_or(DEFAULT_MAX_INFLIGHT),
             act_as: None,
         })
     }
 }
 
+fn parse_cursor(value: &str) -> Result<SubscriptionCursor, String> {
+    const INVALID: &str = "invalid subscription cursor";
+    let (generation, position) = value.split_once(':').ok_or(INVALID)?;
+    if generation.len() != 36 || !generation.is_ascii() || position.len() > 20 {
+        return Err(INVALID.into());
+    }
+    let cursor = SubscriptionCursor {
+        generation: parse_uuid(generation).map_err(|_| INVALID)?,
+        position: position.parse().map_err(|_| INVALID)?,
+    };
+    if format_cursor(cursor) != value {
+        return Err(INVALID.into());
+    }
+    Ok(cursor)
+}
+
+pub fn format_cursor(cursor: SubscriptionCursor) -> String {
+    format!("{}:{}", uuid_string(&cursor.generation), cursor.position)
+}
+
 /// The snake_case label for a wire event type.
 fn event_type_str(t: EventType) -> &'static str {
     match t {
+        EventType::Lifecycle => "lifecycle",
+        EventType::Lagged => "lagged",
         EventType::Encoded => "encoded",
         EventType::Forgotten => "forgotten",
         EventType::Reclaimed => "reclaimed",
@@ -489,7 +509,7 @@ pub struct SubscriptionEventDto {
     pub kind: MemoryKindDto,
     pub salience: f32,
     pub timestamp_unix_nanos: u64,
-    /// The feed position. Also the SSE `id:`, so `Last-Event-ID` resumes here.
+    /// WAL position of the business event.
     pub lsn: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<GraphEventDto>,
@@ -523,16 +543,124 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
     }
 }
 
-/// The terminal event, sent once when the feed closes.
-///
-/// A plain SSE close tells a client the connection ended but not where the
-/// feed got to; `final_lsn` is what `UNSUBSCRIBE` reports, and handing it over
-/// is what lets the next connection resume exactly rather than guess.
+#[derive(Debug, Serialize)]
+pub struct LifecycleEventDto {
+    pub position: String,
+    pub write_lsn: String,
+    pub member: u32,
+    pub attempt: String,
+    pub state: LifecycleStateDto,
+}
+
+impl From<LifecycleEvent> for LifecycleEventDto {
+    fn from(event: LifecycleEvent) -> Self {
+        Self {
+            position: event.cursor.position.to_string(),
+            write_lsn: event.write_lsn.to_string(),
+            member: event.member,
+            attempt: event.attempt.to_string(),
+            state: event.state.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LifecycleStateDto {
+    Accepted,
+    RepairStarted,
+    Queued {
+        obligation: LifecycleObligationDto,
+    },
+    Started {
+        obligation: LifecycleObligationDto,
+    },
+    Retrying {
+        obligation: LifecycleObligationDto,
+    },
+    Completed {
+        obligation: LifecycleObligationDto,
+        count: String,
+    },
+    Replaced {
+        obligation: LifecycleObligationDto,
+        replacement: LifecycleObligationDto,
+    },
+    Failed {
+        stage: LifecycleStage,
+        cause: LifecycleFailureCause,
+    },
+    Settled,
+}
+
+impl From<LifecycleState> for LifecycleStateDto {
+    fn from(state: LifecycleState) -> Self {
+        match state {
+            LifecycleState::Accepted => Self::Accepted,
+            LifecycleState::RepairStarted => Self::RepairStarted,
+            LifecycleState::Queued { obligation } => Self::Queued {
+                obligation: obligation.into(),
+            },
+            LifecycleState::Started { obligation } => Self::Started {
+                obligation: obligation.into(),
+            },
+            LifecycleState::Retrying { obligation } => Self::Retrying {
+                obligation: obligation.into(),
+            },
+            LifecycleState::Completed { obligation, count } => Self::Completed {
+                obligation: obligation.into(),
+                count: count.to_string(),
+            },
+            LifecycleState::Replaced {
+                obligation,
+                replacement,
+            } => Self::Replaced {
+                obligation: obligation.into(),
+                replacement: replacement.into(),
+            },
+            LifecycleState::Failed { stage, cause } => Self::Failed { stage, cause },
+            LifecycleState::Settled => Self::Settled,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LifecycleObligationDto {
+    pub stage: LifecycleStage,
+    pub item: String,
+    pub token: String,
+}
+
+impl From<LifecycleObligation> for LifecycleObligationDto {
+    fn from(obligation: LifecycleObligation) -> Self {
+        Self {
+            stage: obligation.stage,
+            item: uuid_string(&obligation.item),
+            token: obligation.token.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LaggedEventDto {
+    pub first_missed: String,
+    pub last_missed: String,
+}
+
+impl From<LaggedEvent> for LaggedEventDto {
+    fn from(event: LaggedEvent) -> Self {
+        Self {
+            first_missed: event.first_missed.to_string(),
+            last_missed: event.last_missed.to_string(),
+        }
+    }
+}
+
+/// The last journal cursor forwarded before the stream closed.
 #[derive(Debug, Serialize)]
 pub struct SubscriptionClosedDto {
-    pub final_lsn: u64,
-    /// Why the feed ended: `unsubscribed`, `ended` (Brain closed it) or
-    /// `error`.
+    pub final_cursor: Option<String>,
+    /// Why the feed ended: `unsubscribed`, `ended` or `error`.
     pub reason: &'static str,
 }
 
@@ -588,24 +716,29 @@ mod subscribe_tests {
     }
 
     #[test]
-    fn last_event_id_wins_over_the_from_lsn_still_in_the_url() {
+    fn last_event_id_wins_over_the_from_cursor_still_in_the_url() {
+        let initial = SubscriptionCursor {
+            generation: [7u8; 16],
+            position: 10,
+        };
+        let resumed = SubscriptionCursor {
+            position: 99,
+            ..initial
+        };
         let q = SubscribeQuery {
-            from_lsn: Some(10),
+            from_cursor: Some(format_cursor(initial)),
             ..query()
         };
-        // A browser resends `Last-Event-ID` on an automatic reconnect while
-        // the original `?from_lsn=` is still in the URL; honouring the URL
-        // would rewind the feed to where it started.
         assert_eq!(
-            q.to_request([7u8; 16], Some(99)).unwrap().from_lsn,
-            Some(99)
+            q.to_request([7u8; 16], Some(&format_cursor(resumed)))
+                .unwrap()
+                .from_cursor,
+            Some(resumed)
         );
-
-        let q = SubscribeQuery {
-            from_lsn: Some(10),
-            ..query()
-        };
-        assert_eq!(q.to_request([7u8; 16], None).unwrap().from_lsn, Some(10));
+        assert_eq!(
+            q.to_request([7u8; 16], None).unwrap().from_cursor,
+            Some(initial)
+        );
     }
 
     #[test]
@@ -655,6 +788,7 @@ mod subscribe_tests {
             stage_kind: None,
             stage_outcome: None,
             stage_payload: None,
+            journal: None,
         }
     }
 
@@ -780,13 +914,16 @@ mod subscribe_tests {
     #[test]
     fn the_terminal_event_hands_back_where_the_feed_stopped() {
         let json = serde_json::to_value(SubscriptionClosedDto {
-            final_lsn: 99,
+            final_cursor: Some("07070707-0707-0707-0707-070707070707:99".into()),
             reason: "unsubscribed",
         })
         .unwrap();
         // This is what makes the next connection resume exactly rather than
         // guess, since unsubscribe is a client disconnect.
-        assert_eq!(json["final_lsn"], 99);
+        assert_eq!(
+            json["final_cursor"],
+            "07070707-0707-0707-0707-070707070707:99"
+        );
         assert_eq!(json["reason"], "unsubscribed");
     }
 }

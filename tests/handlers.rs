@@ -172,6 +172,7 @@ fn sample_relation_view() -> RelationView {
 
 fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
     MemoryResult {
+        speaker: None,
         memory_id: u128::from(tag),
         text: text.into(),
         similarity_score: 0.9,
@@ -185,6 +186,14 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         edges: None,
         contributing_retrievers: vec![],
         matched_statements: vec![],
+        exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            memory_id: u128::from(tag),
+            text: text.into(),
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1,
+            speaker: None,
+            matched: true,
+        }],
         fused_score: 0.7,
         rerank_score: None,
         salience_initial: 0.5,
@@ -485,6 +494,13 @@ struct Script {
     /// Whether this Brain already holds the caller's space: the first
     /// SPACE_CREATE creates it, every later one is an idempotent replay.
     provisioned: Arc<AtomicBool>,
+    subscription: Option<SettlementFeed>,
+}
+
+#[derive(Clone, Copy)]
+enum SettlementFeed {
+    Finite,
+    Idle,
 }
 
 impl Script {
@@ -531,6 +547,24 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
         }
         if let Some(payload) = script.refusal.as_ref() {
             send_refusal(&mut sock, &f, payload).await;
+        } else if let Some(feed) = script.subscription.filter(|_| {
+            f.opcode == Opcode::SubscribeReq.as_u16() || f.opcode == Opcode::UnsubscribeReq.as_u16()
+        }) {
+            reply_to_settlement_feed(&mut sock, &f, feed).await;
+        } else if f.opcode == Opcode::SpaceStatusReq.as_u16() {
+            let payload = answered_payload(
+                f.opcode,
+                f.stream_id,
+                ReceiptOutcome::Ok,
+                &to_cbor_bytes(&settlement_snapshot()),
+            );
+            let reply = Frame::new(
+                Opcode::SpaceStatusResp.as_u16(),
+                FLAG_EOS,
+                f.stream_id,
+                payload,
+            );
+            write_frame(&mut sock, &reply).await.expect("write status");
         } else if f.opcode == Opcode::SpaceCreateReq.as_u16() {
             let created = !script.provisioned.swap(true, Ordering::SeqCst);
             send_frame(
@@ -571,6 +605,7 @@ async fn answer_credential_put(sock: &mut TcpStream, f: &Frame, sid: u32) {
 
 fn statement_recall_hit() -> MemoryResult {
     MemoryResult {
+        speaker: Some("Ada".into()),
         similarity_score: 0.0,
         fused_score: 0.0635,
         rerank_score: Some(4.25),
@@ -587,6 +622,14 @@ fn statement_recall_hit() -> MemoryResult {
                 event_at_unix_nanos: None,
             },
         ],
+        exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            memory_id: 170,
+            text: "first hit".into(),
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1,
+            speaker: Some("Ada".into()),
+            matched: true,
+        }],
         ..sample_memory_result(0xAA, "first hit")
     }
 }
@@ -654,6 +697,7 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 memories: vec![
                     statement_recall_hit(),
                     MemoryResult {
+                        speaker: None,
                         similarity_score: 0.977,
                         fused_score: 0.0312,
                         rerank_score: None,
@@ -2018,6 +2062,7 @@ async fn recall_omitted_max_results_sends_the_builder_default() {
     let (status, sent) = recall_sent(r#"{"query":"dark mode"}"#).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sent.len(), 1, "exactly one recall reached Brain");
+    assert!(sent[0].include_graph);
     assert_eq!(
         sent[0].max_results, 10,
         "an omitted bound travels as the builder's default, never as 0",
@@ -2693,9 +2738,7 @@ async fn encode_with_headers(
     (status, json, seen)
 }
 
-/// The header the tenant's application sets is the one Brain seals the row
-/// under. Without it no per-subject key is minted and the end user cannot be
-/// erased.
+/// Delegated memory creation forwards the validated subject to Brain.
 #[tokio::test]
 async fn the_subject_header_reaches_brain() {
     let (status, _body, seen) = encode_with_headers(
@@ -2712,19 +2755,45 @@ async fn the_subject_header_reaches_brain() {
     assert_eq!(act_as.space, "support-bot", "the space comes from the key");
 }
 
-/// No header is the behaviour that was there before this existed: the write
-/// succeeds and claims no subject.
 #[tokio::test]
-async fn no_subject_header_writes_exactly_as_before() {
+async fn delegated_encode_requires_subject_before_forwarding() {
     let (status, body, seen) = encode_with_headers(r#"{"text":"a memory"}"#, &[]).await;
 
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["status"], 400);
+    assert_eq!(body["code"], "scope.subject_required");
+    assert!(body["detail"].as_str().unwrap().contains("X-Brain-Subject"));
+    assert!(seen.is_empty(), "a refused write must not reach Brain");
+}
+
+#[tokio::test]
+async fn delegated_recall_accepts_missing_subject() {
+    let (status, seen) = recall_sent(r#"{"query":"a memory"}"#).await;
+
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["memory_id"], "12345");
-    let act_as = seen.first().expect("one encode").act_as.clone();
-    assert!(
-        act_as.expect("the delegated identity").subject.is_empty(),
-        "an absent header claims no subject"
-    );
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].act_as.as_ref().unwrap().subject, "");
+}
+
+#[tokio::test]
+async fn bearer_encode_without_subject_keeps_connection_identity() {
+    let (brain_addr, log) = spawn_logging_mock().await;
+    let state = EdgeState::new(config(brain_addr));
+    let reply = brain_edge::app::router(state)
+        .oneshot(
+            Request::post("/v1/memories")
+                .header("authorization", "Bearer tenant-key")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"text":"a memory"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    let seen = log.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].act_as.is_none());
 }
 
 /// A subject named in the request body is not a subject. The resolver's
@@ -3820,6 +3889,7 @@ async fn passthrough_idempotency_key_forwarded() {
                 Request::post("/v1/memories")
                     .header("content-type", "application/json")
                     .header("idempotency-key", "caller-key")
+                    .header("x-brain-subject", "end-user-42")
                     .body(Body::from(ENCODE_BODY))
                     .unwrap(),
             )
@@ -3851,7 +3921,10 @@ async fn passthrough_idempotency_key_invalid() {
             Script::default(),
             "/v1/memories",
             ENCODE_BODY,
-            &[("idempotency-key", &value)],
+            &[
+                ("idempotency-key", &value),
+                ("x-brain-subject", "end-user-42"),
+            ],
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -3961,6 +4034,23 @@ async fn passthrough_malformed_traceparent() {
 }
 
 #[tokio::test]
+async fn passthrough_encode_preserves_optional_speaker() {
+    for (body, expected) in [
+        (r#"{"text":"remember this","speaker":"Ada"}"#, Some("Ada")),
+        (r#"{"text":"remember this"}"#, None),
+    ] {
+        let (status, _, requests) =
+            encode_with_headers(body, &[("x-brain-subject", "end-user-42")]).await;
+        assert_eq!(status, StatusCode::OK);
+        let [request] = requests.as_slice() else {
+            panic!("expected one ENCODE");
+        };
+        assert_eq!(request.speaker.as_deref(), expected);
+        assert_eq!(request.text, "remember this");
+    }
+}
+
+#[tokio::test]
 async fn passthrough_encode_keeps_every_field() {
     let (status, mut body) = send(
         mock_state().await,
@@ -4013,6 +4103,18 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["cumulative_count"], 2);
     assert_eq!(body["estimated_remaining"], 0);
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
+    assert_eq!(
+        body["trace"]["occurrence"],
+        json!({"seeds": 2, "admissions": 1, "visited": 9, "cap": "peers"})
+    );
+    assert_eq!(
+        body["trace"]["diagnostics"]["graph_seed_ids"],
+        json!(["170"])
+    );
+    assert_eq!(
+        body["trace"]["diagnostics"]["scores"][0]["rank_after_diversity"],
+        1
+    );
     assert_eq!(body["trace"]["resolution"]["outcome"], "not_declared");
     assert_eq!(body["trace"]["embed"]["query_hedge_fired"], false);
     assert_eq!(body["trace"]["embed"]["query_hedge_won"], false);
@@ -4022,7 +4124,7 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(
         body["memories"][0],
         json!({
-            "memory_id": "170", "text": "first hit", "similarity_score": 0.0,
+            "memory_id": "170", "text": "first hit", "speaker": "Ada", "similarity_score": 0.0,
             "confidence": 0.8, "salience": 0.5, "kind": "semantic",
             "space_id": null, "session_id": 0,
             "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
@@ -4031,16 +4133,43 @@ async fn passthrough_recall_keeps_every_field() {
                 {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64},
                 {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null}
             ],
+            "exchange": [{
+                "memory_id": "170", "text": "first hit", "occurred_at_unix_nanos": null,
+                "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
+            }],
             "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
             "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
             "occurred_at_unix_nanos": null, "edges_out_count": 0, "edges_in_count": 0
         })
     );
     assert_eq!(body["memories"][1]["matched_statements"], json!([]));
+    assert_eq!(body["memories"][1]["speaker"], json!(null));
+}
+
+#[tokio::test]
+async fn recall_text_opt_out_keeps_exchange_identity() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","include_text":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("trace").is_none());
+    assert_eq!(
+        body["memories"][0]["exchange"],
+        json!([{
+            "memory_id": "170", "text": null, "occurred_at_unix_nanos": null,
+            "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
+        }])
+    );
 }
 
 fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
     serde_json::from_value(json!({
+        "occurrence": {"seeds": 2, "admissions": 1, "visited": 9, "cap": "peers"},
+        "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1},
         "retrievers": [], "space_reads": [],
         "filter_chain": {
             "before": 2, "after_type": 2, "after_temporal": 2, "after_confidence": 2,
@@ -4051,7 +4180,7 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
         },
         "rerank": null, "total_latency_ms": 1.5, "fusion": null,
         "assembly": {
-            "graph_only_demoted": [], "statement_sourced": [],
+            "graph_only": [], "statement_sourced": [],
             "projector_dropped": [], "order_into_resolution": []
         },
         "resolution": {
@@ -4079,4 +4208,503 @@ fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
         },
         total_latency_us: 22,
     }
+}
+
+const SETTLEMENT_FIELDS: [(&str, u64); 11] = [
+    ("accepted_write_lsn", u64::MAX),
+    ("settled_through_lsn", 9_007_199_254_740_993),
+    ("extraction_pending", 1),
+    ("entity_resolution_pending", 2),
+    ("statement_indexing_pending", 3),
+    ("lexical_publication_pending", 4),
+    ("statement_vectors_queued", 5),
+    ("statement_vectors_in_flight", 6),
+    ("auto_edges_pending", 7),
+    ("temporal_edges_pending", 8),
+    ("failed_writes", 0),
+];
+
+fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
+    brain_db_sdk::wire::types::SpaceStatusResponse {
+        accepted_write_lsn: u64::MAX,
+        settled_through_lsn: JOURNAL_START,
+        settled: false,
+        extraction_pending: 1,
+        entity_resolution_pending: 2,
+        statement_indexing_pending: 3,
+        lexical_publication_pending: 4,
+        statement_vectors_queued: 5,
+        statement_vectors_in_flight: 6,
+        auto_edges_pending: 7,
+        temporal_edges_pending: 8,
+        failed_writes: 0,
+        first_failure: None,
+        latest_failure: None,
+    }
+}
+
+#[tokio::test]
+async fn settlement_status_http_uses_the_addressed_actor() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, _) = send(state.clone(), "GET", "/v1/spaces/other/status", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        script.opcodes().is_empty(),
+        "foreign selector reached Brain"
+    );
+
+    let response = brain_edge::app::router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/v1/spaces/notes/status")
+                .body(Body::empty())
+                .expect("status request"),
+        )
+        .await
+        .expect("router response");
+    let (parts, body) = response.into_parts();
+    let headers = parts.headers;
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .expect("status body");
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("status JSON");
+    assert_eq!(parts.status, StatusCode::OK, "{json}");
+    assert_eq!(json["settled"], false);
+    for (field, expected) in SETTLEMENT_FIELDS {
+        assert_eq!(json[field], expected.to_string(), "{field}");
+    }
+    for field in ["first_failure", "latest_failure"] {
+        assert_eq!(json.get(field), Some(&serde_json::Value::Null), "{field}");
+    }
+    assert_eq!(json["receipt"]["op"], "space_status");
+    assert_eq!(
+        json["receipt"]["server_request_id"],
+        headers["brain-server-request-id"]
+            .to_str()
+            .expect("request ID")
+    );
+
+    assert_eq!(script.opcodes(), [Opcode::SpaceStatusReq.as_u16()]);
+    let frame = &script.frames()[0];
+    let request: brain_db_sdk::wire::types::SpaceStatusRequest =
+        from_cbor_bytes(request_body(frame)).expect("status request");
+    let actor = request.act_as.expect("delegated actor");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, NAMED_KEY_SPACE);
+    assert_eq!(actor.subject, "");
+    assert_eq!(actor.grant, 0);
+}
+
+fn recall_denied() -> ErrorResponse {
+    ErrorResponse {
+        code: ErrorCodeWire::PermissionDenied,
+        category: ErrorCategoryWire::Authorization,
+        message: "RECALL is required for this space".into(),
+        details: None,
+        retry_after_ms: None,
+    }
+}
+
+#[tokio::test]
+async fn settlement_status_http_maps_missing_space_and_recall_refusal() {
+    let path = "/v1/spaces/notes/status";
+    for (refusal, expected, problem_code, engine_code) in [
+        (
+            invalid_argument(SPACE_NOT_FOUND),
+            StatusCode::BAD_REQUEST,
+            "request.invalid",
+            "invalid_argument",
+        ),
+        (
+            recall_denied(),
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+            "permission_denied",
+        ),
+    ] {
+        let (addr, script) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+        let (status, json) = send(state, "GET", path, None).await;
+        assert_eq!(status, expected, "{json}");
+        assert_eq!(json["code"], problem_code);
+        assert_eq!(json["engine_code"], engine_code);
+        assert_eq!(json["detail"], refusal.message);
+        assert_eq!(script.opcodes(), [Opcode::SpaceStatusReq.as_u16()]);
+    }
+}
+
+#[tokio::test]
+async fn settlement_subscribe_http_refuses_invalid_resume_header_before_opening() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&recall_denied())).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let request = Request::builder()
+        .uri(format!("/v1/subscribe?from_cursor={CURSOR_GENERATION}:1"))
+        .header("last-event-id", "invalid cursor")
+        .body(Body::empty())
+        .expect("subscribe request");
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        brain_edge::app::router(state).oneshot(request),
+    )
+    .await
+    .expect("subscribe refusal deadline")
+    .expect("router response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    assert!(script.opcodes().is_empty(), "invalid cursor reached Brain");
+}
+
+#[tokio::test]
+async fn settlement_subscribe_http_maps_recall_refusal_before_opening() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&recall_denied())).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, headers, json) = send_with_headers(state, "GET", "/v1/subscribe", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(json["engine_code"], "permission_denied");
+    assert_eq!(script.opcodes(), [Opcode::SubscribeReq.as_u16()]);
+}
+
+const JOURNAL_GENERATION: [u8; 16] = [0x11; 16];
+const CURSOR_GENERATION: &str = "11111111-1111-1111-1111-111111111111";
+const JOURNAL_START: u64 = 9_007_199_254_740_993;
+
+fn journal_cursor(position: u64) -> brain_db_sdk::wire::types::SubscriptionCursor {
+    brain_db_sdk::wire::types::SubscriptionCursor {
+        generation: JOURNAL_GENERATION,
+        position,
+    }
+}
+
+async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: SettlementFeed) {
+    use brain_db_sdk::wire::types::{
+        EventType, LaggedEvent, LifecycleEvent, LifecycleState, SubscriptionEvent,
+        SubscriptionJournalEvent, UnsubscribeRequest, UnsubscribeResponse,
+    };
+
+    if request.opcode == Opcode::UnsubscribeReq.as_u16() {
+        let unsubscribe: UnsubscribeRequest =
+            from_cbor_bytes(request_body(request)).expect("unsubscribe request");
+        let body = UnsubscribeResponse {
+            target_stream_id: unsubscribe.target_stream_id,
+            final_cursor: Some(journal_cursor(JOURNAL_START + 5)),
+        };
+        let payload = answered_payload(
+            request.opcode,
+            request.stream_id,
+            ReceiptOutcome::Ok,
+            &to_cbor_bytes(&body),
+        );
+        let response = Frame::new(
+            Opcode::UnsubscribeResp.as_u16(),
+            FLAG_EOS,
+            request.stream_id,
+            payload,
+        );
+        write_frame(sock, &response)
+            .await
+            .expect("unsubscribe reply");
+        return;
+    }
+
+    let push = Opcode::SubscribeEvent.as_u16();
+    let opening = answered_payload(request.opcode, request.stream_id, ReceiptOutcome::Ok, &[]);
+    write_frame(sock, &Frame::new(push, 0, request.stream_id, opening))
+        .await
+        .expect("subscription opening");
+    if matches!(feed, SettlementFeed::Idle) {
+        return;
+    }
+
+    let lifecycle = |position, state| {
+        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+            cursor: journal_cursor(position),
+            write_lsn: u64::MAX,
+            member: 2,
+            attempt: JOURNAL_START,
+            state,
+        })
+    };
+    for (event_type, journal, flags) in [
+        (
+            EventType::Lifecycle,
+            lifecycle(JOURNAL_START + 1, LifecycleState::Accepted),
+            0,
+        ),
+        (
+            EventType::Lagged,
+            SubscriptionJournalEvent::Lagged(LaggedEvent {
+                cursor: journal_cursor(JOURNAL_START + 3),
+                first_missed: JOURNAL_START + 2,
+                last_missed: JOURNAL_START + 3,
+            }),
+            0,
+        ),
+        (
+            EventType::Lifecycle,
+            lifecycle(JOURNAL_START + 4, LifecycleState::Settled),
+            FLAG_EOS,
+        ),
+    ] {
+        let event = SubscriptionEvent {
+            event_type,
+            memory_id: 0,
+            session_id: 0,
+            text: String::new(),
+            kind: MemoryKindWire::Episodic,
+            salience: 0.0,
+            timestamp_unix_nanos: 0,
+            lsn: 0,
+            graph_payload: None,
+            edge_payload: None,
+            stage_kind: None,
+            stage_outcome: None,
+            stage_payload: None,
+            journal: Some(Box::new(journal)),
+        };
+        write_frame(
+            sock,
+            &Frame::new(push, flags, request.stream_id, to_cbor_bytes(&event)),
+        )
+        .await
+        .expect("subscription event");
+    }
+}
+
+async fn next_settlement_sse(
+    body: &mut Body,
+) -> Option<(String, Option<String>, serde_json::Value)> {
+    use http_body_util::BodyExt as _;
+
+    while let Some(frame) = body.frame().await {
+        let data = frame
+            .expect("SSE body frame")
+            .into_data()
+            .expect("SSE data");
+        let text = std::str::from_utf8(&data).expect("UTF-8 SSE data");
+        if text.starts_with(':') {
+            continue;
+        }
+        let field = |prefix| text.lines().find_map(|line| line.strip_prefix(prefix));
+        return Some((
+            field("event: ").unwrap_or("message").into(),
+            field("id: ").map(str::to_owned),
+            serde_json::from_str(field("data: ").expect("SSE payload")).expect("SSE JSON"),
+        ));
+    }
+    None
+}
+
+async fn open_settlement_feed(feed: SettlementFeed) -> (Body, Script) {
+    let (addr, script) = spawn_scripted_mock(Script {
+        subscription: Some(feed),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let request = Request::builder()
+        .uri(format!(
+            "/v1/subscribe?from_cursor={CURSOR_GENERATION}:1&max_inflight=1"
+        ))
+        .header(
+            "last-event-id",
+            format!("{CURSOR_GENERATION}:{JOURNAL_START}"),
+        )
+        .body(Body::empty())
+        .expect("subscription request");
+    let response = brain_edge::app::router(state)
+        .oneshot(request)
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+
+    let frames = script.frames();
+    let subscribe: brain_db_sdk::wire::types::SubscribeRequest =
+        from_cbor_bytes(request_body(&frames[0])).expect("native subscribe request");
+    assert_eq!(subscribe.from_cursor, Some(journal_cursor(JOURNAL_START)));
+    assert_eq!(subscribe.max_inflight, 1);
+    assert_eq!(
+        subscribe.filter.spaces,
+        Some(vec![brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE)])
+    );
+    let actor = subscribe.act_as.expect("delegated actor");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, NAMED_KEY_SPACE);
+    (response.into_body(), script)
+}
+
+fn assert_managed_unsubscribe(script: &Script) {
+    use brain_db_sdk::wire::types::UnsubscribeRequest;
+
+    assert_eq!(
+        script.opcodes(),
+        [
+            Opcode::SubscribeReq.as_u16(),
+            Opcode::UnsubscribeReq.as_u16()
+        ]
+    );
+    let frames = script.frames();
+    let unsubscribe: UnsubscribeRequest =
+        from_cbor_bytes(request_body(&frames[1])).expect("native unsubscribe request");
+    assert_eq!(unsubscribe.target_stream_id, frames[0].stream_id);
+    assert_ne!(frames[1].stream_id, frames[0].stream_id);
+}
+
+#[tokio::test]
+async fn settlement_subscribe_http_projects_finite_lifecycle_lag_and_close() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut body, script) = open_settlement_feed(SettlementFeed::Finite).await;
+        let (name, id, data) = next_settlement_sse(&mut body)
+            .await
+            .expect("opening receipt");
+        assert_eq!(name, "receipt");
+        assert_eq!(id, None);
+        assert_eq!(data["receipt"]["op"], "subscribe");
+
+        for (position, name, data) in [
+            (
+                JOURNAL_START + 1,
+                "lifecycle",
+                json!({
+                    "position": (JOURNAL_START + 1).to_string(),
+                    "write_lsn": u64::MAX.to_string(), "member": 2,
+                    "attempt": JOURNAL_START.to_string(), "state": {"state": "accepted"}
+                }),
+            ),
+            (
+                JOURNAL_START + 3,
+                "lagged",
+                json!({
+                    "first_missed": (JOURNAL_START + 2).to_string(),
+                    "last_missed": (JOURNAL_START + 3).to_string()
+                }),
+            ),
+            (
+                JOURNAL_START + 4,
+                "lifecycle",
+                json!({
+                    "position": (JOURNAL_START + 4).to_string(),
+                    "write_lsn": u64::MAX.to_string(), "member": 2,
+                    "attempt": JOURNAL_START.to_string(), "state": {"state": "settled"}
+                }),
+            ),
+        ] {
+            let id = format!("{CURSOR_GENERATION}:{position}");
+            assert_eq!(
+                next_settlement_sse(&mut body).await,
+                Some((name.into(), Some(id), data))
+            );
+        }
+        let (name, id, data) = next_settlement_sse(&mut body).await.expect("close frame");
+        assert_eq!(name, "closed");
+        assert_eq!(id, None);
+        assert_eq!(
+            data,
+            json!({
+                "final_cursor": format!("{CURSOR_GENERATION}:{}", JOURNAL_START + 4),
+                "reason": "ended"
+            })
+        );
+        assert_eq!(next_settlement_sse(&mut body).await, None);
+        assert_managed_unsubscribe(&script);
+    })
+    .await
+    .expect("finite subscription deadline");
+}
+
+#[tokio::test]
+async fn settlement_subscribe_http_disconnect_cleans_up_idle_feed() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut body, script) = open_settlement_feed(SettlementFeed::Idle).await;
+        assert_eq!(
+            next_settlement_sse(&mut body).await.expect("receipt").0,
+            "receipt"
+        );
+        assert_eq!(script.opcodes(), [Opcode::SubscribeReq.as_u16()]);
+        drop(body);
+        while script.opcodes().len() == 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_managed_unsubscribe(&script);
+    })
+    .await
+    .expect("idle disconnect cleanup deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated local Brain space and a concurrent writer"]
+async fn settlement_subscribe_http_live() {
+    let addr: std::net::SocketAddr = std::env::var("SETTLEMENT_TEST_BRAIN_ADDR")
+        .expect("local native Brain address")
+        .parse()
+        .expect("native socket address");
+    assert!(addr.ip().is_loopback(), "live Brain must be on loopback");
+    let key = std::env::var("SETTLEMENT_TEST_RECALL_KEY").expect("isolated space recall key");
+    let auth = axum::http::HeaderValue::from_str(&format!("Bearer {key}"))
+        .unwrap_or_else(|_| panic!("invalid recall key header"));
+    let request = Request::builder()
+        .uri("/v1/subscribe")
+        .header("authorization", auth)
+        .body(Body::empty())
+        .expect("live subscribe request");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let response = brain_edge::app::router(EdgeState::new(config(addr)))
+            .oneshot(request)
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+
+        let mut body = response.into_body();
+        assert_eq!(
+            next_settlement_sse(&mut body)
+                .await
+                .expect("live receipt")
+                .0,
+            "receipt"
+        );
+        println!("settlement subscription ready");
+        let mut accepted = std::collections::HashSet::new();
+        let mut previous = None;
+        loop {
+            let (name, id, data) = next_settlement_sse(&mut body).await.expect("live event");
+            match name.as_str() {
+                "lifecycle" => {
+                    let position: u64 = data["position"]
+                        .as_str()
+                        .expect("position")
+                        .parse()
+                        .expect("decimal position");
+                    assert!(previous.is_none_or(|previous| previous < position));
+                    previous = Some(position);
+                    let id = id.expect("journal event id");
+                    assert_eq!(
+                        id.split_once(':').expect("generation and position").1,
+                        position.to_string()
+                    );
+
+                    let write_lsn = data["write_lsn"].as_str().expect("write LSN");
+                    match data["state"]["state"].as_str().expect("lifecycle state") {
+                        "accepted" => assert!(accepted.insert(write_lsn.to_owned())),
+                        "settled" if accepted.contains(write_lsn) => break,
+                        "failed" if accepted.contains(write_lsn) => {
+                            panic!("write {write_lsn} failed to settle")
+                        }
+                        _ => {}
+                    }
+                }
+                "closed" | "lagged" => {
+                    panic!("live subscription returned {name} before settlement")
+                }
+                _ => panic!("unexpected live subscription event {name}"),
+            }
+        }
+    })
+    .await
+    .expect("live subscription deadline");
 }

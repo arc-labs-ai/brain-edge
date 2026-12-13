@@ -33,11 +33,15 @@ pub async fn encode(
     ApiJson(body): ApiJson<EncodeBody>,
 ) -> Result<ReceiptJson<EncodeResponseDto>, ApiError> {
     let ident = state.resolve(&headers).await?;
+    ident.require_encode_subject()?;
     let client = state.client_for(&ident.credential).await?;
 
     let mut builder = EncodeBuilder::new(body.text)
         .wait(body.wait.into())
         .allow_duplicates(body.allow_duplicates);
+    if let Some(speaker) = body.speaker {
+        builder = builder.speaker(speaker);
+    }
     if let Some(sess) = body.session {
         builder = builder.session(sess);
     }
@@ -66,7 +70,7 @@ pub async fn recall(
 
     let mut builder = RecallBuilder::new(body.query)
         .include_edges(body.include_edges)
-        .include_graph(body.include_graph.unwrap_or(false))
+        .include_graph(body.include_graph.unwrap_or(true))
         .include_text(body.include_text.unwrap_or(true));
     if let Some(max) = body.max_results {
         builder = builder.max_results(max);
@@ -101,7 +105,11 @@ pub async fn recall(
     if foreign_spaces(&frames, spaces.own_storage_id()) {
         spaces = with_namespace_names(spaces, &client, &ident).await;
     }
-    Ok(metadata.json(RecallResponseDto::from_frames(frames, &spaces)))
+    Ok(metadata.json(RecallResponseDto::from_frames(
+        frames,
+        &spaces,
+        req.include_text,
+    )))
 }
 
 /// `spaces` with the other spaces of the request's namespace named, from one

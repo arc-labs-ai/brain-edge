@@ -84,6 +84,7 @@ ops! {
     CreateSpace => "create_space",
     ListSpaces => "list_spaces",
     SpaceState => "space_state",
+    SpaceStatus => "space_status",
     DeleteSpace => "delete_space",
     // sessions
     CreateSession => "create_session",

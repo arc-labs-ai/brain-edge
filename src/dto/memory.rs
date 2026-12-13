@@ -17,11 +17,11 @@ use brain_db_sdk::wire::types::{
     MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest,
     MemoryListSortWire, MemoryListTimeAxisWire, MemoryResult, RankedItemKindWire,
     RecallCandidateKind, RecallResponseFrame as RecallResponseFrameWire, RecallScopeWire,
-    RecallTrace, RecallTraceAssembly, RecallTraceCoverage, RecallTraceDropReason,
-    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
-    RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
-    ResolvedCell, RetrieverNameWire, ShapeDispositionWire, StageKind, WaitMode, WantWire,
-    WireMemoryId,
+    RecallTrace, RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceFilterChain,
+    RecallTraceProjectorDropCause, RecallTraceReadStrategy, RecallTraceResolutionOutcome,
+    RecallTraceRetrieverStatus, ResolvedCell, RetrieverNameWire, ShapeDispositionWire, StageKind,
+    WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -217,7 +217,7 @@ pub enum ClaimStateDto {
     Unsupported,
     Retracted,
     Voided,
-    Unknown,
+    Unspecified,
 }
 
 impl From<ClaimStateWire> for ClaimStateDto {
@@ -230,7 +230,7 @@ impl From<ClaimStateWire> for ClaimStateDto {
             ClaimStateWire::Unsupported => Self::Unsupported,
             ClaimStateWire::Retracted => Self::Retracted,
             ClaimStateWire::Voided => Self::Voided,
-            ClaimStateWire::Unspecified => Self::Unknown,
+            ClaimStateWire::Unspecified => Self::Unspecified,
         }
     }
 }
@@ -340,6 +340,7 @@ impl From<MemoryListTimeAxisDto> for MemoryListTimeAxisWire {
 /// `POST /v1/memories` body.
 #[derive(Debug, Deserialize)]
 pub struct EncodeBody {
+    pub speaker: Option<String>,
     /// The text to remember.
     pub text: String,
     /// Optional session id.
@@ -434,13 +435,7 @@ pub struct RecallBody {
     /// Fine for debugging one bad answer; not something to leave on.
     #[serde(default)]
     pub include_trace: Option<bool>,
-    /// Ask for each hit's typed-graph enrichment: the entities, statements
-    /// and relations the extractor attached to that memory — what a recalled
-    /// memory is connected to.
-    ///
-    /// Off by default and free when off; the engine walks the graph only when
-    /// the request asks. Costs a handful of point reads per hit, capped by the
-    /// engine at 16 entities, 5 statements and 5 relations per memory.
+    /// Enable one-hop graph scoring. Defaults to true.
     #[serde(default)]
     pub include_graph: Option<bool>,
     #[serde(default)]
@@ -503,6 +498,7 @@ impl RecallBody {
 /// `similarity_score` never decides the order.
 #[derive(Debug, Serialize)]
 pub struct MemoryHit {
+    pub speaker: Option<String>,
     pub memory_id: String,
     pub text: String,
     /// Cosine similarity between the query and this memory from the semantic
@@ -536,6 +532,8 @@ pub struct MemoryHit {
     pub contributing_retrievers: Vec<RetrieverNameDto>,
     /// Extracted statements that helped surface this hit. Empty when none matched.
     pub matched_statements: Vec<MatchedStatementDto>,
+    /// Source turns in session order, with the recalled memory marked.
+    pub exchange: Vec<ExchangeMemberDto>,
     pub salience_initial: f32,
     pub access_count: u32,
     pub lsn: u64,
@@ -544,6 +542,17 @@ pub struct MemoryHit {
     pub occurred_at_unix_nanos: Option<u64>,
     pub edges_out_count: u32,
     pub edges_in_count: u32,
+}
+
+/// One source turn in a recalled exchange.
+#[derive(Debug, Serialize)]
+pub struct ExchangeMemberDto {
+    pub memory_id: String,
+    pub text: Option<String>,
+    pub occurred_at_unix_nanos: Option<u64>,
+    pub created_at_unix_nanos: u64,
+    pub speaker: Option<String>,
+    pub matched: bool,
 }
 
 /// An extracted statement that helped retrieve a memory.
@@ -570,8 +579,9 @@ impl From<MatchedStatement> for MatchedStatementDto {
 impl MemoryHit {
     /// One recalled memory, its space named by `spaces`.
     #[must_use]
-    pub fn new(m: MemoryResult, spaces: &SpaceNames) -> Self {
+    pub fn new(m: MemoryResult, spaces: &SpaceNames, include_text: bool) -> Self {
         Self {
+            speaker: m.speaker,
             space_id: spaces.name(&m.space_id),
             session_id: m.session_id,
             last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
@@ -587,6 +597,18 @@ impl MemoryHit {
                 .matched_statements
                 .into_iter()
                 .map(MatchedStatementDto::from)
+                .collect(),
+            exchange: m
+                .exchange
+                .into_iter()
+                .map(|member| ExchangeMemberDto {
+                    memory_id: member.memory_id.to_string(),
+                    text: include_text.then_some(member.text),
+                    occurred_at_unix_nanos: member.occurred_at_unix_nanos,
+                    created_at_unix_nanos: member.created_at_unix_nanos,
+                    speaker: member.speaker,
+                    matched: member.matched,
+                })
                 .collect(),
             salience_initial: m.salience_initial,
             access_count: m.access_count,
@@ -844,7 +866,11 @@ impl RecallResponseDto {
     /// Flatten the streamed results and carry the final frame's metadata,
     /// naming each space by `spaces`.
     #[must_use]
-    pub fn from_frames(mut frames: Vec<RecallResponseFrameWire>, spaces: &SpaceNames) -> Self {
+    pub fn from_frames(
+        mut frames: Vec<RecallResponseFrameWire>,
+        spaces: &SpaceNames,
+        include_text: bool,
+    ) -> Self {
         let trace = frames
             .iter_mut()
             .rev()
@@ -871,7 +897,7 @@ impl RecallResponseDto {
                 frame
                     .memories
                     .into_iter()
-                    .map(|m| MemoryHit::new(m, spaces)),
+                    .map(|m| MemoryHit::new(m, spaces, include_text)),
             );
             response
                 .claims
@@ -888,7 +914,7 @@ impl RecallResponseDto {
                 frame
                     .memories
                     .into_iter()
-                    .map(|m| MemoryHit::new(m, spaces)),
+                    .map(|m| MemoryHit::new(m, spaces, include_text)),
             );
             response
                 .claims
@@ -1588,11 +1614,68 @@ fn trace_items(items: Vec<RecallTraceDroppedId>) -> Vec<TraceItemDto> {
     items.into_iter().map(TraceItemDto::from).collect()
 }
 
+#[derive(Debug, Serialize)]
+pub struct RecallTraceDiagnosticsDto {
+    pub lexical_terms: Vec<String>,
+    pub scorer_promotions: Vec<RecallTraceScorerPromotionDto>,
+    pub scores: Vec<RecallTraceScoreDto>,
+    pub graph_seed_ids: Vec<String>,
+    pub graph_peer_ids: Vec<String>,
+    pub graph_truncations: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecallTraceScorerPromotionDto {
+    pub scorer: String,
+    pub memory_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecallTraceScoreDto {
+    pub memory_id: String,
+    pub before_weight: f64,
+    pub after_weight: Option<f64>,
+    pub rank_before_diversity: Option<u32>,
+    pub rank_after_diversity: Option<u32>,
+}
+
+impl From<RecallTraceDiagnostics> for RecallTraceDiagnosticsDto {
+    fn from(value: RecallTraceDiagnostics) -> Self {
+        Self {
+            lexical_terms: value.lexical_terms,
+            scorer_promotions: value
+                .scorer_promotions
+                .into_iter()
+                .map(|promotion| RecallTraceScorerPromotionDto {
+                    scorer: promotion.scorer,
+                    memory_ids: memory_ids(promotion.memory_ids),
+                })
+                .collect(),
+            scores: value
+                .scores
+                .into_iter()
+                .map(|score| RecallTraceScoreDto {
+                    memory_id: score.memory_id.to_string(),
+                    before_weight: score.before_weight,
+                    after_weight: score.after_weight,
+                    rank_before_diversity: score.rank_before_diversity,
+                    rank_after_diversity: score.rank_after_diversity,
+                })
+                .collect(),
+            graph_seed_ids: memory_ids(value.graph_seed_ids),
+            graph_peer_ids: memory_ids(value.graph_peer_ids),
+            graph_truncations: value.graph_truncations,
+        }
+    }
+}
+
 /// `trace` on `POST /v1/recall` with `include_trace`: Brain's read pipeline,
 /// lane by lane. Memory ids are decimal strings; other item ids are UUIDs
 /// tagged with their `kind`.
 #[derive(Debug, Serialize)]
 pub struct RecallTraceDto {
+    pub occurrence: RecallTraceOccurrenceDto,
+    pub diagnostics: RecallTraceDiagnosticsDto,
     pub retrievers: Vec<RecallTraceRetrieverDto>,
     pub space_reads: Vec<RecallTraceSpaceReadDto>,
     pub filter_chain: RecallTraceFilterChainDto,
@@ -1604,11 +1687,52 @@ pub struct RecallTraceDto {
     pub embed: RecallTraceEmbedDto,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RecallTraceOccurrenceDto {
+    pub seeds: usize,
+    pub admissions: usize,
+    pub visited: usize,
+    pub cap: Option<RecallTraceOccurrenceCapDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTraceOccurrenceCapDto {
+    RecordSeeds,
+    Peers,
+    Visited,
+    Candidates,
+    Hydration,
+    Deadline,
+}
+
+impl From<brain_db_sdk::wire::types::RecallTraceOccurrenceCap> for RecallTraceOccurrenceCapDto {
+    fn from(cap: brain_db_sdk::wire::types::RecallTraceOccurrenceCap) -> Self {
+        use brain_db_sdk::wire::types::RecallTraceOccurrenceCap;
+
+        match cap {
+            RecallTraceOccurrenceCap::RecordSeeds => Self::RecordSeeds,
+            RecallTraceOccurrenceCap::Peers => Self::Peers,
+            RecallTraceOccurrenceCap::Visited => Self::Visited,
+            RecallTraceOccurrenceCap::Candidates => Self::Candidates,
+            RecallTraceOccurrenceCap::Hydration => Self::Hydration,
+            RecallTraceOccurrenceCap::Deadline => Self::Deadline,
+        }
+    }
+}
+
 impl RecallTraceDto {
     /// The trace, each space read named by `spaces`.
     #[must_use]
     pub fn new(t: RecallTrace, spaces: &SpaceNames) -> Self {
         Self {
+            occurrence: RecallTraceOccurrenceDto {
+                seeds: t.occurrence.seeds,
+                admissions: t.occurrence.admissions,
+                visited: t.occurrence.visited,
+                cap: t.occurrence.cap.map(Into::into),
+            },
+            diagnostics: t.diagnostics.into(),
             retrievers: t
                 .retrievers
                 .into_iter()
@@ -1727,7 +1851,7 @@ impl From<RecallTraceFilterChain> for RecallTraceFilterChainDto {
 impl From<RecallTraceAssembly> for RecallTraceAssemblyDto {
     fn from(a: RecallTraceAssembly) -> Self {
         Self {
-            graph_only_demoted: memory_ids(a.graph_only_demoted),
+            graph_only: memory_ids(a.graph_only),
             statement_sourced: a
                 .statement_sourced
                 .into_iter()
@@ -1820,6 +1944,7 @@ pub enum CoverageDto {
     Covered,
     Behind,
     Diverged,
+    Unavailable,
 }
 
 fn coverage(c: RecallTraceCoverage) -> CoverageDto {
@@ -1828,6 +1953,7 @@ fn coverage(c: RecallTraceCoverage) -> CoverageDto {
         RecallTraceCoverage::Covered => CoverageDto::Covered,
         RecallTraceCoverage::Behind => CoverageDto::Behind,
         RecallTraceCoverage::Diverged => CoverageDto::Diverged,
+        RecallTraceCoverage::Unavailable => CoverageDto::Unavailable,
     }
 }
 
@@ -1906,7 +2032,7 @@ pub struct LaneScoreDto {
 /// How the fused set became the answer's memories.
 #[derive(Debug, Serialize)]
 pub struct RecallTraceAssemblyDto {
-    pub graph_only_demoted: Vec<String>,
+    pub graph_only: Vec<String>,
     pub statement_sourced: Vec<RecallTraceStatementSourceDto>,
     pub projector_dropped: Vec<RecallTraceProjectorDropDto>,
     pub order_into_resolution: Vec<String>,
@@ -2068,6 +2194,7 @@ mod memory_tests {
 
     fn sample_result(tag: u8, text: &str) -> MemoryResult {
         MemoryResult {
+            speaker: None,
             memory_id: u128::from(tag),
             text: text.into(),
             similarity_score: 0.9,
@@ -2081,6 +2208,14 @@ mod memory_tests {
             edges: None,
             contributing_retrievers: vec![],
             matched_statements: vec![],
+            exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+                memory_id: u128::from(tag),
+                text: text.into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 1,
+                speaker: None,
+                matched: true,
+            }],
             fused_score: 0.7,
             rerank_score: None,
             salience_initial: 0.5,
@@ -2211,6 +2346,7 @@ mod memory_tests {
             let dto = RecallResponseDto::from_frames(
                 vec![recall_frame(shape, true, vec![sample_result(0xAA, "hit")])],
                 &names(),
+                true,
             );
             assert_eq!(dto.shape, expected);
             assert_eq!(dto.memories.len(), 1);
@@ -2241,6 +2377,7 @@ mod memory_tests {
                 ),
             ],
             &names(),
+            true,
         );
         assert!(!dto.evidence_complete);
         assert_eq!(dto.memories.len(), 2, "frames are flattened");
@@ -2251,7 +2388,7 @@ mod memory_tests {
     /// and found to hold no claim in force.
     #[test]
     fn a_recall_that_streamed_no_frame_is_passages_and_not_empty() {
-        let dto = RecallResponseDto::from_frames(Vec::new(), &names());
+        let dto = RecallResponseDto::from_frames(Vec::new(), &names(), true);
         assert_eq!(dto.shape, "passages");
         assert!(!dto.evidence_complete);
         assert!(dto.memories.is_empty());
@@ -2268,6 +2405,7 @@ mod memory_tests {
             AnswerShapeWire::Empty,
             true,
             vec![MemoryResult {
+                speaker: None,
                 contributing_retrievers: vec![
                     RetrieverNameWire::Semantic,
                     RetrieverNameWire::Lexical,
@@ -2295,8 +2433,9 @@ mod memory_tests {
             valid_to_unix_nanos: 0,
             evidence: vec![7],
         }];
-        let json = serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names()))
-            .expect("serialize");
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .expect("serialize");
         assert_eq!(json["shape_disposition"], "displaced");
         assert_eq!(json["empty_reason"], "not_in_force");
         assert_eq!(json["emptied_by_state"], "retracted");
@@ -2319,6 +2458,7 @@ mod memory_tests {
         let json = serde_json::to_value(RecallResponseDto::from_frames(
             vec![recall_frame(AnswerShapeWire::Passages, true, Vec::new())],
             &names(),
+            true,
         ))
         .expect("serialize");
         assert!(json.get("claims_next_cursor").is_none(), "{json}");
@@ -2336,10 +2476,12 @@ mod memory_tests {
         assert_eq!(spaces.name(&[9; 16]), None);
         let hit = MemoryHit::new(
             MemoryResult {
+                speaker: None,
                 space_id: [9; 16],
                 ..sample_result(1, "elsewhere")
             },
             &spaces,
+            true,
         );
         let json = serde_json::to_value(&hit).expect("serialize");
         assert!(json["space_id"].is_null(), "{json}");
@@ -2515,7 +2657,7 @@ mod memory_tests {
     /// them.
     #[test]
     fn a_hit_without_enrichment_gains_no_key() {
-        let hit = MemoryHit::new(sample_result(7, "t"), &names());
+        let hit = MemoryHit::new(sample_result(7, "t"), &names(), true);
         let json = serde_json::to_value(&hit).expect("serialize");
         assert!(
             json.get("graph").is_none(),
@@ -2537,12 +2679,14 @@ mod memory_tests {
     fn a_hit_carries_fused_and_rerank_scores() {
         let reranked = MemoryHit::new(
             MemoryResult {
+                speaker: None,
                 similarity_score: 0.0,
                 fused_score: 0.0635,
                 rerank_score: Some(4.25),
                 ..sample_result(1, "lexical only")
             },
             &names(),
+            true,
         );
         let json = wire_json(&reranked);
         assert_eq!(json["similarity_score"].as_f64(), Some(0.0));
@@ -2551,10 +2695,12 @@ mod memory_tests {
 
         let unreranked = MemoryHit::new(
             MemoryResult {
+                speaker: None,
                 rerank_score: None,
                 ..sample_result(2, "not reranked")
             },
             &names(),
+            true,
         );
         let json = wire_json(&unreranked);
         assert_eq!(json["fused_score"].as_f64(), Some(0.7));
@@ -3138,6 +3284,8 @@ mod recall_trace_tests {
             cumulative_count: 0,
             estimated_remaining: Some(0),
             trace: Some(Box::new(RecallTrace {
+                occurrence: brain_db_sdk::wire::types::RecallTraceOccurrence::default(),
+                diagnostics: super::RecallTraceDiagnostics::default(),
                 retrievers: Vec::new(),
                 space_reads: Vec::new(),
                 filter_chain: RecallTraceFilterChain {
@@ -3161,7 +3309,7 @@ mod recall_trace_tests {
                 total_latency_ms: 1.5,
                 fusion: None,
                 assembly: RecallTraceAssembly {
-                    graph_only_demoted: Vec::new(),
+                    graph_only: Vec::new(),
                     statement_sourced: Vec::new(),
                     projector_dropped: Vec::new(),
                     order_into_resolution: vec![7, 9],
@@ -3192,9 +3340,13 @@ mod recall_trace_tests {
         let mut frame = frame_with_trace();
         frame.trace = None;
         assert!(
-            RecallResponseDto::from_frames(vec![frame], &SpaceNames::own([0; 16], "own".into()))
-                .trace
-                .is_none()
+            RecallResponseDto::from_frames(
+                vec![frame],
+                &SpaceNames::own([0; 16], "own".into()),
+                true
+            )
+            .trace
+            .is_none()
         );
     }
 
@@ -3205,6 +3357,7 @@ mod recall_trace_tests {
         let dto = RecallResponseDto::from_frames(
             vec![frame_with_trace()],
             &SpaceNames::own([0; 16], "own".into()),
+            true,
         );
         let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
         assert_eq!(json["resolution"]["outcome"], "not_declared");
@@ -3227,8 +3380,11 @@ mod recall_trace_tests {
             trace.embed.query_hedge_fired = false;
             trace.embed.query_hedge_won = false;
         }
-        let dto =
-            RecallResponseDto::from_frames(vec![frame], &SpaceNames::own([0; 16], "own".into()));
+        let dto = RecallResponseDto::from_frames(
+            vec![frame],
+            &SpaceNames::own([0; 16], "own".into()),
+            true,
+        );
         let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
         assert_eq!(json["embed"]["query_hedge_fired"], false);
         assert_eq!(json["embed"]["query_hedge_won"], false);
@@ -3245,7 +3401,7 @@ mod recall_trace_tests {
         let read = |space: [u8; 16]| RecallTraceSpaceRead {
             space,
             tip: None,
-            coverage: RecallTraceCoverage::Covered,
+            coverage: RecallTraceCoverage::Unavailable,
             strategy: RecallTraceReadStrategy::SharedHnsw,
             frames_opened: None,
             rows_scored: Some(3),
@@ -3260,11 +3416,12 @@ mod recall_trace_tests {
         let dto = RecallResponseDto::from_frames(
             vec![frame],
             &SpaceNames::own([1; 16], "01a26973-210a-7882-a14e-813ac74189d1".into()),
+            true,
         );
         let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
         let reads = &json["space_reads"];
         assert_eq!(reads[0]["space_id"], "01a26973-210a-7882-a14e-813ac74189d1");
-        assert_eq!(reads[0]["coverage"], "covered");
+        assert_eq!(reads[0]["coverage"], "unavailable");
         assert_eq!(reads[0]["strategy"], "shared_hnsw");
         assert!(reads[1]["space_id"].is_null());
         assert!(reads[0].get("space").is_none());

@@ -26,7 +26,7 @@ const STAGES: [&str; 12] = [
 ];
 
 /// Operation names, by the request opcode Brain records on the receipt.
-const OPERATIONS: [(Opcode, &str); 70] = [
+const OPERATIONS: &[(Opcode, &str)] = &[
     (Opcode::EncodeReq, "encode"),
     (Opcode::RecallReq, "recall"),
     (Opcode::PlanReq, "plan"),
@@ -56,6 +56,7 @@ const OPERATIONS: [(Opcode, &str); 70] = [
     (Opcode::EmbedCredentialGetReq, "embed_credential_get"),
     (Opcode::EmbedCredentialDeleteReq, "embed_credential_delete"),
     (Opcode::SpaceStateReq, "space_state"),
+    (Opcode::SpaceStatusReq, "space_status"),
     (Opcode::ReceiptLookupReq, "receipt_lookup"),
     (Opcode::GetCapabilitiesReq, "get_capabilities"),
     (Opcode::SchemaUploadReq, "schema_upload"),
