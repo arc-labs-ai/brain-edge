@@ -326,15 +326,16 @@ impl From<AdmitReceiptView> for AdmitReceiptDto {
                 outcomes,
                 downgrades,
             } => Self::Completed {
-                outcomes: ReceiptRows {
-                    rows: outcomes
-                        .rows
-                        .into_iter()
+                outcomes: ReceiptRows::new(
+                    outcomes
+                        .rows()
+                        .iter()
+                        .copied()
                         .map(AdmitReceiptRowDto::from)
                         .collect(),
-                    total: outcomes.total,
-                    returned: outcomes.returned,
-                },
+                    outcomes.total(),
+                )
+                .expect("projecting each outcome preserves the validated receipt counts"),
                 downgrades,
             },
         }

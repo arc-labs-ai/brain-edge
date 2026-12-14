@@ -1696,10 +1696,10 @@ pub struct AssertionInspectDto {
 impl From<AssertionInspectView> for AssertionInspectDto {
     fn from(view: AssertionInspectView) -> Self {
         Self {
-            assertions: view.assertions.into_iter().map(Into::into).collect(),
+            assertions: view.assertions().iter().map(Into::into).collect(),
+            total_assertions: view.total_assertions(),
+            truncated: view.truncated(),
             receipt: view.receipt.map(Into::into),
-            total_assertions: view.total_assertions,
-            truncated: view.truncated,
         }
     }
 }
@@ -1718,23 +1718,24 @@ pub struct AssertionInspectRowDto {
     pub time: AssertionTimeDto,
 }
 
-impl From<AssertionInspectRow> for AssertionInspectRowDto {
-    fn from(row: AssertionInspectRow) -> Self {
+impl From<&AssertionInspectRow> for AssertionInspectRowDto {
+    fn from(row: &AssertionInspectRow) -> Self {
         Self {
             assertion_id: row.assertion_id.into(),
             schema_generation_id: hex_encode(&row.schema_generation_id),
             fact_type: row.fact_type,
             predicate: row.predicate,
             reporter: row.reporter.map(Into::into),
-            evidence: row.evidence,
+            evidence: row.evidence().to_vec(),
             slots: SlotsDto {
                 values: row
                     .slots
                     .values
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(|(role, value)| (role, value.into()))
                     .collect(),
-                quantities: row.slots.quantities,
+                quantities: row.slots.quantities.clone(),
             },
             polarity: row.polarity,
             modality: row.modality,
@@ -2758,6 +2759,7 @@ mod memory_tests {
             cell: None,
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
+            event_result: None,
             evidence_complete,
             cumulative_count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
             memories,
@@ -3882,6 +3884,7 @@ mod recall_trace_tests {
             cell: None,
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
+            event_result: None,
             evidence_complete: true,
             memories: Vec::new(),
             is_final: true,

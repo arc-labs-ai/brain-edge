@@ -703,15 +703,60 @@ fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::P
     }
 }
 
+fn asserted_event_row(
+    event: brain_db_sdk::wire::types::PromotedEventTime,
+) -> brain_db_sdk::wire::types::AssertionInspectRow {
+    use brain_db_sdk::wire::types::{
+        AssertionId, AssertionTime, EventTime, FactType, Predicate, SlotValue, Slots, Span,
+    };
+
+    #[derive(serde::Serialize)]
+    struct WireRow {
+        assertion_id: AssertionId,
+        #[serde(with = "brain_db_sdk::wire::types::schema_generation_id")]
+        schema_generation_id: [u8; 32],
+        fact_type: FactType,
+        predicate: Predicate,
+        reporter: Option<SlotValue>,
+        evidence: [Span; 1],
+        slots: Slots,
+        polarity: Polarity,
+        modality: Modality,
+        time: AssertionTime,
+    }
+
+    let row = WireRow {
+        assertion_id: event.assertion_id,
+        schema_generation_id: SCHEMA_GENERATION,
+        fact_type: FactType::Event,
+        predicate: Predicate::Canonical(29),
+        reporter: None,
+        evidence: [event.quote_span],
+        slots: Slots::default(),
+        polarity: Polarity::Affirmed,
+        modality: Modality::Actual,
+        time: AssertionTime {
+            event_time: EventTime::Resolved {
+                interval: event.interval,
+                precision: event.precision,
+                approximate: event.approximate,
+                quote: event.quote_span,
+                anchor: event.anchor,
+            },
+            validity: None,
+        },
+    };
+    from_cbor_bytes(&to_cbor_bytes(&row)).expect("valid assertion wire row")
+}
+
 fn traced_assertions(
     memory_id: u128,
     empty: bool,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
     use brain_db_sdk::wire::types::{
         AdmissionDisposition, AdmissionReason, AdmitReceiptRowView, AdmitReceiptView,
-        AssertionInspectRow, AssertionInspectView, AssertionTime, ComposeDisposition,
-        ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-        EventTime, FactType, Predicate, ReceiptRows, Slots,
+        AssertionInspectView, ComposeDisposition, ComposeReceiptRowView, ComposeReceiptView,
+        DerivationReceiptView, DetectReceiptView, ReceiptRows,
     };
 
     let assertions = if empty {
@@ -719,27 +764,7 @@ fn traced_assertions(
     } else {
         [asserted_event(memory_id, 0), asserted_event(memory_id, 1)]
             .into_iter()
-            .map(|event| AssertionInspectRow {
-                assertion_id: event.assertion_id,
-                schema_generation_id: SCHEMA_GENERATION,
-                fact_type: FactType::Event,
-                predicate: Predicate::Canonical(29),
-                reporter: None,
-                evidence: vec![event.quote_span],
-                slots: Slots::default(),
-                polarity: Polarity::Affirmed,
-                modality: Modality::Actual,
-                time: AssertionTime {
-                    event_time: EventTime::Resolved {
-                        interval: event.interval,
-                        precision: event.precision,
-                        approximate: event.approximate,
-                        quote: event.quote_span,
-                        anchor: event.anchor,
-                    },
-                    validity: None,
-                },
-            })
+            .map(asserted_event_row)
             .collect::<Vec<_>>()
     };
     let total_assertions = u32::try_from(assertions.len()).expect("bounded fixture");
@@ -752,20 +777,20 @@ fn traced_assertions(
         compose: ComposeReceiptView::Completed {
             used: empty_receipt_rows(),
             unused: empty_receipt_rows(),
-            outcomes: ReceiptRows {
-                rows: (0..returned)
+            outcomes: ReceiptRows::new(
+                (0..returned)
                     .map(|ordinal| ComposeReceiptRowView {
                         ordinal,
                         outcome: ComposeDisposition::Decoded,
                     })
                     .collect(),
                 total,
-                returned,
-            },
+            )
+            .expect("valid compose outcomes"),
         },
         admit: AdmitReceiptView::Completed {
-            outcomes: ReceiptRows {
-                rows: (0..returned)
+            outcomes: ReceiptRows::new(
+                (0..returned)
                     .map(|ordinal| AdmitReceiptRowView {
                         ordinal,
                         disposition: assertions.get(ordinal as usize).map_or(
@@ -775,25 +800,17 @@ fn traced_assertions(
                     })
                     .collect(),
                 total,
-                returned,
-            },
+            )
+            .expect("valid admit outcomes"),
             downgrades: empty_receipt_rows(),
         },
     };
-    AssertionInspectView {
-        assertions,
-        total_assertions,
-        truncated: false,
-        receipt: Some(receipt),
-    }
+    AssertionInspectView::new(assertions, Some(receipt), total_assertions)
+        .expect("valid assertion inspect view")
 }
 
 fn empty_receipt_rows<T>() -> brain_db_sdk::wire::types::ReceiptRows<T> {
-    brain_db_sdk::wire::types::ReceiptRows {
-        rows: Vec::new(),
-        total: 0,
-        returned: 0,
-    }
+    brain_db_sdk::wire::types::ReceiptRows::new(Vec::new(), 0).expect("valid empty receipt")
 }
 
 fn assertion_recall_hit(include_text: bool) -> MemoryResult {
@@ -894,6 +911,7 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 cell: None,
                 claims: Vec::new(),
                 claims_next_cursor: Vec::new(),
+                event_result: None,
                 evidence_complete: true,
                 // Brain's ranking order: the first hit was found by the
                 // statement lane only, so its semantic cosine is 0 while its
