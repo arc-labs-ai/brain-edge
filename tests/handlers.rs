@@ -38,14 +38,15 @@ use brain_db_sdk::wire::types::{
     GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
     GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, LinkResponse, MatchedStatement,
     MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
-    MemoryListResponseFrame, MemoryResult, PingRequest, PlanResponseFrame, PlanStatus, PlanStep,
-    PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest, RecallResponseFrame,
-    RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
+    MemoryListResponseFrame, MemoryResult, Modality, PingRequest, PlanResponseFrame, PlanStatus,
+    PlanStep, Polarity, PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest,
+    RecallResponseFrame, RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
     RelationListToResponseFrame, RelationSupersedeRequest, RelationTraverseResponseFrame,
     RelationView, ResolutionOutcomeWire, RetrieverNameWire, SchemaGetResponse,
-    SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
-    SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, ServerFeatures,
-    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
+    SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest, SchemaReplaceResponse,
+    SchemaScope, SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest,
+    SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures, SessionCreateResponse,
+    SessionDeleteResponse, SessionListResponse, SessionView, SourceContext, SourceTime,
     SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
     StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
     StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
@@ -130,6 +131,31 @@ fn id16(seed: u8) -> [u8; 16] {
     [seed; 16]
 }
 
+const SOURCE_CIVIL: brain_db_sdk::wire::types::CivilDateTime =
+    brain_db_sdk::wire::types::CivilDateTime {
+        year: 2022,
+        month: 11,
+        day: 11,
+        hour: 0,
+        minute: 6,
+        second: 0,
+        nanosecond: 0,
+    };
+const SOURCE_MINUTE: SourceTime = SourceTime::Civil {
+    dt: SOURCE_CIVIL,
+    precision: brain_db_sdk::wire::types::TimePrecision::Minute,
+};
+const INSPECT_MEMORY_ID: u128 = u128::MAX;
+const EMPTY_INSPECT_MEMORY_ID: u128 = INSPECT_MEMORY_ID - 1;
+const DERIVATION_GENERATION: u64 = 9_007_199_254_740_993;
+const SCHEMA_GENERATION: [u8; 32] = [0xab; 32];
+const ASSERTION_UTTERANCE: &str = "Deployed Tuesday; rolled back Thursday.";
+
+fn source_minute_json() -> serde_json::Value {
+    json!({"civil": {"dt": {"year": 2022, "month": 11, "day": 11, "hour": 0,
+        "minute": 6, "second": 0, "nanosecond": 0}, "precision": "minute"}})
+}
+
 fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: id16(0x07),
@@ -154,6 +180,8 @@ fn sample_relation_view() -> RelationView {
         relation_type: "brain:knows".into(),
         from_entity: id16(0x11),
         to_entity: id16(0x12),
+        polarity: Polarity::Denied,
+        modality: Modality::Scheduled,
         properties_blob: Vec::new(),
         evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 0,
@@ -189,7 +217,8 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: u128::from(tag),
             text: text.into(),
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             created_at_unix_nanos: 1,
             speaker: None,
             matched: true,
@@ -201,7 +230,8 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         lsn: 1,
         flags: 0,
         consolidated_at_unix_nanos: None,
-        occurred_at_unix_nanos: None,
+        said_at: None,
+        event_time: None,
         edges_out_count: 0,
         edges_in_count: 0,
         graph: None,
@@ -243,6 +273,8 @@ fn sample_traversal_step() -> TraversalStepWire {
         from: id16(0x31),
         to: id16(0x32),
         relation_type: "brain:knows".into(),
+        polarity: Polarity::Affirmed,
+        modality: Modality::Habitual,
         depth: 1,
     }
 }
@@ -256,7 +288,7 @@ fn sample_memory_list_item(tag: u8) -> MemoryListItem {
         kind: 1,
         state: 0,
         created_at_unix_nanos: 10,
-        occurred_at_unix_nanos: 0,
+        said_at: (tag == 0xc1).then_some(SOURCE_MINUTE),
         last_accessed_at_unix_nanos: 11,
         salience: 0.5,
         access_count: 2,
@@ -625,12 +657,178 @@ fn statement_recall_hit() -> MemoryResult {
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: 170,
             text: "first hit".into(),
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             created_at_unix_nanos: 1,
             speaker: Some("Ada".into()),
             matched: true,
         }],
         ..sample_memory_result(0xAA, "first hit")
+    }
+}
+
+fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::PromotedEventTime {
+    use brain_db_sdk::wire::types::{
+        AssertionId, Bound, PromotedEventTime, Span, TimeAnchor, TimeInterval, TimePoint,
+        TimePrecision,
+    };
+
+    let (day, start, end) = if ordinal == 0 {
+        (8, 9, 16)
+    } else {
+        (10, 30, 38)
+    };
+    let midnight = |day| {
+        Bound::Closed(TimePoint::Civil(brain_db_sdk::wire::types::CivilDateTime {
+            day,
+            minute: 0,
+            ..SOURCE_CIVIL
+        }))
+    };
+    PromotedEventTime {
+        assertion_id: AssertionId {
+            memory_id,
+            generation: DERIVATION_GENERATION,
+            ordinal,
+        },
+        interval: TimeInterval {
+            start: midnight(day),
+            end: midnight(day + 1),
+        },
+        precision: TimePrecision::Day,
+        approximate: false,
+        quote_span: Span { start, end },
+        anchor: TimeAnchor::SaidAt,
+        quote: Some(ASSERTION_UTTERANCE[start as usize..end as usize].into()),
+    }
+}
+
+fn traced_assertions(
+    memory_id: u128,
+    empty: bool,
+) -> brain_db_sdk::wire::types::AssertionInspectView {
+    use brain_db_sdk::wire::types::{
+        AdmissionDisposition, AdmissionReason, AdmitReceiptRowView, AdmitReceiptView,
+        AssertionInspectRow, AssertionInspectView, AssertionTime, ComposeDisposition,
+        ComposeReceiptRowView, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
+        EventTime, FactType, Predicate, ReceiptRows, Slots,
+    };
+
+    let assertions = if empty {
+        Vec::new()
+    } else {
+        [asserted_event(memory_id, 0), asserted_event(memory_id, 1)]
+            .into_iter()
+            .map(|event| AssertionInspectRow {
+                assertion_id: event.assertion_id,
+                schema_generation_id: SCHEMA_GENERATION,
+                fact_type: FactType::Event,
+                predicate: Predicate::Canonical(29),
+                reporter: None,
+                evidence: vec![event.quote_span],
+                slots: Slots::default(),
+                polarity: Polarity::Affirmed,
+                modality: Modality::Actual,
+                time: AssertionTime {
+                    event_time: EventTime::Resolved {
+                        interval: event.interval,
+                        precision: event.precision,
+                        approximate: event.approximate,
+                        quote: event.quote_span,
+                        anchor: event.anchor,
+                    },
+                    validity: None,
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+    let total_assertions = u32::try_from(assertions.len()).expect("bounded fixture");
+    let (total, returned) = if empty { (0, 0) } else { (65, 64) };
+    let receipt = DerivationReceiptView {
+        schema_generation_id: SCHEMA_GENERATION,
+        detect: DetectReceiptView::Completed {
+            findings: empty_receipt_rows(),
+        },
+        compose: ComposeReceiptView::Completed {
+            used: empty_receipt_rows(),
+            unused: empty_receipt_rows(),
+            outcomes: ReceiptRows {
+                rows: (0..returned)
+                    .map(|ordinal| ComposeReceiptRowView {
+                        ordinal,
+                        outcome: ComposeDisposition::Decoded,
+                    })
+                    .collect(),
+                total,
+                returned,
+            },
+        },
+        admit: AdmitReceiptView::Completed {
+            outcomes: ReceiptRows {
+                rows: (0..returned)
+                    .map(|ordinal| AdmitReceiptRowView {
+                        ordinal,
+                        disposition: assertions.get(ordinal as usize).map_or(
+                            AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
+                            |row| AdmissionDisposition::Admitted(row.assertion_id),
+                        ),
+                    })
+                    .collect(),
+                total,
+                returned,
+            },
+            downgrades: empty_receipt_rows(),
+        },
+    };
+    AssertionInspectView {
+        assertions,
+        total_assertions,
+        truncated: false,
+        receipt: Some(receipt),
+    }
+}
+
+fn empty_receipt_rows<T>() -> brain_db_sdk::wire::types::ReceiptRows<T> {
+    brain_db_sdk::wire::types::ReceiptRows {
+        rows: Vec::new(),
+        total: 0,
+        returned: 0,
+    }
+}
+
+fn assertion_recall_hit(include_text: bool) -> MemoryResult {
+    use brain_db_sdk::wire::types::ExchangeMember;
+
+    let mut event_time = asserted_event(INSPECT_MEMORY_ID, 1);
+    if !include_text {
+        event_time.quote = None;
+    }
+    MemoryResult {
+        memory_id: INSPECT_MEMORY_ID,
+        text: ASSERTION_UTTERANCE.into(),
+        said_at: Some(SOURCE_MINUTE),
+        event_time: Some(event_time.clone()),
+        exchange: vec![
+            ExchangeMember {
+                memory_id: INSPECT_MEMORY_ID,
+                text: ASSERTION_UTTERANCE.into(),
+                said_at: Some(SOURCE_MINUTE),
+                event_time: Some(event_time),
+                created_at_unix_nanos: 1,
+                speaker: None,
+                matched: true,
+            },
+            ExchangeMember {
+                memory_id: 171,
+                text: "A later observation.".into(),
+                said_at: None,
+                event_time: None,
+                created_at_unix_nanos: 2,
+                speaker: None,
+                matched: false,
+            },
+        ],
+        ..sample_memory_result(0xAA, ASSERTION_UTTERANCE)
     }
 }
 
@@ -677,6 +875,12 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::RecallReq.as_u16() {
+        let request: RecallRequest = from_cbor_bytes(request_body(f)).expect("decode recall");
+        let first_hit = if request.cue_text == ASSERTION_UTTERANCE {
+            assertion_recall_hit(request.include_text)
+        } else {
+            statement_recall_hit()
+        };
         // Streamed verb: a single EOS frame carrying two hits.
         send_frame(
             sock,
@@ -695,7 +899,7 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 // statement lane only, so its semantic cosine is 0 while its
                 // fused score leads.
                 memories: vec![
-                    statement_recall_hit(),
+                    first_hit,
                     MemoryResult {
                         speaker: None,
                         similarity_score: 0.977,
@@ -707,10 +911,7 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 is_final: true,
                 cumulative_count: 2,
                 estimated_remaining: Some(0),
-                trace: from_cbor_bytes::<RecallRequest>(request_body(f))
-                    .expect("decode recall")
-                    .trace
-                    .then(|| Box::new(sample_recall_trace())),
+                trace: request.trace.then(|| Box::new(sample_recall_trace())),
             },
         )
         .await;
@@ -882,88 +1083,91 @@ async fn dispatch_memory_ops(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
-/// Reasoning + memory-graph edge ops: plan, reason (both streamed), link, unlink.
-/// The `MEMORY_INSPECT` arm of the mock engine.
-///
-/// Its own function because it answers two ways, which is the point of it:
-/// memory 99 is answered with a `MemoryNotFound` error frame and everything
-/// else reads back as present. The edge turns the first into a `404` through
-/// the ordinary category mapping and the second into a `200`, and both
-/// directions need covering.
+/// Failure cases each have their own addressed memory ID.
+fn memory_inspect_refusal(memory_id: u128) -> Option<ErrorResponse> {
+    Some(match memory_id {
+        99 => ErrorResponse {
+            code: ErrorCodeWire::MemoryNotFound,
+            category: ErrorCategoryWire::NotFound,
+            message: "memory 99 does not exist".into(),
+            details: None,
+            retry_after_ms: None,
+        },
+        98 => ErrorResponse {
+            code: ErrorCodeWire::RateLimited,
+            category: ErrorCategoryWire::ResourceExhausted,
+            message: "memory inspection is rate limited".into(),
+            details: None,
+            retry_after_ms: Some(1500),
+        },
+        97 => ErrorResponse {
+            code: ErrorCodeWire::InvalidArgument,
+            category: ErrorCategoryWire::Validation,
+            message: "text length does not match the memory schema".into(),
+            details: Some(ErrorDetails {
+                field: Some("text".into()),
+                expected: Some("384".into()),
+                actual: Some("768".into()),
+            }),
+            retry_after_ms: None,
+        },
+        _ => return None,
+    })
+}
+
 async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
-    // An id the engine does not have — or that belongs to another tenant,
-    // which it reports the same way rather than as forbidden. The edge parses
-    // the path segment as a u128, so "99" arrives as 99.
-    const ABSENT_ID: u128 = 99;
-
-    let absent = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
-        .is_ok_and(|r| r.memory_id == ABSENT_ID);
-    if absent {
-        send_refusal(
-            sock,
-            f,
-            &to_cbor_bytes(&ErrorResponse {
-                code: ErrorCodeWire::MemoryNotFound,
-                category: ErrorCategoryWire::NotFound,
-                message: "memory 99 does not exist".into(),
-                details: None,
-                retry_after_ms: None,
-            }),
-        )
-        .await;
+    let request: MemoryInspectRequest = from_cbor_bytes(request_body(f)).expect("decode inspect");
+    if let Some(error) = memory_inspect_refusal(request.memory_id) {
+        send_refusal(sock, f, &to_cbor_bytes(&error)).await;
         return;
     }
 
-    let special = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
-        .ok()
-        .map(|r| r.memory_id);
-    if special == Some(98) {
-        send_refusal(
-            sock,
-            f,
-            &to_cbor_bytes(&ErrorResponse {
-                code: ErrorCodeWire::RateLimited,
-                category: ErrorCategoryWire::ResourceExhausted,
-                message: "memory inspection is rate limited".into(),
-                details: None,
-                retry_after_ms: Some(1500),
-            }),
+    let has_assertions = matches!(
+        request.memory_id,
+        INSPECT_MEMORY_ID | EMPTY_INSPECT_MEMORY_ID
+    );
+    let source_context = has_assertions.then(|| SourceContext {
+        said_at: Some(SOURCE_MINUTE),
+        locale: Some("en-US".into()),
+        ..SourceContext::default()
+    });
+    let assertion_inspect = (request.trace && has_assertions).then(|| {
+        traced_assertions(
+            request.memory_id,
+            request.memory_id == EMPTY_INSPECT_MEMORY_ID,
         )
-        .await;
-        return;
-    }
-    if special == Some(97) {
-        send_refusal(
-            sock,
-            f,
-            &to_cbor_bytes(&ErrorResponse {
-                code: ErrorCodeWire::InvalidArgument,
-                category: ErrorCategoryWire::Validation,
-                message: "text length does not match the memory schema".into(),
-                details: Some(ErrorDetails {
-                    field: Some("text".into()),
-                    expected: Some("384".into()),
-                    actual: Some("768".into()),
-                }),
-                retry_after_ms: None,
-            }),
-        )
-        .await;
-        return;
-    }
-
+    });
     send_frame(
         sock,
         Opcode::MemoryInspectResp,
         f.stream_id,
         &MemoryInspectResponse {
-            memory_id: u128::from_be_bytes(id16(0x2a)),
-            text: "remembered text".into(),
+            memory_id: if has_assertions {
+                request.memory_id
+            } else {
+                u128::from_be_bytes(id16(0x2a))
+            },
+            text: if has_assertions {
+                ASSERTION_UTTERANCE
+            } else {
+                "remembered text"
+            }
+            .into(),
             artifact: EncodeStageArtifact {
                 vector: vec![0.1, 0.2, 0.3],
-                record: None,
+                record: has_assertions.then(|| brain_db_sdk::wire::types::EncodeStageRecord {
+                    memory_id: request.memory_id,
+                    kind: 1,
+                    salience: 0.5,
+                    created_at_unix_nanos: 1,
+                    said_at: Some(SOURCE_MINUTE),
+                    vector_dim: 3,
+                    text_len: u32::try_from(ASSERTION_UTTERANCE.len()).expect("bounded fixture"),
+                    lsn: 2,
+                }),
                 keyword_fields: Vec::new(),
                 graph: None,
+                receipt: None,
             },
             // Both directions, and one edge with an annotation: the read side
             // of `POST /v1/links`, which had no HTTP reader at all until
@@ -990,6 +1194,9 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
             // route has nothing to flag as cut.
             edge_total_count: Some(2),
             edges_truncated: false,
+            source_context,
+            assertion_inspect,
+            diagnostics: None,
         },
     )
     .await;
@@ -1124,6 +1331,8 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
                     to_id: id16(0x08),
                     kind: GraphEdgeKindWire::Relation,
                     label: "brain:knows".into(),
+                    polarity: Some(Polarity::Affirmed),
+                    modality: Some(Modality::Permitted),
                 }],
                 next_cursor: vec![0x2a, 0xff],
                 is_final: true,
@@ -1188,6 +1397,34 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
+const INVALID_ROLE_SCHEMA: &str = r"namespace observatory
+define entity_type Instrument {
+    attributes {}
+}
+define predicate calibrated {
+    kind: Event
+    subject: Entity<Instrument>
+    object: Value<text>
+    roles: [subject: required Entity<Instrument>, object: optional text]
+}";
+
+const INVALID_ROLE_MESSAGE: &str = "predicate calibrated: projection role object must be required";
+
+fn schema_issues(document: &str) -> Vec<SchemaValidationErrorWire> {
+    if document == INVALID_ROLE_SCHEMA {
+        vec![SchemaValidationErrorWire {
+            code: "InvalidRoleShape".into(),
+            message: INVALID_ROLE_MESSAGE.into(),
+            line: 9,
+            column: 59,
+            length: 8,
+            severity: 2,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Statement + relation reads and schema writes: statement list (streamed),
 /// statement get, relation get, schema upload, schema validate.
 async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
@@ -1233,14 +1470,15 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
         let request: SchemaUploadRequest =
             from_cbor_bytes(request_body(f)).expect("decode schema upload request");
         assert_eq!(request.scope, SchemaScope::Space);
+        let validation_errors = schema_issues(&request.schema_document);
         send_frame(
             sock,
             Opcode::SchemaUploadResp,
             sid,
             &SchemaUploadResponse {
                 namespace: "people".into(),
-                schema_version: 3,
-                validation_errors: Vec::new(),
+                schema_version: if validation_errors.is_empty() { 3 } else { 0 },
+                validation_errors,
             },
         )
         .await;
@@ -1248,14 +1486,15 @@ async fn dispatch_statement_schema_ops(sock: &mut TcpStream, f: &Frame) {
         let request: SchemaValidateRequest =
             from_cbor_bytes(request_body(f)).expect("decode schema validation request");
         assert_eq!(request.scope, None);
+        let validation_errors = schema_issues(&request.schema_document);
         send_frame(
             sock,
             Opcode::SchemaValidateResp,
             sid,
             &SchemaValidateResponse {
                 namespace: "people".into(),
-                would_be_version: 4,
-                validation_errors: Vec::new(),
+                would_be_version: if validation_errors.is_empty() { 4 } else { 0 },
+                validation_errors,
             },
         )
         .await;
@@ -2206,7 +2445,7 @@ async fn schema_replace_surfaces_dropped_count() {
 }
 
 #[tokio::test]
-async fn relation_list_from_side() {
+async fn write_assertion_contract_relation_list_from_side() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2219,6 +2458,8 @@ async fn relation_list_from_side() {
     assert_eq!(body["count"], 1);
     let rels = body["relations"].as_array().expect("relations array");
     assert_eq!(rels[0]["relation_type"], "brain:knows");
+    assert_eq!(rels[0]["polarity"], "denied");
+    assert_eq!(rels[0]["modality"], "scheduled");
     assert_eq!(
         rels[0]["from_entity"],
         "11111111-1111-1111-1111-111111111111"
@@ -2248,7 +2489,7 @@ async fn enumerated_request_values_accept_only_their_names() {
 }
 
 #[tokio::test]
-async fn relation_list_to_side() {
+async fn write_assertion_contract_relation_list_to_side() {
     // The `to`/incoming branch (RelationListToReq) — the one ports.rs never
     // reaches. Same shape as `from`, dispatched through the other wire op.
     let state = mock_state().await;
@@ -2263,10 +2504,12 @@ async fn relation_list_to_side() {
     assert_eq!(body["count"], 1);
     let rels = body["relations"].as_array().expect("relations array");
     assert_eq!(rels[0]["to_entity"], "12121212-1212-1212-1212-121212121212");
+    assert_eq!(rels[0]["polarity"], "denied");
+    assert_eq!(rels[0]["modality"], "scheduled");
 }
 
 #[tokio::test]
-async fn passthrough_list_keeps_every_field() {
+async fn write_assertion_contract_list_keeps_every_field() {
     // Two streamed frames; the client flattens both items and the tail cursor
     // is surfaced as hex.
     let state = mock_state().await;
@@ -2279,18 +2522,19 @@ async fn passthrough_list_keeps_every_field() {
     assert_eq!(body["cumulative_count"], 2);
     assert_eq!(body["is_final"], true);
     for (row, tag) in items.iter().zip([0xc1, 0xc2]) {
-        assert_eq!(
-            *row,
-            json!({
+        let mut expected = json!({
                 "memory_id": u128::from_be_bytes([tag; 16]).to_string(),
                 "space_id": "11000000-0000-0000-0000-00000000002a",
                 "session_id": 0, "text": "row", "kind": "semantic", "state": "active",
-                "created_at_unix_nanos": 10, "occurred_at_unix_nanos": 0,
+                "created_at_unix_nanos": 10,
                 "last_accessed_at_unix_nanos": 11, "salience": 0.5, "access_count": 2,
                 "source_request_id": "00000000000000000000000000000000",
                 "statement_count": 1, "entity_count": 2, "relation_count": 3
-            })
-        );
+        });
+        if tag == 0xc1 {
+            expected["said_at"] = source_minute_json();
+        }
+        assert_eq!(*row, expected);
     }
 }
 
@@ -2368,6 +2612,133 @@ async fn memory_inspect_returns_artifact_bundle() {
     // the view was cut, so a caller never mistakes a capped list for the set.
     assert_eq!(body["edge_total_count"], 2);
     assert_eq!(body["edges_truncated"], false);
+}
+
+#[tokio::test]
+async fn write_assertion_contract_traced_inspect_matches_status_and_recall() {
+    let (addr, mock) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let memory_id = INSPECT_MEMORY_ID.to_string();
+    let path = format!("/v1/memories/{memory_id}/inspect?trace=true");
+    let (status, inspected) = send(state.clone(), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    assert_eq!(inspected["memory_id"], memory_id);
+    assert_eq!(inspected["text"], ASSERTION_UTTERANCE);
+    assert_eq!(inspected["source_context"]["said_at"], source_minute_json());
+    assert_eq!(inspected["source_context"]["locale"], "en-US");
+    assert_eq!(
+        inspected["artifact"]["record"]["said_at"],
+        source_minute_json()
+    );
+    assert_eq!(inspected["artifact"]["record"]["memory_id"], memory_id);
+    let request: MemoryInspectRequest = sent(&mock, Opcode::MemoryInspectReq);
+    assert_eq!(request.memory_id, INSPECT_MEMORY_ID);
+    assert!(request.trace);
+    assert_eq!(
+        request.act_as.expect("delegated inspect").space,
+        NAMED_KEY_SPACE
+    );
+
+    let (status, progress) = send(state.clone(), "GET", "/v1/spaces/notes/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{progress}");
+    let schema_generation = &progress["schema_rederivation"]["schema_generation_id"];
+    assert_eq!(*schema_generation, "ab".repeat(32));
+    let view = &inspected["assertion_inspect"];
+    assert_eq!(view["total_assertions"], 2);
+    assert_eq!(view["truncated"], false);
+    let assertions = view["assertions"].as_array().expect("assertions");
+    assert_eq!(assertions.len(), 2);
+    let receipt = &view["receipt"];
+    assert_eq!(&receipt["schema_generation_id"], schema_generation);
+    assert_eq!(
+        receipt["detect"]["completed"]["findings"],
+        json!({"rows": [], "total": 0, "returned": 0})
+    );
+    let compose = &receipt["compose"]["completed"]["outcomes"];
+    let admit = &receipt["admit"]["completed"]["outcomes"];
+    for stage in [compose, admit] {
+        assert_eq!(stage["total"], 65);
+        assert_eq!(stage["returned"], 64);
+        assert_eq!(stage["rows"].as_array().expect("receipt rows").len(), 64);
+    }
+    assert_eq!(
+        compose["rows"][63],
+        json!({"ordinal": 63, "outcome": "decoded"})
+    );
+    assert_eq!(
+        admit["rows"][63],
+        json!({"ordinal": 63, "disposition": {"dropped": "invalid_role_shape"}})
+    );
+    for (ordinal, row) in assertions.iter().enumerate() {
+        let id =
+            json!({"memory_id": memory_id, "generation": "9007199254740993", "ordinal": ordinal});
+        assert_eq!(row["assertion_id"], id);
+        assert_eq!(&row["schema_generation_id"], schema_generation);
+        assert_eq!(admit["rows"][ordinal]["disposition"]["admitted"], id);
+    }
+    let earlier = &assertions[0]["time"]["event_time"]["resolved"];
+    let promoted = &assertions[1]["time"]["event_time"]["resolved"];
+    assert_eq!(earlier["interval"]["start"]["closed"]["civil"]["day"], 8);
+    assert_eq!(promoted["interval"]["start"]["closed"]["civil"]["day"], 10);
+    assert_eq!(promoted["interval"]["end"]["closed"]["civil"]["day"], 11);
+    assert_eq!(promoted["quote"], json!({"start": 30, "end": 38}));
+
+    for include_text in [true, false] {
+        let query = json!({"query": ASSERTION_UTTERANCE, "include_text": include_text}).to_string();
+        let (status, recalled) = send(state.clone(), "POST", "/v1/recall", Some(&query)).await;
+        assert_eq!(status, StatusCode::OK, "{recalled}");
+        let hit = &recalled["memories"][0];
+        let member = &hit["exchange"][0];
+        for row in [hit, member] {
+            assert_eq!(row["memory_id"], memory_id);
+            assert_eq!(row["said_at"], source_minute_json());
+            let event = &row["event_time"];
+            assert_eq!(event["assertion_id"], assertions[1]["assertion_id"]);
+            assert_eq!(event["interval"], promoted["interval"]);
+            assert_eq!(event["quote_span"], promoted["quote"]);
+            if include_text {
+                assert_eq!(event["quote"], "Thursday");
+            } else {
+                assert!(event.get("quote").is_none(), "{event}");
+            }
+        }
+        assert_eq!(member["matched"], true);
+        let neighbour = &hit["exchange"][1];
+        assert_eq!(neighbour["memory_id"], "171");
+        assert_eq!(neighbour["matched"], false);
+        assert!(neighbour.get("said_at").is_none(), "{neighbour}");
+        assert!(neighbour.get("event_time").is_none(), "{neighbour}");
+    }
+}
+
+#[tokio::test]
+async fn write_assertion_contract_inspect_distinguishes_omitted_and_empty_sets() {
+    let (addr, mock) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    for (path, trace) in [
+        (format!("/v1/memories/{INSPECT_MEMORY_ID}/inspect"), false),
+        ("/v1/memories/42/inspect?trace=true".into(), true),
+    ] {
+        let (status, body) = send(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("assertion_inspect").is_none(), "{body}");
+        let frame = mock.frames().pop().expect("MEMORY_INSPECT frame");
+        let request: MemoryInspectRequest =
+            from_cbor_bytes(request_body(&frame)).expect("decode inspect");
+        assert_eq!(request.trace, trace);
+    }
+    let path = format!("/v1/memories/{EMPTY_INSPECT_MEMORY_ID}/inspect?trace=true");
+    let (status, body) = send(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let view = &body["assertion_inspect"];
+    assert_eq!(view["assertions"], json!([]));
+    assert_eq!(view["total_assertions"], 0);
+    assert_eq!(view["truncated"], false);
+    assert_eq!(view["receipt"]["schema_generation_id"], "ab".repeat(32));
+    assert_eq!(
+        view["receipt"]["admit"]["completed"]["outcomes"],
+        json!({"rows": [], "total": 0, "returned": 0})
+    );
 }
 
 #[tokio::test]
@@ -2460,7 +2831,7 @@ async fn unlink_removes_directed_edge() {
 }
 
 #[tokio::test]
-async fn graph_fetch_flattens_nodes_and_edges() {
+async fn write_assertion_contract_graph_fetch_flattens_nodes_and_edges() {
     // Two frames: a node in the first, an edge in the tail (EOS + cursor).
     let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/graph?limit=10", None).await;
@@ -2473,6 +2844,8 @@ async fn graph_fetch_flattens_nodes_and_edges() {
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0]["kind"], "relation");
     assert_eq!(edges[0]["label"], "brain:knows");
+    assert_eq!(edges[0]["polarity"], "affirmed");
+    assert_eq!(edges[0]["modality"], "permitted");
     assert_eq!(body["next_cursor"], "2aff");
 }
 
@@ -2505,7 +2878,7 @@ async fn entity_list_returns_page_with_count() {
 }
 
 #[tokio::test]
-async fn entity_traverse_flattens_paths() {
+async fn write_assertion_contract_entity_traverse_flattens_paths() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2521,6 +2894,8 @@ async fn entity_traverse_flattens_paths() {
     assert_eq!(paths.len(), 1);
     let steps = paths[0]["steps"].as_array().expect("steps array");
     assert_eq!(steps[0]["relation_type"], "brain:knows");
+    assert_eq!(steps[0]["polarity"], "affirmed");
+    assert_eq!(steps[0]["modality"], "habitual");
 }
 
 #[tokio::test]
@@ -2553,7 +2928,7 @@ async fn statement_get_returns_detail() {
 }
 
 #[tokio::test]
-async fn relation_get_returns_detail() {
+async fn write_assertion_contract_relation_get_returns_detail() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2566,6 +2941,8 @@ async fn relation_get_returns_detail() {
     assert_eq!(body["relation_type"], "brain:knows");
     assert_eq!(body["from_entity"], "11111111-1111-1111-1111-111111111111");
     assert_eq!(body["to_entity"], "12121212-1212-1212-1212-121212121212");
+    assert_eq!(body["polarity"], "denied");
+    assert_eq!(body["modality"], "scheduled");
 }
 
 #[tokio::test]
@@ -2598,6 +2975,62 @@ async fn schema_validate_reports_would_be_version() {
     assert_eq!(body["would_be_version"], 4);
     let errs = body["validation_errors"].as_array().expect("errors array");
     assert_eq!(errs.as_slice(), [] as [serde_json::Value; 0]);
+}
+
+#[tokio::test]
+async fn write_assertion_contract_schema_keeps_typed_issues_and_refusal() {
+    let (addr, mock) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let validate = json!({"schema_document": INVALID_ROLE_SCHEMA}).to_string();
+    let (status, body) = send(
+        state.clone(),
+        "POST",
+        "/v1/schema/validate",
+        Some(&validate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["would_be_version"], 0);
+    assert_eq!(
+        body["validation_errors"],
+        json!([{
+            "code": "InvalidRoleShape", "message": INVALID_ROLE_MESSAGE,
+            "line": 9, "column": 59, "length": 8, "severity": "error"
+        }])
+    );
+    let request: SchemaValidateRequest = sent(&mock, Opcode::SchemaValidateReq);
+    assert_eq!(request.schema_document, INVALID_ROLE_SCHEMA);
+    assert_eq!(
+        request.act_as.expect("delegated schema validation").space,
+        NAMED_KEY_SPACE
+    );
+
+    let upload = json!({"schema_document": INVALID_ROLE_SCHEMA, "scope": "space", "dry_run": true})
+        .to_string();
+    let (status, body) = send(state, "POST", "/v1/schema", Some(&upload)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "schema.rejected");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains(INVALID_ROLE_MESSAGE)
+    );
+    let request: SchemaUploadRequest = sent(&mock, Opcode::SchemaUploadReq);
+    assert_eq!(request.schema_document, INVALID_ROLE_SCHEMA);
+    assert_eq!(request.scope, SchemaScope::Space);
+    assert!(request.dry_run);
+    assert_eq!(
+        request.act_as.expect("delegated schema upload").space,
+        NAMED_KEY_SPACE
+    );
+    assert_eq!(
+        mock.opcodes(),
+        [
+            Opcode::SchemaValidateReq.as_u16(),
+            Opcode::SchemaUploadReq.as_u16()
+        ]
+    );
 }
 
 // --- routes that take no body ---------------------------------------------
@@ -4034,10 +4467,14 @@ async fn passthrough_malformed_traceparent() {
 }
 
 #[tokio::test]
-async fn passthrough_encode_preserves_optional_speaker() {
+async fn write_assertion_contract_encode_preserves_optional_speaker() {
     for (body, expected) in [
-        (r#"{"text":"remember this","speaker":"Ada"}"#, Some("Ada")),
+        (
+            r#"{"text":"remember this","source_context":{"speaker":"Ada"}}"#,
+            Some("Ada"),
+        ),
         (r#"{"text":"remember this"}"#, None),
+        (r#"{"text":"remember this","source_context":null}"#, None),
     ] {
         let (status, _, requests) =
             encode_with_headers(body, &[("x-brain-subject", "end-user-42")]).await;
@@ -4045,9 +4482,169 @@ async fn passthrough_encode_preserves_optional_speaker() {
         let [request] = requests.as_slice() else {
             panic!("expected one ENCODE");
         };
-        assert_eq!(request.speaker.as_deref(), expected);
+        assert_eq!(
+            request
+                .source_context
+                .as_ref()
+                .and_then(|source| source.speaker.as_deref()),
+            expected
+        );
+        assert_eq!(request.source_context.is_some(), expected.is_some());
         assert_eq!(request.text, "remember this");
     }
+}
+
+#[tokio::test]
+async fn write_assertion_contract_encode_forwards_scoped_source_context() {
+    for locale in [None, Some("en-US")] {
+        let mut source = json!({
+            "said_at": source_minute_json(),
+            "speaker": "Ada", "listener": "Sam",
+            "document": {"id": "shift-23", "title": "Shift log"},
+            "attachments": [{"kind": "image", "caption": "Rack photo"}]
+        });
+        if let Some(locale) = locale {
+            source["locale"] = json!(locale);
+        }
+        let input = json!({"text": ASSERTION_UTTERANCE, "source_context": source}).to_string();
+        let (status, body, requests) =
+            encode_with_headers(&input, &[("x-brain-subject", "end-user-42")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let [request] = requests.as_slice() else {
+            panic!("expected one ENCODE");
+        };
+        assert_eq!(request.text, ASSERTION_UTTERANCE);
+        let actor = request.act_as.as_ref().expect("delegated actor");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, "support-bot");
+        assert_eq!(actor.subject, "end-user-42");
+        let source = request.source_context.as_ref().expect("source context");
+        assert_eq!(source.said_at, Some(SOURCE_MINUTE));
+        assert_eq!(source.locale.as_deref(), locale);
+        assert_eq!(source.speaker.as_deref(), Some("Ada"));
+        assert_eq!(source.listener.as_deref(), Some("Sam"));
+        let document = source.document.as_ref().expect("source document");
+        assert_eq!(document.id.as_deref(), Some("shift-23"));
+        assert_eq!(document.title.as_deref(), Some("Shift log"));
+        let [attachment] = source.attachments.as_slice() else {
+            panic!("expected one attachment");
+        };
+        assert_eq!(attachment.kind, "image");
+        assert_eq!(attachment.caption.as_deref(), Some("Rack photo"));
+    }
+}
+
+#[tokio::test]
+async fn write_assertion_contract_encode_keeps_exact_signed_decimal_instants() {
+    use brain_db_sdk::wire::types::TimePrecision;
+
+    for (nanos, zone) in [
+        (-9_007_199_254_740_993_i128, None),
+        (9_007_199_254_740_993, Some(86_399)),
+    ] {
+        let input = json!({"text": ASSERTION_UTTERANCE, "source_context": {"said_at": {
+            "instant": {"nanos": nanos.to_string(), "precision": "nanos", "zone": zone}
+        }}})
+        .to_string();
+        let (status, body, requests) =
+            encode_with_headers(&input, &[("x-brain-subject", "end-user-42")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let [request] = requests.as_slice() else {
+            panic!("expected one ENCODE");
+        };
+        assert_eq!(
+            request
+                .source_context
+                .as_ref()
+                .expect("source context")
+                .said_at,
+            Some(SourceTime::Instant {
+                nanos,
+                precision: TimePrecision::Nanos,
+                zone
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn write_assertion_contract_encode_refuses_invalid_source_before_forwarding() {
+    let mut invalid_date = source_minute_json();
+    invalid_date["civil"]["dt"]["month"] = json!(2);
+    invalid_date["civil"]["dt"]["day"] = json!(29);
+    let mut invalid_precision = source_minute_json();
+    invalid_precision["civil"]["precision"] = json!("invalid");
+    let invalid_zone = json!({"instant": {"nanos": "1", "precision": "nanos", "zone": 86_400}});
+    let mut civil_with_zone = source_minute_json();
+    civil_with_zone["civil"]["zone"] = json!(0);
+    for input in [
+        json!({"text": "a memory", "source_context": {"said_at": invalid_date}}),
+        json!({"text": "a memory", "source_context": {"said_at": invalid_precision}}),
+        json!({"text": "a memory", "source_context": {"said_at": invalid_zone}}),
+        json!({"text": "a memory", "source_context": {"said_at": civil_with_zone}}),
+        json!({"text": "a memory", "source_context": {"locale": "en_US"}}),
+        json!({"text": "a memory", "occurred_at_unix_nanos": 1}),
+        json!({"text": "a memory", "occurred_at_unix_nanos": null}),
+        json!({"text": "a memory", "source_context": {"said_at": {"instant": {
+            "nanos": "170141183460469231731687303715884105728", "precision": "nanos"
+        }}}}),
+        json!({"text": "a memory", "source_context": {"said_at": {"instant": {
+            "nanos": 1, "precision": "nanos"
+        }}}}),
+    ] {
+        let (status, body, requests) =
+            encode_with_headers(&input.to_string(), &[("x-brain-subject", "end-user-42")]).await;
+        let code = match status {
+            StatusCode::BAD_REQUEST => "request.malformed",
+            StatusCode::UNPROCESSABLE_ENTITY => "validation.failed",
+            _ => panic!("expected input refusal for {input}: {status} {body}"),
+        };
+        assert_eq!(body["code"], code, "{input}: {body}");
+        assert_eq!(body["status"], status.as_u16(), "{input}: {body}");
+        assert!(requests.is_empty(), "invalid input reached ENCODE: {input}");
+    }
+}
+
+#[tokio::test]
+async fn write_assertion_contract_direct_vector_forwards_source_and_vector() {
+    use brain_db_sdk::wire::cbor::le_bytes_to_f32_vec;
+    use brain_db_sdk::wire::types::EncodeVectorDirectRequest;
+
+    let refusal = invalid_argument("direct vector fixture refusal");
+    let input = json!({
+        "text": ASSERTION_UTTERANCE,
+        "source_context": {"said_at": source_minute_json(), "locale": "en-US"},
+        "vector": [0.25, -0.5],
+        "model_fingerprint": "0123456789abcdef0123456789abcdef"
+    })
+    .to_string();
+    let (status, body, mock) = scripted(
+        Script::refusing(&refusal),
+        "POST",
+        "/v1/memories/vector",
+        Some(&input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["engine_code"], "invalid_argument");
+    assert_eq!(mock.opcodes(), [Opcode::EncodeVectorDirectReq.as_u16()]);
+    let frames = mock.frames();
+    let bytes = request_body(&frames[0]);
+    let (request, consumed) =
+        from_cbor_prefix::<EncodeVectorDirectRequest>(bytes).expect("decode direct vector request");
+    assert_eq!(request.text, ASSERTION_UTTERANCE);
+    assert_eq!(
+        request.source_context,
+        Some(SourceContext {
+            said_at: Some(SOURCE_MINUTE),
+            locale: Some("en-US".into()),
+            ..SourceContext::default()
+        })
+    );
+    assert_eq!(
+        le_bytes_to_f32_vec(&bytes[consumed..]).expect("trailing embedding"),
+        [0.25, -0.5]
+    );
 }
 
 #[tokio::test]
@@ -4134,12 +4731,12 @@ async fn passthrough_recall_keeps_every_field() {
                 {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null}
             ],
             "exchange": [{
-                "memory_id": "170", "text": "first hit", "occurred_at_unix_nanos": null,
+                "memory_id": "170", "text": "first hit",
                 "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
             }],
             "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
             "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
-            "occurred_at_unix_nanos": null, "edges_out_count": 0, "edges_in_count": 0
+            "edges_out_count": 0, "edges_in_count": 0
         })
     );
     assert_eq!(body["memories"][1]["matched_statements"], json!([]));
@@ -4160,7 +4757,7 @@ async fn recall_text_opt_out_keeps_exchange_identity() {
     assert_eq!(
         body["memories"][0]["exchange"],
         json!([{
-            "memory_id": "170", "text": null, "occurred_at_unix_nanos": null,
+            "memory_id": "170", "text": null,
             "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
         }])
     );
@@ -4240,6 +4837,16 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
         failed_writes: 0,
         first_failure: None,
         latest_failure: None,
+        schema_rederivation: SchemaRederivationStatus {
+            schema_generation_id: SCHEMA_GENERATION,
+            state: SchemaRederivationState::Running,
+            scan_complete: false,
+            examined: u64::MAX,
+            replaced: DERIVATION_GENERATION,
+            skipped: u64::MAX - DERIVATION_GENERATION - 3,
+            pending: 2,
+            failed: 1,
+        },
     }
 }
 
@@ -4254,7 +4861,7 @@ async fn settlement_status_http_uses_the_addressed_actor() {
         "foreign selector reached Brain"
     );
 
-    let response = brain_edge::app::router(state)
+    let response = brain_edge::app::router(state.clone())
         .oneshot(
             Request::builder()
                 .uri("/v1/spaces/notes/status")
@@ -4277,6 +4884,15 @@ async fn settlement_status_http_uses_the_addressed_actor() {
     for field in ["first_failure", "latest_failure"] {
         assert_eq!(json.get(field), Some(&serde_json::Value::Null), "{field}");
     }
+    assert_eq!(
+        json["schema_rederivation"],
+        serde_json::json!({
+            "schema_generation_id": "ab".repeat(32), "state": "running", "scan_complete": false,
+            "examined": "18446744073709551615", "replaced": "9007199254740993",
+            "skipped": (u64::MAX - DERIVATION_GENERATION - 3).to_string(),
+            "pending": "2", "failed": "1"
+        })
+    );
     assert_eq!(json["receipt"]["op"], "space_status");
     assert_eq!(
         json["receipt"]["server_request_id"],
@@ -4285,15 +4901,37 @@ async fn settlement_status_http_uses_the_addressed_actor() {
             .expect("request ID")
     );
 
-    assert_eq!(script.opcodes(), [Opcode::SpaceStatusReq.as_u16()]);
-    let frame = &script.frames()[0];
-    let request: brain_db_sdk::wire::types::SpaceStatusRequest =
-        from_cbor_bytes(request_body(frame)).expect("status request");
-    let actor = request.act_as.expect("delegated actor");
-    assert_eq!(actor.namespace, "acme");
-    assert_eq!(actor.space, NAMED_KEY_SPACE);
-    assert_eq!(actor.subject, "");
-    assert_eq!(actor.grant, 0);
+    let head = brain_edge::app::router(state)
+        .oneshot(
+            Request::head("/v1/spaces/notes/status")
+                .body(Body::empty())
+                .expect("HEAD status request"),
+        )
+        .await
+        .expect("HEAD router response");
+    assert_eq!(head.status(), StatusCode::OK);
+    let head_id = ServerRequestId(u128::from(script.frames()[1].stream_id));
+    assert_eq!(
+        head.headers()["brain-server-request-id"]
+            .to_str()
+            .expect("HEAD request ID"),
+        head_id.to_string()
+    );
+    let bytes = axum::body::to_bytes(head.into_body(), 1 << 20)
+        .await
+        .expect("HEAD status body");
+    assert!(bytes.is_empty(), "HEAD must omit the status representation");
+
+    assert_eq!(script.opcodes(), [Opcode::SpaceStatusReq.as_u16(); 2]);
+    for frame in script.frames() {
+        let request: brain_db_sdk::wire::types::SpaceStatusRequest =
+            from_cbor_bytes(request_body(&frame)).expect("status request");
+        let actor = request.act_as.expect("delegated actor");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, NAMED_KEY_SPACE);
+        assert_eq!(actor.subject, "");
+        assert_eq!(actor.grant, 0);
+    }
 }
 
 fn recall_denied() -> ErrorResponse {

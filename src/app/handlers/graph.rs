@@ -12,9 +12,8 @@ use crate::dto::graph::{
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// `GET /v1/graph` — paginated export of the caller's typed graph as nodes +
-/// edges. Not RECALL: no cue, no ranking. Paginates the subject-anchored
-/// statement index and derives the entity set from traversal.
+/// `GET /v1/graph` — paginated export of the caller's typed graph as nodes and
+/// edges. Relation edges include their polarity and modality.
 pub async fn fetch(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -26,8 +25,7 @@ pub async fn fetch(
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.graph_fetch_frames(&req, &options).await;
-    let (frames, metadata) = split_answer(out)?;
+    let (frames, metadata) = split_answer(client.graph_fetch_frames(&req, &options).await)?;
     Ok(metadata.json(GraphPageDto::from_frames(frames)))
 }
 

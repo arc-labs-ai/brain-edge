@@ -57,7 +57,7 @@ use brain_db_sdk::wire::types::{
 ///
 /// [`ResolvedCredential::scope`]: super::ResolvedCredential::scope
 pub trait Scoped {
-    /// Overwrite the request's `act_as` with the resolved identity.
+    /// Overwrite `act_as` with the resolved identity and preserve the request payload.
     fn set_act_as(&mut self, act_as: Option<ActAs>);
 }
 
@@ -83,6 +83,7 @@ macro_rules! impl_scoped {
 // refuses any request type present in the first and absent from the second.
 impl_scoped!(
     EncodeRequest,
+    EncodeVectorDirectRequest,
     EntityCreateRequest,
     EntityGetRequest,
     EntityListRequest,
@@ -139,7 +140,6 @@ impl_scoped!(
     QueryExplainRequest,
     QueryTraceRequest,
     MaterializeProceduralRequest,
-    EncodeVectorDirectRequest,
     LlmCredentialPutRequest,
     LlmCredentialGetRequest,
     LlmCredentialDeleteRequest,

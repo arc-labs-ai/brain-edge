@@ -11,7 +11,7 @@
 
 use brain_db_sdk::wire::types::{
     EdgeKindWire, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
-    GraphNode, GraphNodeKindWire, LinkResponse, UnlinkResponse, WireMemoryId,
+    GraphNode, GraphNodeKindWire, LinkResponse, Modality, Polarity, UnlinkResponse, WireMemoryId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,11 @@ pub struct GraphEdgeDto {
     /// memory↔memory edge it repeats the kind name, so a renderer can label
     /// every edge uniformly off `label`.
     pub label: String,
+    /// Relation edges carry both qualifiers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polarity: Option<Polarity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modality: Option<Modality>,
 }
 
 impl From<GraphEdge> for GraphEdgeDto {
@@ -275,6 +280,8 @@ impl From<GraphEdge> for GraphEdgeDto {
             to_id: node_id_str(&e.to_id, to_kind),
             kind,
             label: e.label,
+            polarity: e.polarity,
+            modality: e.modality,
         }
     }
 }
@@ -393,6 +400,8 @@ mod graph_tests {
                 to_id: b,
                 kind,
                 label: name.to_string(),
+                polarity: None,
+                modality: None,
             });
             assert_eq!(e.kind, name, "kind {kind:?}");
             // Both ends are memories → 128-bit decimals, never UUIDs.
@@ -443,6 +452,8 @@ mod graph_tests {
             to_id: ent,
             kind: GraphEdgeKindWire::Mentions,
             label: String::new(),
+            polarity: None,
+            modality: None,
         });
         assert_eq!(e.kind, "mentions");
         assert_eq!(e.from_id, "7"); // memory → decimal
@@ -458,6 +469,8 @@ mod graph_tests {
             to_id: b,
             kind: GraphEdgeKindWire::Relation,
             label: "brain:works_at".into(),
+            polarity: Some(Polarity::Affirmed),
+            modality: Some(Modality::Actual),
         });
         assert_eq!(e.kind, "relation");
         assert!(e.from_id.contains('-') && e.to_id.contains('-'));

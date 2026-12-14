@@ -6,10 +6,10 @@
 //! canonical UUID strings.
 
 use brain_db_sdk::wire::types::{
-    EvidenceRefWire, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
-    RelationListFromRequest, RelationListFromResponseFrame, RelationListToRequest,
-    RelationListToResponseFrame, RelationSupersedeRequest, RelationSupersedeResponse,
-    RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
+    EvidenceRefWire, Modality, Polarity, RelationCreateRequest, RelationCreateResponse,
+    RelationGetRequest, RelationListFromRequest, RelationListFromResponseFrame,
+    RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
+    RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,10 @@ pub struct RelationDetailDto {
     pub relation_id: String,
     /// The relation type (`namespace:name`).
     pub relation_type: String,
+    /// Whether the relation is affirmed or denied.
+    pub polarity: Polarity,
+    /// The modality of the relation assertion.
+    pub modality: Modality,
     /// The `from` endpoint entity (UUID).
     pub from_entity: String,
     /// The `to` endpoint entity (UUID).
@@ -81,6 +85,8 @@ impl From<RelationView> for RelationDetailDto {
         Self {
             relation_id: uuid_string(&v.relation_id),
             relation_type: v.relation_type,
+            polarity: v.polarity,
+            modality: v.modality,
             from_entity: uuid_string(&v.from_entity),
             to_entity: uuid_string(&v.to_entity),
             confidence: v.confidence,
@@ -293,6 +299,8 @@ mod relation_tests {
             relation_id: [0x01u8; 16],
             chain_root: [0u8; 16],
             relation_type: "brain:works_at".into(),
+            polarity: Polarity::Denied,
+            modality: Modality::Scheduled,
             from_entity: [0x02u8; 16],
             to_entity: [0x03u8; 16],
             properties_blob: Vec::new(),
@@ -736,6 +744,8 @@ mod relation_authoring_tests {
             relation_id: [1u8; 16],
             chain_root: [9u8; 16],
             relation_type: "works_at".into(),
+            polarity: Polarity::Affirmed,
+            modality: Modality::Permitted,
             from_entity: [2u8; 16],
             to_entity: [3u8; 16],
             properties_blob: vec![0xbe, 0xef],

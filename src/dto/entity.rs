@@ -9,8 +9,9 @@ use brain_db_sdk::wire::types::{
     EntityListRequest, EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse,
     EntityRenameRequest, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
     EntityTombstoneResponse, EntityTypeListResponseFrame, EntityUnmergeRequest,
-    EntityUnmergeResponse, EntityUpdateRequest, EntityView, RelationTraverseRequest,
-    RelationTraverseResponseFrame, ResolutionOutcomeWire, TraversalPathWire,
+    EntityUnmergeResponse, EntityUpdateRequest, EntityView, Modality, Polarity,
+    RelationTraverseRequest, RelationTraverseResponseFrame, ResolutionOutcomeWire,
+    TraversalPathWire,
 };
 use serde::{Deserialize, Serialize};
 
@@ -482,6 +483,10 @@ pub struct TraversalStepDto {
     pub relation_type: String,
     /// Hop depth (`1`-based).
     pub depth: u32,
+    /// Whether the relation is affirmed or denied.
+    pub polarity: Polarity,
+    /// The relation's modality.
+    pub modality: Modality,
 }
 
 /// One full path (public JSON).
@@ -503,6 +508,8 @@ impl From<TraversalPathWire> for TraversalPathDto {
                     to: uuid_string(&s.to),
                     relation_type: s.relation_type,
                     depth: s.depth,
+                    polarity: s.polarity,
+                    modality: s.modality,
                 })
                 .collect(),
         }
@@ -860,6 +867,8 @@ mod entity_tests {
             to: [0x03u8; 16],
             relation_type: "brain:works_at".into(),
             depth: 1,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Habitual,
         };
         let frames = vec![
             RelationTraverseResponseFrame {

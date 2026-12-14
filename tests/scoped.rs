@@ -75,6 +75,7 @@ fn the_self_host_default_leaves_the_connection_as_the_identity() {
 fn a_client_supplied_act_as_is_discarded() {
     let mut req = MemoryInspectRequest {
         memory_id: 7,
+        trace: false,
         act_as: Some(ActAs {
             namespace: "victim".into(),
             space: "victim-space".into(),
@@ -111,6 +112,7 @@ fn every_scoped_request_type_round_trips() {
     let mut recall = recall_request();
     let mut inspect = MemoryInspectRequest {
         memory_id: 1,
+        trace: false,
         act_as: None,
     };
     ident.scope(&mut encode);

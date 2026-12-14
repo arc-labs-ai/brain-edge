@@ -105,6 +105,7 @@ impl OpeningReceipt {
 }
 
 fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
+    // The feed's timestamp records the notification. Source time belongs to the memory record.
     match event.journal.as_deref() {
         Some(SubscriptionJournalEvent::Lifecycle(body)) => Event::default()
             .event("lifecycle")

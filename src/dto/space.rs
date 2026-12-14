@@ -23,12 +23,14 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    Known, LifecycleFailureCause, LifecycleStage, SpaceCounts, SpaceCreateRequest,
-    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest,
-    SpaceListResponse, SpaceStateResponse, SpaceStatusFailure, SpaceStatusResponse,
-    StoreClassBytes, UnknownReason,
+    Known, LifecycleFailureCause, LifecycleStage, SchemaRederivationState,
+    SchemaRederivationStatus, SpaceCounts, SpaceCreateRequest, SpaceCreateResponse,
+    SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse,
+    SpaceStateResponse, SpaceStatusFailure, SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use serde::{Deserialize, Serialize};
+
+use super::hex_encode;
 
 /// Default page size for `GET /v1/spaces` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -409,7 +411,7 @@ impl From<SpaceStateResponse> for SpaceStateDto {
     }
 }
 
-/// Settlement watermarks and outstanding work for one exact space.
+/// Write settlement and active schema rebuild progress for one exact space.
 #[derive(Debug, Serialize)]
 pub struct SpaceStatusDto {
     pub accepted_write_lsn: String,
@@ -426,6 +428,7 @@ pub struct SpaceStatusDto {
     pub failed_writes: String,
     pub first_failure: Option<SpaceStatusFailureDto>,
     pub latest_failure: Option<SpaceStatusFailureDto>,
+    pub schema_rederivation: SchemaRederivationStatusDto,
 }
 
 impl From<SpaceStatusResponse> for SpaceStatusDto {
@@ -445,6 +448,35 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             failed_writes: value.failed_writes.to_string(),
             first_failure: value.first_failure.map(Into::into),
             latest_failure: value.latest_failure.map(Into::into),
+            schema_rederivation: value.schema_rederivation.into(),
+        }
+    }
+}
+
+/// Background rebuild progress for the active schema generation.
+#[derive(Debug, Serialize)]
+pub struct SchemaRederivationStatusDto {
+    pub schema_generation_id: String,
+    pub state: SchemaRederivationState,
+    pub scan_complete: bool,
+    pub examined: String,
+    pub replaced: String,
+    pub skipped: String,
+    pub pending: String,
+    pub failed: String,
+}
+
+impl From<SchemaRederivationStatus> for SchemaRederivationStatusDto {
+    fn from(value: SchemaRederivationStatus) -> Self {
+        Self {
+            schema_generation_id: hex_encode(&value.schema_generation_id),
+            state: value.state,
+            scan_complete: value.scan_complete,
+            examined: value.examined.to_string(),
+            replaced: value.replaced.to_string(),
+            skipped: value.skipped.to_string(),
+            pending: value.pending.to_string(),
+            failed: value.failed.to_string(),
         }
     }
 }

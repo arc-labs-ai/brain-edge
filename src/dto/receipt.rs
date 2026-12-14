@@ -1,6 +1,6 @@
-//! The receipt Brain attaches to every answer, as the HTTP surface reports it.
+//! Operation accounting and write derivation receipts on the HTTP surface.
 //!
-//! Accounting only: which operation ran, where its time went, what it read and
+//! Operation accounting records which operation ran, where its time went, what it read and
 //! wrote, and how it ended. The identity it ran under is not repeated here —
 //! `GET /v1/whoami` reports that — and Brain's internal namespace and space
 //! ids never leave the edge. Every enumerated value is a lowercase name.
@@ -12,11 +12,16 @@ use std::collections::BTreeMap;
 
 use brain_db_sdk::wire::envelope::{ProviderUsage, ReceiptOutcome, SchemaDecl};
 use brain_db_sdk::wire::opcode::Opcode;
-use brain_db_sdk::wire::types::ErrorCodeWire;
+use brain_db_sdk::wire::types::{
+    AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRowView, AdmitReceiptView,
+    AssertionId, ComposeReceiptView, DerivationReceiptView, DetectReceiptView, ErrorCodeWire,
+    ReceiptRows, SlotDowngradeView,
+};
 use brain_db_sdk::{BrainError, Receipt};
 use serde::de::value::{Error as DecodeError, U16Deserializer};
 use serde::{Deserialize, Serialize};
 
+use super::hex_encode;
 use crate::error::engine_code_slug;
 
 /// Receipt stage names, indexed by Brain's stage code.
@@ -278,6 +283,105 @@ impl TryFrom<&Receipt> for ReceiptDto {
             schema_decl: r.schema_decl.as_ref().map(SchemaDeclDto::from),
             outcome,
         })
+    }
+}
+
+/// Bounded detect, compose and admit results for a published assertion set.
+#[derive(Debug, Serialize)]
+pub struct DerivationReceiptDto {
+    pub schema_generation_id: String,
+    pub detect: DetectReceiptView,
+    pub compose: ComposeReceiptView,
+    pub admit: AdmitReceiptDto,
+}
+
+impl From<DerivationReceiptView> for DerivationReceiptDto {
+    fn from(receipt: DerivationReceiptView) -> Self {
+        Self {
+            schema_generation_id: hex_encode(&receipt.schema_generation_id),
+            detect: receipt.detect,
+            compose: receipt.compose,
+            admit: receipt.admit.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmitReceiptDto {
+    NotRun,
+    Failed(AdmitFailure),
+    Completed {
+        outcomes: ReceiptRows<AdmitReceiptRowDto>,
+        downgrades: ReceiptRows<SlotDowngradeView>,
+    },
+}
+
+impl From<AdmitReceiptView> for AdmitReceiptDto {
+    fn from(receipt: AdmitReceiptView) -> Self {
+        match receipt {
+            AdmitReceiptView::NotRun => Self::NotRun,
+            AdmitReceiptView::Failed(reason) => Self::Failed(reason),
+            AdmitReceiptView::Completed {
+                outcomes,
+                downgrades,
+            } => Self::Completed {
+                outcomes: ReceiptRows {
+                    rows: outcomes
+                        .rows
+                        .into_iter()
+                        .map(AdmitReceiptRowDto::from)
+                        .collect(),
+                    total: outcomes.total,
+                    returned: outcomes.returned,
+                },
+                downgrades,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdmitReceiptRowDto {
+    pub ordinal: u32,
+    pub disposition: AdmissionDispositionDto,
+}
+
+impl From<AdmitReceiptRowView> for AdmitReceiptRowDto {
+    fn from(row: AdmitReceiptRowView) -> Self {
+        let disposition = match row.disposition {
+            AdmissionDisposition::Admitted(id) => AdmissionDispositionDto::Admitted(id.into()),
+            AdmissionDisposition::Dropped(reason) => AdmissionDispositionDto::Dropped(reason),
+        };
+        Self {
+            ordinal: row.ordinal,
+            disposition,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionDispositionDto {
+    Admitted(AssertionIdDto),
+    Dropped(AdmissionReason),
+}
+
+/// The exact identity of a derived assertion in HTTP JSON.
+#[derive(Debug, Serialize)]
+pub struct AssertionIdDto {
+    pub memory_id: String,
+    pub generation: String,
+    pub ordinal: u32,
+}
+
+impl From<AssertionId> for AssertionIdDto {
+    fn from(id: AssertionId) -> Self {
+        Self {
+            memory_id: id.memory_id.to_string(),
+            generation: id.generation.to_string(),
+            ordinal: id.ordinal,
+        }
     }
 }
 

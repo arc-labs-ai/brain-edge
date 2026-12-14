@@ -14,7 +14,7 @@ use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::memory::{
     EncodeBody, EncodeResponseDto, EncodeVectorBody, ForgetBody, ForgetResponseDto,
     MaterializeProceduralBody, MaterializeProceduralResponseDto, MemoryInspectDto,
-    MemoryListPageDto, MemoryListQuery, RecallBody, RecallResponseDto,
+    MemoryInspectQuery, MemoryListPageDto, MemoryListQuery, RecallBody, RecallResponseDto,
 };
 use crate::dto::parse_memory_id;
 use crate::error::ApiError;
@@ -39,14 +39,11 @@ pub async fn encode(
     let mut builder = EncodeBuilder::new(body.text)
         .wait(body.wait.into())
         .allow_duplicates(body.allow_duplicates);
-    if let Some(speaker) = body.speaker {
-        builder = builder.speaker(speaker);
+    if let Some(source_context) = body.source_context {
+        builder = builder.source_context(source_context.into());
     }
     if let Some(sess) = body.session {
         builder = builder.session(sess);
-    }
-    if let Some(at) = body.occurred_at_unix_nanos {
-        builder = builder.occurred_at(at);
     }
     let mut req = builder.build();
     ident.scope(&mut req);
@@ -177,15 +174,18 @@ pub async fn inspect(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<MemoryInspectQuery>,
 ) -> Result<ReceiptJson<MemoryInspectDto>, ApiError> {
     let wire_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
 
-    let req = MemoryInspectRequest {
+    let mut req = MemoryInspectRequest {
         memory_id: wire_id,
-        act_as: ident.act_as.clone(),
+        act_as: None,
+        trace: query.trace,
     };
+    ident.scope(&mut req);
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.memory_inspect(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;

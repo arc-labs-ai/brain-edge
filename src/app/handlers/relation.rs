@@ -15,7 +15,7 @@ use crate::dto::relation::{
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// `GET /v1/relations/{id}` — fetch one relation by id.
+/// `GET /v1/relations/{id}` — fetch one relation with its polarity and modality.
 pub async fn get(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -36,6 +36,7 @@ pub async fn get(
 
 /// `GET /v1/entities/{id}/relations` — enumerate the relations touching an
 /// entity, in a chosen direction (`from`/outgoing or `to`/incoming).
+/// Each row carries the relation's polarity and modality.
 pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
