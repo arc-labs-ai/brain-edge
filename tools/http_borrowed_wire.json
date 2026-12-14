@@ -1,0 +1,640 @@
+{
+  "dtos": {
+    "CivilDateTime": {
+      "fields": [
+        {
+          "name": "year",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "month",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "day",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "hour",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "minute",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "second",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "nanosecond",
+          "serde": {},
+          "shape": "int"
+        }
+      ]
+    },
+    "ComposeReceiptRowView": {
+      "fields": [
+        {
+          "name": "ordinal",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "outcome",
+          "serde": {},
+          "shape": "ComposeDisposition"
+        }
+      ]
+    },
+    "DetectedSpanView": {
+      "fields": [
+        {
+          "name": "id",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "label",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "span",
+          "serde": {},
+          "shape": "Span"
+        },
+        {
+          "name": "score",
+          "serde": {},
+          "shape": "float"
+        }
+      ]
+    },
+    "Quantity": {
+      "fields": [
+        {
+          "name": "value",
+          "serde": {},
+          "shape": "float"
+        },
+        {
+          "name": "amount",
+          "serde": {},
+          "shape": "Span"
+        },
+        {
+          "name": "unit",
+          "serde": {},
+          "shape": "opt(Span)"
+        },
+        {
+          "name": "of",
+          "serde": {},
+          "shape": "opt(Span)"
+        },
+        {
+          "name": "approximate",
+          "serde": {},
+          "shape": "bool"
+        }
+      ]
+    },
+    "ReceiptRows": {
+      "fields": [
+        {
+          "name": "rows",
+          "serde": {
+            "deserialize_with": "deserialize_bounded_rows::<_, _, DERIVATION_RECEIPT_MAX_ROWS>"
+          },
+          "shape": "list(T)"
+        },
+        {
+          "name": "total",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "returned",
+          "serde": {},
+          "shape": "int"
+        }
+      ],
+      "parameters": [
+        "T"
+      ]
+    },
+    "SlotDowngradeView": {
+      "fields": [
+        {
+          "name": "ordinal",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "role",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "reason",
+          "serde": {},
+          "shape": "DowngradeReason"
+        }
+      ]
+    },
+    "SourceAttachment": {
+      "fields": [
+        {
+          "name": "kind",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "caption",
+          "serde": {
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(string)"
+        }
+      ]
+    },
+    "SourceDocument": {
+      "fields": [
+        {
+          "name": "id",
+          "serde": {
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(string)"
+        },
+        {
+          "name": "title",
+          "serde": {
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(string)"
+        }
+      ]
+    },
+    "Span": {
+      "fields": [
+        {
+          "name": "start",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "end",
+          "serde": {},
+          "shape": "int"
+        }
+      ]
+    }
+  },
+  "enums": {
+    "AdmissionReason": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "ComposeRejected",
+          "payload": "ComposeReason"
+        },
+        {
+          "name": "InvalidCitation"
+        },
+        {
+          "name": "InvalidReference"
+        },
+        {
+          "name": "CyclicReference"
+        },
+        {
+          "name": "InvalidRoleShape"
+        },
+        {
+          "name": "IncompatibleValue"
+        },
+        {
+          "name": "InvalidAssertion"
+        }
+      ]
+    },
+    "AdmitFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Deferred"
+        },
+        {
+          "name": "Deadline"
+        },
+        {
+          "name": "StaleAttempt"
+        },
+        {
+          "name": "OwnerRefused"
+        }
+      ]
+    },
+    "AssertionLiteral": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Text"
+        },
+        {
+          "name": "Integer",
+          "payload": "int"
+        },
+        {
+          "name": "Float",
+          "payload": "float"
+        },
+        {
+          "name": "Bool",
+          "payload": "bool"
+        }
+      ]
+    },
+    "ComposeDisposition": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Decoded"
+        },
+        {
+          "name": "Rejected",
+          "payload": "ComposeReason"
+        }
+      ]
+    },
+    "ComposeFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Deferred"
+        },
+        {
+          "name": "Deadline"
+        },
+        {
+          "name": "Provider"
+        },
+        {
+          "name": "InvalidOutput"
+        },
+        {
+          "name": "LimitExceeded"
+        }
+      ]
+    },
+    "ComposeReason": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "MalformedCandidate"
+        },
+        {
+          "name": "MalformedCitation"
+        },
+        {
+          "name": "MalformedTime"
+        },
+        {
+          "name": "MalformedQuantity"
+        },
+        {
+          "name": "LimitExceeded"
+        }
+      ]
+    },
+    "ComposeReceiptView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "NotRun"
+        },
+        {
+          "name": "Failed",
+          "payload": "ComposeFailure"
+        },
+        {
+          "fields": [
+            {
+              "name": "used",
+              "serde": {},
+              "shape": "ReceiptRows<int>"
+            },
+            {
+              "name": "unused",
+              "serde": {},
+              "shape": "ReceiptRows<int>"
+            },
+            {
+              "name": "outcomes",
+              "serde": {},
+              "shape": "ReceiptRows<ComposeReceiptRowView>"
+            }
+          ],
+          "name": "Completed"
+        }
+      ]
+    },
+    "DetectFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Deferred"
+        },
+        {
+          "name": "Deadline"
+        },
+        {
+          "name": "Provider"
+        },
+        {
+          "name": "InvalidOutput"
+        },
+        {
+          "name": "LimitExceeded"
+        }
+      ]
+    },
+    "DetectReceiptView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "NotRun"
+        },
+        {
+          "name": "Failed",
+          "payload": "DetectFailure"
+        },
+        {
+          "fields": [
+            {
+              "name": "findings",
+              "serde": {},
+              "shape": "ReceiptRows<DetectedSpanView>"
+            }
+          ],
+          "name": "Completed"
+        }
+      ]
+    },
+    "DowngradeReason": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "MissingEntityEvidence"
+        },
+        {
+          "name": "IncompatibleEntityEvidence"
+        },
+        {
+          "name": "UnresolvedEntity"
+        }
+      ]
+    },
+    "EntityProvenance": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Span",
+          "payload": "Span"
+        },
+        {
+          "name": "SourceRole",
+          "payload": "SourceRole"
+        }
+      ]
+    },
+    "FactType": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Event"
+        },
+        {
+          "name": "State"
+        },
+        {
+          "name": "Preference"
+        },
+        {
+          "name": "Attribute"
+        },
+        {
+          "name": "Relationship"
+        },
+        {
+          "name": "Rule"
+        }
+      ]
+    },
+    "LifecycleFailureCause": {
+      "serde": {},
+      "shape": "int",
+      "variants": [
+        {
+          "name": "PermanentProviderFailure",
+          "value": 0
+        },
+        {
+          "name": "RetryExhausted",
+          "value": 1
+        },
+        {
+          "name": "PublicationFailed",
+          "value": 2
+        },
+        {
+          "name": "InvalidData",
+          "value": 3
+        }
+      ]
+    },
+    "LifecycleStage": {
+      "serde": {},
+      "shape": "int",
+      "variants": [
+        {
+          "name": "Extraction",
+          "value": 0
+        },
+        {
+          "name": "EntityResolution",
+          "value": 1
+        },
+        {
+          "name": "StatementIndexing",
+          "value": 2
+        },
+        {
+          "name": "LexicalPublication",
+          "value": 3
+        },
+        {
+          "name": "StatementVectors",
+          "value": 4
+        },
+        {
+          "name": "AutoEdges",
+          "value": 5
+        },
+        {
+          "name": "TemporalEdges",
+          "value": 6
+        }
+      ]
+    },
+    "Modality": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Actual"
+        },
+        {
+          "name": "Habitual"
+        },
+        {
+          "name": "Planned"
+        },
+        {
+          "name": "Scheduled"
+        },
+        {
+          "name": "Hypothetical"
+        },
+        {
+          "name": "Permitted"
+        },
+        {
+          "name": "Desired"
+        }
+      ]
+    },
+    "Polarity": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Affirmed"
+        },
+        {
+          "name": "Denied"
+        }
+      ]
+    },
+    "Predicate": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Canonical",
+          "payload": "int"
+        },
+        {
+          "fields": [
+            {
+              "name": "surface",
+              "serde": {},
+              "shape": "Span"
+            }
+          ],
+          "name": "Unresolved"
+        }
+      ]
+    },
+    "SchemaRederivationState": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Idle"
+        },
+        {
+          "name": "Running"
+        },
+        {
+          "name": "Complete"
+        },
+        {
+          "name": "Failed"
+        }
+      ]
+    },
+    "SlotCitation": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Span",
+          "payload": "Span"
+        },
+        {
+          "name": "SourceRole",
+          "payload": "SourceRole"
+        }
+      ]
+    },
+    "SourceRole": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Speaker"
+        },
+        {
+          "name": "Listener"
+        },
+        {
+          "name": "Document"
+        }
+      ]
+    }
+  },
+  "source": {
+    "path": "rust/src/wire/types.rs",
+    "revision": "1ece586319b4df692c69424071e6975d2c06b0db",
+    "sha256": "c9b3806bc8bdc3f6b0dc699f13554983beb9c21394ae4245236234f6163aea35"
+  }
+}
