@@ -7,7 +7,7 @@ pub mod telemetry;
 
 use axum::Router;
 use axum::http::Method;
-use axum::routing::post;
+use axum::routing::{get, post};
 
 use crate::state::EdgeState;
 
@@ -133,6 +133,10 @@ fn credential_router() -> Router<EdgeState> {
         .route(
             "/v1/llm-credential/verify",
             post(handlers::llm_credential::verify),
+        )
+        .route(
+            "/v1/llm-credential/defaults",
+            get(handlers::llm_credential::defaults),
         )
 }
 

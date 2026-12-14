@@ -3971,7 +3971,7 @@ async fn put_without_model_uses_provider_default() {
         r#"{"provider":" OpenAI ","api_key":"fixture-key"}"#,
         brain_edge::config::ProviderDefaultModels::default(),
         "openai",
-        "gpt-4o-mini",
+        "gpt-6.2-sol",
         "https://api.openai.com/v1",
     )
     .await;
@@ -4020,6 +4020,33 @@ async fn default_model_comes_from_config() {
         "https://api.anthropic.com/v1",
     )
     .await;
+}
+
+#[tokio::test]
+async fn get_provider_defaults_returns_configured_models_before_registration() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(
+        EdgeConfig {
+            provider_default_models: brain_edge::config::ProviderDefaultModels::new(
+                "configured-openai".into(),
+                "configured-anthropic".into(),
+            )
+            .expect("valid configured models"),
+            ..config(addr)
+        },
+        Arc::new(AcceptingResolver),
+    );
+    let (status, body) = send(state, "GET", "/v1/llm-credential/defaults", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let operations = script.opcodes();
+    assert!(
+        operations.is_empty(),
+        "unexpected Brain operations: {operations:?}"
+    );
+    assert_eq!(
+        body,
+        json!({"openai": "configured-openai", "anthropic": "configured-anthropic"})
+    );
 }
 
 #[tokio::test]

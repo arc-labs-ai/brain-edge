@@ -191,6 +191,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason. `{space}` is the caller's own space as `/v1/whoami` names it (`space_id`, or `space` where set); anything else is `404` |
+| `GET` | `/v1/spaces/{space}/status` | — | Write settlement for the caller's addressed space, including `accepted_write_lsn`, `settled_through_lsn`, `settled`, pending and failure details, and active `schema_rederivation` progress. LSNs and counters are decimal strings. |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 Memory, statement, entity, relation and graph reads, including
@@ -235,12 +236,17 @@ write-only: nothing here returns the key itself.
 | -------- | ----------------------------- | ----------------------------------- | ------- |
 | `PUT` | `/v1/llm-credential` | `{ provider, api_key, model? }` | `{ provider, model, base_url, fingerprint, created_at }` — `created_at` is Unix seconds |
 | `GET` | `/v1/llm-credential` | — | `{ provider, model, fingerprint, created_at_unix_secs }` — or `404` when the namespace has none |
+| `GET` | `/v1/llm-credential/defaults` | — | `{ openai, anthropic }` — resolved deployment model names, available before registering a provider key |
 | `DELETE` | `/v1/llm-credential` | — | `{ deleted }` |
 | `POST` | `/v1/llm-credential/verify` | — | `{ status, valid, reason, provider }` — checks the key already stored |
 
 Omitting `model` or sending `null` selects the configured default for the
-provider. The response reports the model stored by Brain. An unsupported
-provider returns `422 validation.failed` with `provider` in `errors`. An engine
+provider. The built-ins are `gpt-6.2-sol` for OpenAI and `claude-haiku-4-5` for
+Anthropic. Set `BRAIN_EDGE_OPENAI_DEFAULT_MODEL` or
+`BRAIN_EDGE_ANTHROPIC_DEFAULT_MODEL` at startup to override either. The defaults
+read requires a tenant credential. The PUT response reports the model stored
+by Brain. An unsupported provider returns `422 validation.failed` with
+`provider` in `errors`. An engine
 store failure returns `502` with code `llm_credential.store_failed`. A
 namespace with no created space returns `409 space.not_created`: create a
 space first.
@@ -258,7 +264,7 @@ the provider-backed write stages are mandatory rather than optional enrichment.
 | `BRAIN_ADDR`                    | `127.0.0.1:7878` | Brain address — `ip:port` or a DNS `host:port` (e.g. `brain:7878`), resolved once at startup |
 | `BRAIN_EDGE_POOL_SIZE`          | `4`              | Connection-pool width per credential (must be ≥ 1) |
 | `BRAIN_EDGE_MAX_CREDENTIALS`    | `256`            | Cap on distinct cached credential pools (LRU-evicted) |
-| `BRAIN_EDGE_OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | Model for OpenAI registration when `model` is omitted |
+| `BRAIN_EDGE_OPENAI_DEFAULT_MODEL` | `gpt-6.2-sol` | Model for OpenAI registration when `model` is omitted |
 | `BRAIN_EDGE_ANTHROPIC_DEFAULT_MODEL` | `claude-haiku-4-5` | Model for Anthropic registration when `model` is omitted |
 | `BRAIN_EDGE_IDLE_TTL_SECS`      | `900`            | Idle credential pools are swept after this many seconds |
 | `BRAIN_EDGE_REQUEST_TIMEOUT_SECS` | `30`           | Per-request timeout; a stalled request returns `408` |

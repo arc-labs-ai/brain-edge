@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{LlmCredentialPutResponse, LlmCredentialView, VerifyOutcome};
 
+use crate::config::ProviderDefaultModels;
+use crate::provider::Upstream;
+
 /// The providers a tenant may register a key for.
 ///
 /// Derived from [`crate::provider::Upstream`] rather than
@@ -68,6 +71,22 @@ impl PutLlmCredentialRequest {
     pub fn validate(&self) -> Result<crate::provider::Upstream, UnsupportedProvider> {
         let provider = self.provider.trim().to_ascii_lowercase();
         crate::provider::Upstream::from_name(&provider).ok_or(UnsupportedProvider)
+    }
+}
+
+/// Resolved model names used when registration supplies no override.
+#[derive(Debug, Serialize)]
+pub struct LlmProviderDefaultsDto {
+    pub openai: String,
+    pub anthropic: String,
+}
+
+impl From<&ProviderDefaultModels> for LlmProviderDefaultsDto {
+    fn from(models: &ProviderDefaultModels) -> Self {
+        Self {
+            openai: Upstream::OpenAi.default_model(models).to_owned(),
+            anthropic: Upstream::Anthropic.default_model(models).to_owned(),
+        }
     }
 }
 

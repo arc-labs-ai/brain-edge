@@ -25,7 +25,7 @@
 //! persists it, and the confidentiality of that hop is the transport's job —
 //! Brain refuses a registration that is not TLS, mTLS or loopback.
 
-use axum::extract::State;
+use axum::extract::{Json, State};
 use axum::http::HeaderMap;
 use brain_db_sdk::wire::types::{
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
@@ -35,8 +35,8 @@ use brain_db_sdk::wire::types::{
 use crate::app::extract::{ApiJson, BodylessRoute, NoBody};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::llm_credential::{
-    DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, PutLlmCredentialDto,
-    PutLlmCredentialRequest,
+    DeleteLlmCredentialDto, LlmCredentialCheckDto, LlmCredentialDto, LlmProviderDefaultsDto,
+    PutLlmCredentialDto, PutLlmCredentialRequest,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -116,6 +116,18 @@ pub async fn get(
         ApiError::not_found("no LLM provider key is registered for this namespace")
     })?;
     Ok(metadata.json(LlmCredentialDto::from(view)))
+}
+
+/// `GET /v1/llm-credential/defaults` — the deployment's resolved provider models.
+///
+/// # Errors
+/// Propagates credential resolution and authentication failures.
+pub async fn defaults(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+) -> Result<Json<LlmProviderDefaultsDto>, ApiError> {
+    state.resolve(&headers).await?;
+    Ok(Json(state.provider_default_models().into()))
 }
 
 /// The removal route, for the refusal of a body it cannot act on.

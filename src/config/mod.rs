@@ -55,7 +55,7 @@ pub struct ProviderDefaultModels {
 impl Default for ProviderDefaultModels {
     fn default() -> Self {
         Self {
-            openai: "gpt-4o-mini".into(),
+            openai: "gpt-6.2-sol".into(),
             anthropic: "claude-haiku-4-5".into(),
         }
     }

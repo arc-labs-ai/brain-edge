@@ -262,8 +262,10 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
         Some(r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"sk-not-a-real-key"}"#),
     ),
     ("GET", "/v1/llm-credential", None),
+    ("GET", "/v1/llm-credential/defaults", None),
     ("DELETE", "/v1/llm-credential", None),
     ("GET", "/v1/spaces/example/state", None),
+    ("GET", "/v1/spaces/example/status", None),
     ("POST", "/v1/llm-credential/verify", None),
 ];
 
@@ -346,8 +348,8 @@ async fn the_route_table_covers_the_whole_surface() {
     //
     // Both consts up front: clippy's `items_after_statements` (denied here)
     // will not have a `const` introduced partway down a function body.
-    const REGISTERED_PATHS: usize = 42;
-    const SERVED_COMBOS: usize = 58;
+    const REGISTERED_PATHS: usize = 44;
+    const SERVED_COMBOS: usize = 60;
 
     let router_src = include_str!("../src/app/mod.rs");
     let registrations = router_src.matches(".route(").count();
