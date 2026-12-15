@@ -11,6 +11,13 @@
           "name": "kind",
           "serde": {},
           "shape": "AdmissionDiagnosticKind"
+        },
+        {
+          "name": "path",
+          "serde": {
+            "deserialize_with": "diagnostic_path"
+          },
+          "shape": "opt(string)"
         }
       ],
       "serde": {
@@ -103,16 +110,29 @@
           "name": "outcome",
           "serde": {},
           "shape": "ComposeDisposition"
-        },
-        {
-          "name": "time_path",
-          "serde": {
-            "default": true,
-            "skip_serializing_if": "Option::is_none"
-          },
-          "shape": "opt(TimeRejectionPath)"
         }
       ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
+    "ComposeRefusal": {
+      "fields": [
+        {
+          "name": "reason",
+          "serde": {},
+          "shape": "ComposeReason"
+        },
+        {
+          "name": "path",
+          "serde": {},
+          "shape": "string"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
       "source": "assertion"
     },
     "DetectedSpanView": {
@@ -294,6 +314,24 @@
       "source": "assertion",
       "variants": [
         {
+          "name": "StringifiedFieldRepaired"
+        },
+        {
+          "name": "QuoteNormalized"
+        },
+        {
+          "name": "MissingFactLink"
+        },
+        {
+          "name": "AmbiguousFactLink"
+        },
+        {
+          "name": "SelfFactLink"
+        },
+        {
+          "name": "InvalidFactLink"
+        },
+        {
           "name": "DeclaredRoleMismatch"
         },
         {
@@ -438,6 +476,9 @@
       "source": "assertion",
       "variants": [
         {
+          "name": "Stated"
+        },
+        {
           "name": "Observed"
         },
         {
@@ -483,7 +524,7 @@
         },
         {
           "name": "Rejected",
-          "payload": "ComposeReason"
+          "payload": "ComposeRefusal"
         }
       ]
     },
@@ -516,6 +557,36 @@
       },
       "source": "assertion",
       "variants": [
+        {
+          "name": "QuoteNotFound"
+        },
+        {
+          "name": "QuoteAmbiguous"
+        },
+        {
+          "name": "InvalidPredicate"
+        },
+        {
+          "name": "InvalidSource"
+        },
+        {
+          "name": "InvalidFactTime"
+        },
+        {
+          "name": "InvalidEdtf"
+        },
+        {
+          "name": "DurationRangeMismatch"
+        },
+        {
+          "name": "ActualAfterCreatedAt"
+        },
+        {
+          "name": "UnsplitTimeRange"
+        },
+        {
+          "name": "InvalidSchema"
+        },
         {
           "name": "MalformedCandidate"
         },
@@ -779,6 +850,9 @@
         },
         {
           "name": "Counterfactual"
+        },
+        {
+          "name": "Recommended"
         }
       ]
     },
@@ -939,78 +1013,6 @@
         }
       ]
     },
-    "TimeRejectionPath": {
-      "serde": {},
-      "source": "assertion",
-      "variants": [
-        {
-          "name": "Time",
-          "serde": {
-            "rename": "time"
-          }
-        },
-        {
-          "name": "Text",
-          "serde": {
-            "rename": "time.text"
-          }
-        },
-        {
-          "name": "Value",
-          "serde": {
-            "rename": "time.value"
-          }
-        },
-        {
-          "name": "Span",
-          "serde": {
-            "rename": "time.span"
-          }
-        },
-        {
-          "name": "Precision",
-          "serde": {
-            "rename": "time.precision"
-          }
-        },
-        {
-          "name": "Zone",
-          "serde": {
-            "rename": "time.zone"
-          }
-        },
-        {
-          "name": "Approximate",
-          "serde": {
-            "rename": "time.approximate"
-          }
-        },
-        {
-          "name": "Anchor",
-          "serde": {
-            "rename": "time.anchor"
-          }
-        },
-        {
-          "name": "AnchorTarget",
-          "serde": {
-            "rename": "time.anchor.target"
-          }
-        },
-        {
-          "name": "AnchorRelation",
-          "serde": {
-            "rename": "time.anchor.relation"
-          }
-        },
-        {
-          "name": "AnchorOffset",
-          "serde": {
-            "rename": "time.anchor.offset"
-          }
-        }
-      ]
-    },
     "Zone": {
       "serde": {
         "rename_all": "snake_case"
@@ -1033,19 +1035,24 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "1ece586319b4df692c69424071e6975d2c06b0db",
-    "sha256": "c9b3806bc8bdc3f6b0dc699f13554983beb9c21394ae4245236234f6163aea35"
+    "revision": "da6eed7b10c725940925f5dd8da5f922f41d3c67",
+    "sha256": "0995b617b09855a1192598aa4f159f8892e0ef0fdbe40209665833db8c002514"
   },
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "27c48a82993b0caf44e9e60976e392c26b6cfbd8",
-      "sha256": "8d6993bf519e2b34644e26546275c98ec804a91da0e3f11a904c36c99c3ff36f"
+      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
+      "sha256": "08498c61c2bdcce105ee8f261d19f7ed6ac5dccb75dcc15e6970d54cf287b1f8"
+    },
+    "assertion_path": {
+      "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
+      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
+      "sha256": "9157452216eb24c03d4ebd4d97f4712454402db5c096d5b4197e9cf74821ea50"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "27c48a82993b0caf44e9e60976e392c26b6cfbd8",
-      "sha256": "bea2b80fdf0b40cc96831d7b97e352dcf86e963adb96416f81771e9ce44795f4"
+      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
+      "sha256": "060add811fb0f76288455b14a4a790df47cdb0e5f5892b756bd7097669fcae92"
     }
   }
 }
