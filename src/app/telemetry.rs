@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use brain_db_sdk::wire::types::ClientRequestId;
 use brain_db_sdk::{
     Answered, BrainError, CallOptions, ConnectionInfo, Receipt, ServerRequestId, TraceContext,
 };
@@ -18,6 +19,16 @@ pub fn call_options(
     headers: &HeaderMap,
     identity: &ResolvedCredential,
     connection: &ConnectionInfo,
+) -> Result<CallOptions, ApiError> {
+    call_options_with_client_request_id(headers, identity, connection, None)
+}
+
+/// Resolve transport headers and forward an explicitly supplied memory write ID.
+pub fn call_options_with_client_request_id(
+    headers: &HeaderMap,
+    identity: &ResolvedCredential,
+    connection: &ConnectionInfo,
+    client_request_id: Option<ClientRequestId>,
 ) -> Result<CallOptions, ApiError> {
     let idempotency_key = if let Some(key) = headers.get("idempotency-key") {
         let bytes = key.as_bytes();
@@ -41,6 +52,7 @@ pub fn call_options(
     Ok(CallOptions {
         idempotency_key,
         trace_context,
+        client_request_id,
     })
 }
 

@@ -62,7 +62,14 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("POST", "/v1/memories", Some(r#"{"text":"x"}"#)),
     ("GET", "/v1/memories", None),
     ("DELETE", "/v1/memories", Some(r#"{"memory_id":"1"}"#)),
+    ("GET", "/v1/memories/1", None),
     ("GET", "/v1/memories/1/inspect", None),
+    ("GET", "/v1/memories/65536/history", None),
+    ("GET", "/v1/memories/1/similar", None),
+    ("GET", "/v1/memories/1/related", None),
+    ("POST", "/v1/memories/1/supersede", Some(r#"{"text":"x"}"#)),
+    ("POST", "/v1/memories/1/restore", None),
+    ("POST", "/v1/memories/1/reextract", None),
     ("POST", "/v1/recall", Some(r#"{"query":"x"}"#)),
     (
         "POST",
@@ -143,9 +150,10 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("POST", "/v1/spaces", Some("{}")),
     ("GET", "/v1/spaces", None),
     ("DELETE", "/v1/spaces", None),
-    // Session lifecycle. A session has an id, so create and delete name one.
-    ("POST", "/v1/sessions", Some(r#"{"session_id":7}"#)),
+    // Sessions in the caller's effective space.
+    ("POST", "/v1/sessions", Some(r#"{"session_id":"7"}"#)),
     ("GET", "/v1/sessions", None),
+    ("GET", "/v1/sessions/7", None),
     ("DELETE", "/v1/sessions/7", None),
     // Surgical schema drop.
     ("DELETE", "/v1/schema/predicate/works_at", None),
@@ -264,6 +272,7 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("GET", "/v1/llm-credential", None),
     ("DELETE", "/v1/llm-credential", None),
     ("GET", "/v1/spaces/example/state", None),
+    ("GET", "/v1/spaces/example/status", None),
     ("POST", "/v1/llm-credential/verify", None),
 ];
 
@@ -346,8 +355,8 @@ async fn the_route_table_covers_the_whole_surface() {
     //
     // Both consts up front: clippy's `items_after_statements` (denied here)
     // will not have a `const` introduced partway down a function body.
-    const REGISTERED_PATHS: usize = 42;
-    const SERVED_COMBOS: usize = 58;
+    const REGISTERED_PATHS: usize = 50;
+    const SERVED_COMBOS: usize = 67;
 
     let router_src = include_str!("../src/app/mod.rs");
     let registrations = router_src.matches(".route(").count();

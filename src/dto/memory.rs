@@ -12,16 +12,21 @@ use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
     EncodeGraphEdge, EncodeGraphNode, EncodeResponse, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord, EncodeTrace, EncodeTraceArtifacts,
-    EncodeTraceStage, EncodeTraceStageStatus, EncodeVectorDirectRequest, ForgetResponse,
-    MatchedStatement, MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
-    MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest,
-    MemoryListSortWire, MemoryListTimeAxisWire, MemoryResult, RankedItemKindWire,
-    RecallCandidateKind, RecallResponseFrame as RecallResponseFrameWire, RecallScopeWire,
-    RecallTrace, RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics,
-    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceFilterChain,
-    RecallTraceProjectorDropCause, RecallTraceReadStrategy, RecallTraceResolutionOutcome,
-    RecallTraceRetrieverStatus, ResolvedCell, RetrieverNameWire, ShapeDispositionWire, StageKind,
-    WaitMode, WantWire, WireMemoryId,
+    EncodeTraceStage, EncodeTraceStageStatus, EncodeVectorDirectRequest, ForgetResponse, Known,
+    MatchedQuestion, MatchedStatement, MaterializeProceduralRequest, MaterializeProceduralResponse,
+    MemoryEdgeWire, MemoryGetResponse, MemoryHistoryEntry, MemoryHistoryKind, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryInspectResponse, MemoryKindWire, MemoryLifecycleWire,
+    MemoryListDirWire, MemoryListItem, MemoryListPipelineWire, MemoryListRequest,
+    MemoryListResponseFrame, MemoryListSortWire, MemoryListStateWire, MemoryListTotalWire,
+    MemoryPipelineDetailWire, MemoryPipelineWire, MemoryRelatedGroupKind, MemoryRelatedRequest,
+    MemoryRelatedResponse, MemoryResult, MemoryRowCounts, MemorySimilarRequest,
+    MemorySimilarResponse, MemorySourceWire, MemorySupersedeResponse, RankedItemKindWire,
+    RecallCandidateKind, RecallResponseFrame as RecallResponseFrameWire, RecallTrace,
+    RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason,
+    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
+    RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
+    ReextractOutcome, ReextractResponse, ResolvedCell, RestoreOutcome, RestoreResponse,
+    RetrieverNameWire, ShapeDispositionWire, StageKind, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -29,9 +34,17 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 
-use super::{hex_decode, hex_encode, parse_memory_id, uuid_string};
+use super::statement::StatementObjectDto;
+use super::{DecimalU64, hex_decode, hex_encode, parse_memory_id, uuid_string};
+use brain_db_sdk::wire::types::{
+    InspectEntityWire, InspectIndexNameWire, InspectIndexWire, InspectKeywordWire,
+    InspectOccurrenceWire, InspectQuestionWire, InspectRelationStateWire, InspectRelationWire,
+    InspectStatementWire, MemoryInspectInclude, MemoryInspectRequest, MemoryInspectSection,
+    MemoryInspectSectionName, StatementKindWire,
+};
 
 // ---- names ----------------------------------------------------------------
 //
@@ -141,25 +154,6 @@ impl From<StageKind> for StageKindDto {
             StageKind::AutoEdge => Self::AutoEdge,
             StageKind::TemporalEdge => Self::TemporalEdge,
             StageKind::Extractor => Self::Extractor,
-        }
-    }
-}
-
-/// The requested read scope for recall.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecallScopeDto {
-    /// Read the caller's exact space.
-    Space,
-    /// Refused by Brain with InvalidArgument.
-    Namespace,
-}
-
-impl From<RecallScopeDto> for RecallScopeWire {
-    fn from(scope: RecallScopeDto) -> Self {
-        match scope {
-            RecallScopeDto::Space => Self::Space,
-            RecallScopeDto::Namespace => Self::Namespace,
         }
     }
 }
@@ -299,53 +293,17 @@ impl From<EmptyReasonWire> for EmptyReasonDto {
     }
 }
 
-/// The order `GET /v1/memories` walks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryListSortDto {
-    Created,
-    Salience,
-    Occurred,
-    LastAccessed,
-}
-
-impl From<MemoryListSortDto> for MemoryListSortWire {
-    fn from(sort: MemoryListSortDto) -> Self {
-        match sort {
-            MemoryListSortDto::Created => Self::Created,
-            MemoryListSortDto::Salience => Self::Salience,
-            MemoryListSortDto::Occurred => Self::Occurred,
-            MemoryListSortDto::LastAccessed => Self::LastAccessed,
-        }
-    }
-}
-
-/// The time axis `from_unix_nanos` / `to_unix_nanos` bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryListTimeAxisDto {
-    Created,
-    Occurred,
-}
-
-impl From<MemoryListTimeAxisDto> for MemoryListTimeAxisWire {
-    fn from(axis: MemoryListTimeAxisDto) -> Self {
-        match axis {
-            MemoryListTimeAxisDto::Created => Self::Created,
-            MemoryListTimeAxisDto::Occurred => Self::Occurred,
-        }
-    }
-}
-
 /// `POST /v1/memories` body.
 #[derive(Debug, Deserialize)]
 pub struct EncodeBody {
+    /// Opaque caller request ID (1–128 UTF-8 bytes), stored as the memory's source.
+    pub client_request_id: Option<String>,
     pub speaker: Option<String>,
     /// The text to remember.
     pub text: String,
-    /// Optional session id.
+    /// Optional session ID as a canonical decimal string.
     #[serde(default)]
-    pub session: Option<u64>,
+    pub session: Option<DecimalU64>,
     /// Optional event time, unix nanoseconds.
     ///
     /// Spelled with its unit, like every other temporal field on this surface
@@ -360,6 +318,42 @@ pub struct EncodeBody {
     pub allow_duplicates: bool,
 }
 
+/// `POST /v1/memories/{id}/supersede` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySupersedeBody {
+    pub text: String,
+    pub speaker: Option<String>,
+    /// Optional session ID as a canonical decimal string.
+    pub session: Option<DecimalU64>,
+    pub occurred_at_unix_nanos: Option<u64>,
+    pub client_request_id: Option<String>,
+}
+
+/// Receipt for one atomic replacement.
+#[derive(Debug, Serialize)]
+pub struct MemorySupersedeResponseDto {
+    pub memory_id: String,
+    pub superseded_id: String,
+    pub lsn: String,
+    pub pending_stages: Vec<StageKindDto>,
+}
+
+impl From<MemorySupersedeResponse> for MemorySupersedeResponseDto {
+    fn from(response: MemorySupersedeResponse) -> Self {
+        Self {
+            memory_id: response.memory_id.to_string(),
+            superseded_id: response.superseded_id.to_string(),
+            lsn: response.lsn.to_string(),
+            pending_stages: response
+                .pending_stages
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        }
+    }
+}
+
 /// `POST /v1/memories` response.
 #[derive(Debug, Serialize)]
 pub struct EncodeResponseDto {
@@ -369,10 +363,12 @@ pub struct EncodeResponseDto {
     pub kind: MemoryKindDto,
     pub created_at_unix_nanos: u64,
     pub auto_edges_added: u32,
-    pub lsn: u64,
+    /// WAL position as a decimal string.
+    pub lsn: String,
     /// The space the memory was written to, as the deployment names it.
     pub space_id: String,
-    pub session_id: u64,
+    /// Session ID as a decimal string.
+    pub session_id: String,
     pub edges_out_count: u32,
     pub embedding_model_fp: String,
     pub pending_stages: Vec<StageKindDto>,
@@ -387,9 +383,9 @@ impl EncodeResponseDto {
     #[must_use]
     pub fn new(r: EncodeResponse, space_id: String) -> Self {
         Self {
-            lsn: r.lsn,
+            lsn: r.lsn.to_string(),
             space_id,
-            session_id: r.session_id,
+            session_id: r.session_id.to_string(),
             edges_out_count: r.edges_out_count,
             embedding_model_fp: hex_encode(&r.embedding_model_fp),
             pending_stages: r.pending_stages.into_iter().map(Into::into).collect(),
@@ -407,6 +403,7 @@ impl EncodeResponseDto {
 
 /// `POST /v1/recall` body.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecallBody {
     /// The cue to recall against.
     pub query: String,
@@ -414,25 +411,7 @@ pub struct RecallBody {
     pub max_results: Option<u32>,
     #[serde(default)]
     pub subject: Option<String>,
-    /// Recall reads the caller's exact space when `scope` is omitted or `space`.
-    /// Brain refuses `namespace` with InvalidArgument ("recall requires exactly one space").
-    /// See `brain-db/crates/brain-server/src/network/dispatch.rs:1062`.
-    #[serde(default)]
-    pub scope: Option<RecallScopeDto>,
-    /// Ask for Brain's read-pipeline trace alongside the hits: which
-    /// retrievers ran, what each contributed, how the filter chain narrowed
-    /// the candidates, and where the latency went.
-    ///
-    /// Off by default and free when off — the server only builds the trace
-    /// when the request asks for it. All three SDKs have exposed this
-    /// parameter since they were written; the edge never read it, so it was
-    /// serialized, ignored, and the `trace` field came back null every time.
-    ///
-    /// It is a large response, and the size does NOT follow `max_results`:
-    /// the trace reports every candidate each retriever lane considered, so it
-    /// grows with the space being searched. A three-hit recall over ~700
-    /// memories measures ~121 KB, nearly all of it per-lane candidate lists.
-    /// Fine for debugging one bad answer; not something to leave on.
+    /// Include the read-pipeline trace and matched questions by memory ID.
     #[serde(default)]
     pub include_trace: Option<bool>,
     /// Enable one-hop graph scoring. Defaults to true.
@@ -452,14 +431,21 @@ pub struct RecallBody {
     pub claims_cursor: Option<String>,
     #[serde(default)]
     pub confidence_threshold: Option<f32>,
+    /// Session IDs as canonical decimal strings.
     #[serde(default)]
-    pub session_filter: Option<Vec<u64>>,
+    pub session_filter: Option<Vec<DecimalU64>>,
     #[serde(default)]
     pub age_bound_unix_nanos: Option<u64>,
     #[serde(default)]
     pub as_of_record_time_unix_nanos: Option<u64>,
     #[serde(default)]
-    pub kind_filter: Option<Vec<MemoryKindDto>>,
+    pub kinds: Vec<MemoryKindDto>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub entity: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub salience_floor: Option<f32>,
 }
@@ -476,26 +462,26 @@ impl RecallBody {
         }
     }
 
-    /// The kind filter as Brain takes it.
-    ///
-    /// # Errors
-    /// `unknown` in the list.
-    pub fn kind_filter(&self) -> Result<Option<Vec<MemoryKindWire>>, String> {
-        self.kind_filter
-            .as_ref()
-            .map(|kinds| kinds.iter().map(|k| MemoryKindWire::try_from(*k)).collect())
-            .transpose()
+    pub fn kinds(&self) -> Result<Vec<MemoryKindWire>, InvalidListField> {
+        self.kinds
+            .iter()
+            .map(|kind| {
+                MemoryKindWire::try_from(*kind)
+                    .map_err(|_| ("kinds", "contains an unsupported memory kind"))
+            })
+            .collect()
+    }
+
+    pub fn entity(&self) -> Result<Option<[u8; 16]>, InvalidListField> {
+        self.entity.as_deref().map(list_entity).transpose()
+    }
+
+    pub fn state(&self) -> Result<MemoryListStateWire, InvalidListField> {
+        Ok(list_enum(self.state.as_deref(), "state")?.unwrap_or_default())
     }
 }
 
-/// One recalled memory in the response.
-///
-/// Hits keep the order Brain ranked them in. That order follows `fused_score`
-/// descending, with three exceptions Brain applies after fusion: when the
-/// reranker ran, a hit's place is a blend of its normalized `fused_score` and
-/// `rerank_score`; a list-intent query's diversity pass moves near-duplicates
-/// down; and graph-only hits off the query's topic go behind every other hit.
-/// `similarity_score` never decides the order.
+/// One recalled memory in Brain’s ranked order.
 #[derive(Debug, Serialize)]
 pub struct MemoryHit {
     pub speaker: Option<String>,
@@ -505,38 +491,39 @@ pub struct MemoryHit {
     /// retriever lane only, or `0` when the hit came from other lanes.
     /// Hit order is independent of this score.
     pub similarity_score: f32,
-    /// Reciprocal-rank fusion of every retriever lane that found this hit:
-    /// the primary ranking score, higher first. An unbounded sum, not a
-    /// probability: it grows with the number of lanes that agree. Always
-    /// present.
+    /// The ranking score, using the rerank score when present.
+    pub score: f32,
+    /// Reciprocal-rank fusion score from the retriever lanes that found this hit.
     pub fused_score: f32,
     /// The cross-encoder reranker's raw score for this hit. `null` when the
     /// reranker did not score it: the reranker did not run for this recall,
     /// the hit was outside its window, or it is a write not yet committed.
     pub rerank_score: Option<f32>,
     pub confidence: f32,
-    pub salience: f32,
+    pub salience_now: f32,
     pub kind: MemoryKindDto,
     pub created_at_unix_nanos: u64,
-    /// What this memory is connected to, when the request set
-    /// `include_graph`. Omitted entirely otherwise, so a caller that did not
-    /// ask sees exactly the response it always saw.
+    /// Graph enrichment when enabled by `include_graph` and available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<RecallGraphDto>,
     /// The deployment's name for the memory's space, or `null` if the edge
     /// cannot determine the name.
     pub space_id: Option<String>,
-    pub session_id: u64,
-    pub last_accessed_at_unix_nanos: u64,
+    pub session_id: String,
+    pub session_ordinal: Option<u64>,
+    pub lifecycle: MemoryLifecycleDto,
+    pub counts: Known<MemoryRowCounts>,
+    pub pipeline: MemoryPipelineWire,
     pub edges: Option<Vec<RecallEdgeDto>>,
     pub contributing_retrievers: Vec<RetrieverNameDto>,
     /// Extracted statements that helped surface this hit. Empty when none matched.
     pub matched_statements: Vec<MatchedStatementDto>,
+    pub matched_question: Option<MatchedQuestion>,
     /// Source turns in session order, with the recalled memory marked.
     pub exchange: Vec<ExchangeMemberDto>,
     pub salience_initial: f32,
-    pub access_count: u32,
-    pub lsn: u64,
+    /// WAL position as a decimal string.
+    pub lsn: String,
     pub flags: u32,
     pub consolidated_at_unix_nanos: Option<u64>,
     pub occurred_at_unix_nanos: Option<u64>,
@@ -583,8 +570,11 @@ impl MemoryHit {
         Self {
             speaker: m.speaker,
             space_id: spaces.name(&m.space_id),
-            session_id: m.session_id,
-            last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
+            session_id: m.session_id.to_string(),
+            session_ordinal: m.session_ordinal,
+            lifecycle: m.lifecycle.into(),
+            counts: m.counts,
+            pipeline: m.pipeline,
             edges: m
                 .edges
                 .map(|edges| edges.into_iter().map(RecallEdgeDto::from).collect()),
@@ -593,6 +583,7 @@ impl MemoryHit {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            matched_question: m.matched_question,
             matched_statements: m
                 .matched_statements
                 .into_iter()
@@ -611,8 +602,7 @@ impl MemoryHit {
                 })
                 .collect(),
             salience_initial: m.salience_initial,
-            access_count: m.access_count,
-            lsn: m.lsn,
+            lsn: m.lsn.to_string(),
             flags: m.flags,
             consolidated_at_unix_nanos: m.consolidated_at_unix_nanos,
             occurred_at_unix_nanos: m.occurred_at_unix_nanos,
@@ -621,10 +611,11 @@ impl MemoryHit {
             memory_id: m.memory_id.to_string(),
             text: m.text,
             similarity_score: m.similarity_score,
+            score: m.rerank_score.unwrap_or(m.fused_score),
             fused_score: m.fused_score,
             rerank_score: m.rerank_score,
             confidence: m.confidence,
-            salience: m.salience,
+            salience_now: m.salience_now,
             kind: m.kind.into(),
             created_at_unix_nanos: m.created_at_unix_nanos,
             graph: m.graph.map(RecallGraphDto::from),
@@ -925,6 +916,20 @@ impl RecallResponseDto {
             response.cumulative_count = frame.cumulative_count;
             response.estimated_remaining = frame.estimated_remaining;
         }
+        if let Some(trace) = &mut response.trace {
+            trace.matched_questions = response
+                .memories
+                .iter()
+                .filter_map(|hit| {
+                    hit.matched_question
+                        .as_ref()
+                        .map(|question| RecallTraceMatchedQuestionDto {
+                            memory_id: hit.memory_id.clone(),
+                            question: question.clone(),
+                        })
+                })
+                .collect();
+        }
         response
     }
 }
@@ -963,6 +968,62 @@ pub struct ForgetResponseDto {
     pub memory_id: String,
     pub was_already_forgotten: bool,
     pub edges_removed: u32,
+    /// Restore deadline in Unix nanoseconds, or null when no deadline exists.
+    pub restore_until: Option<u64>,
+}
+
+/// `POST /v1/memories/{id}/restore` response.
+#[derive(Debug, Serialize)]
+pub struct MemoryRestoreResponseDto {
+    pub memory_id: String,
+    pub outcome: MemoryRestoreOutcomeDto,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryRestoreOutcomeDto {
+    Restored,
+    AlreadyActive,
+}
+
+impl From<RestoreResponse> for MemoryRestoreResponseDto {
+    fn from(response: RestoreResponse) -> Self {
+        Self {
+            memory_id: response.memory_id.to_string(),
+            outcome: match response.outcome {
+                RestoreOutcome::Restored => MemoryRestoreOutcomeDto::Restored,
+                RestoreOutcome::AlreadyActive => MemoryRestoreOutcomeDto::AlreadyActive,
+            },
+        }
+    }
+}
+
+/// `POST /v1/memories/{id}/reextract` response.
+#[derive(Debug, Serialize)]
+pub struct MemoryReextractResponseDto {
+    pub memory_id: String,
+    pub outcome: MemoryReextractOutcomeDto,
+    pub write_lsn: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReextractOutcomeDto {
+    Queued,
+    AlreadyExtracted,
+}
+
+impl From<ReextractResponse> for MemoryReextractResponseDto {
+    fn from(response: ReextractResponse) -> Self {
+        Self {
+            memory_id: response.memory_id.to_string(),
+            outcome: match response.outcome {
+                ReextractOutcome::Queued => MemoryReextractOutcomeDto::Queued,
+                ReextractOutcome::AlreadyExtracted => MemoryReextractOutcomeDto::AlreadyExtracted,
+            },
+            write_lsn: response.write_lsn.to_string(),
+        }
+    }
 }
 
 impl From<ForgetResponse> for ForgetResponseDto {
@@ -971,215 +1032,866 @@ impl From<ForgetResponse> for ForgetResponseDto {
             memory_id: r.memory_id.to_string(),
             was_already_forgotten: r.was_already_forgotten,
             edges_removed: r.edges_removed,
+            restore_until: r.restore_until,
         }
     }
 }
 
 // ---- memory list (GET /v1/memories) --------------------------------------
 
-/// Default and max page size for `GET /v1/memories`.
-const LIST_DEFAULT_LIMIT: u32 = 50;
-
-/// `GET /v1/memories` query parameters — a non-ranked, paginated enumeration
-/// of the caller's memories. Brain validates the supported filter combinations.
+/// `GET /v1/memories` query parameters.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryListQuery {
-    /// Page size (default 50).
-    #[serde(default)]
-    pub limit: Option<u32>,
-    /// Opaque keyset cursor (hex) from a previous page's `next_cursor`.
-    #[serde(default)]
-    pub cursor: Option<String>,
-    /// `desc` (default, newest first) or `asc`.
-    #[serde(default)]
-    pub dir: Option<String>,
-    /// Include tombstoned memories (default false).
-    #[serde(default)]
-    pub include_tombstoned: Option<bool>,
-    #[serde(default)]
-    pub sort: Option<MemoryListSortDto>,
-    #[serde(default)]
-    pub kinds: Option<String>,
-    #[serde(default)]
-    pub time_axis: Option<MemoryListTimeAxisDto>,
-    #[serde(default)]
-    pub from_unix_nanos: u64,
-    #[serde(default)]
-    pub to_unix_nanos: u64,
-    #[serde(default)]
-    pub salience_min: Option<f32>,
-    #[serde(default)]
-    pub salience_max: Option<f32>,
-    #[serde(default)]
-    pub text_contains: String,
+    limit: Option<String>,
+    cursor: Option<String>,
+    dir: Option<String>,
+    sort: Option<String>,
+    q: Option<String>,
+    kinds: Option<String>,
+    state: Option<String>,
+    pipeline: Option<String>,
+    speaker: Option<String>,
+    entity: Option<String>,
+    session: Option<String>,
+    ids: Option<String>,
+    created_from: Option<String>,
+    created_to: Option<String>,
 }
 
+type InvalidListField = (&'static str, &'static str);
+
 impl MemoryListQuery {
-    /// Build the wire request. Fails on a malformed cursor or `dir`.
-    pub fn to_request(&self) -> Result<MemoryListRequest, String> {
-        let limit = self.limit.unwrap_or(LIST_DEFAULT_LIMIT);
-        let dir = match self.dir.as_deref().map(str::trim) {
-            None | Some("" | "desc") => MemoryListDirWire::Desc,
+    pub fn into_request(self) -> Result<MemoryListRequest, InvalidListField> {
+        let limit = super::bounded(
+            "limit",
+            list_number(self.limit.as_deref(), "limit")?,
+            50,
+            100,
+        )
+        .map_err(|_| ("limit", "must be in 1..=100"))?;
+        let dir = match self.dir.as_deref() {
+            None | Some("desc") => MemoryListDirWire::Desc,
             Some("asc") => MemoryListDirWire::Asc,
-            Some(other) => return Err(format!("dir must be asc|desc, got `{other}`")),
+            Some(_) => return Err(("dir", "must be asc or desc")),
         };
-        let cursor = match &self.cursor {
-            Some(c) if !c.is_empty() => hex_decode(c)?,
-            _ => Vec::new(),
+        if !matches!(self.sort.as_deref(), None | Some("created")) {
+            return Err(("sort", "must be created"));
+        }
+        let created_from = list_number(self.created_from.as_deref(), "created_from")?;
+        let created_to = list_number(self.created_to.as_deref(), "created_to")?;
+        if let (Some(from), Some(to)) = (created_from, created_to) {
+            if from > to {
+                return Err(("created_to", "must be at or after created_from"));
+            }
+        }
+        let ids = match self.ids.as_deref() {
+            Some(raw) => list_ids(raw)?,
+            None => Vec::new(),
         };
+        let cursor = self.cursor.as_deref().map(list_cursor).transpose()?;
+        let entity = self.entity.as_deref().map(list_entity).transpose()?;
         Ok(MemoryListRequest {
-            sort: self.sort.map_or(MemoryListSortWire::Created, Into::into),
+            sort: MemoryListSortWire::Created,
             dir,
             limit,
-            cursor,
-            kinds: super::csv(self.kinds.as_ref(), super::memory_kind)?.unwrap_or_default(),
-            include_tombstoned: self.include_tombstoned.unwrap_or(false),
-            time_axis: self
-                .time_axis
-                .map_or(MemoryListTimeAxisWire::Created, Into::into),
-            from_unix_nanos: self.from_unix_nanos,
-            to_unix_nanos: self.to_unix_nanos,
-            salience_min: self.salience_min.unwrap_or(0.0),
-            salience_max: self.salience_max.unwrap_or(1.0),
-            text_contains: self.text_contains.clone(),
+            cursor: cursor.unwrap_or_default(),
+            kinds: super::csv(self.kinds.as_ref(), super::memory_kind)
+                .map_err(|_| ("kinds", "must contain comma-separated memory kinds"))?
+                .unwrap_or_default(),
+            q: self.q,
+            state: list_enum::<MemoryListStateWire>(self.state.as_deref(), "state")?
+                .unwrap_or_default(),
+            pipeline: list_enum::<MemoryListPipelineWire>(self.pipeline.as_deref(), "pipeline")?,
+            speaker: self.speaker,
+            entity,
+            session: self
+                .session
+                .as_deref()
+                .map(str::parse::<DecimalU64>)
+                .transpose()
+                .map_err(|_| ("session", "must be an unsigned integer"))?
+                .map(DecimalU64::get),
+            ids,
+            created_from,
+            created_to,
             act_as: None,
         })
     }
 }
 
-/// One memory in a `GET /v1/memories` page. Carries the enumeration fields
-/// plus typed-graph handle counts so a UI row can show link counts without a
-/// second call.
-#[derive(Debug, Serialize)]
-pub struct MemoryListItemDto {
-    /// 128-bit memory id, decimal string.
-    pub memory_id: String,
-    pub text: String,
-    pub kind: MemoryKindDto,
-    pub state: MemoryStateDto,
-    pub created_at_unix_nanos: u64,
-    pub occurred_at_unix_nanos: u64,
-    pub last_accessed_at_unix_nanos: u64,
-    pub salience: f32,
-    pub access_count: u32,
-    pub statement_count: u32,
-    pub entity_count: u32,
-    pub relation_count: u32,
-    /// The space the memory lives in, as the deployment names it.
-    pub space_id: String,
-    pub session_id: u64,
-    pub source_request_id: String,
+fn list_cursor(raw: &str) -> Result<Vec<u8>, InvalidListField> {
+    let invalid = ("cursor", "must be a hex continuation token");
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid);
+    }
+    hex_decode(raw).map_err(|_| invalid)
 }
 
-impl MemoryListItemDto {
-    /// One listed memory of the request's own space, named `space_id`.
-    #[must_use]
-    pub fn new(m: MemoryListItem, space_id: String) -> Self {
-        Self {
-            space_id,
-            session_id: m.session_id,
-            source_request_id: hex_encode(&m.source_request_id),
-            memory_id: m.memory_id.to_string(),
-            text: m.text,
-            kind: MemoryKindDto::from_byte(m.kind),
-            state: MemoryStateDto::from_byte(m.state),
-            created_at_unix_nanos: m.created_at_unix_nanos,
-            occurred_at_unix_nanos: m.occurred_at_unix_nanos,
-            last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
-            salience: m.salience,
-            access_count: m.access_count,
-            statement_count: m.statement_count,
-            entity_count: m.entity_count,
-            relation_count: m.relation_count,
+fn list_entity(raw: &str) -> Result<[u8; 16], InvalidListField> {
+    let invalid = ("entity", "must be a UUID");
+    let canonical = raw.len() == 36
+        && raw.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+    let compact = raw.len() == 32 && raw.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !(canonical || compact) {
+        return Err(invalid);
+    }
+    super::parse_uuid(raw).map_err(|_| invalid)
+}
+
+fn list_number<T: std::str::FromStr>(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<T>, InvalidListField> {
+    raw.map(|value| {
+        value
+            .parse()
+            .map_err(|_| (field, "must be an unsigned integer"))
+    })
+    .transpose()
+}
+
+fn list_enum<T: serde::de::DeserializeOwned>(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<T>, InvalidListField> {
+    raw.map(|value| {
+        T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
+            .map_err(|_| (field, "contains an unsupported value"))
+    })
+    .transpose()
+}
+
+fn list_ids(raw: &str) -> Result<Vec<WireMemoryId>, InvalidListField> {
+    const MAX_IDS: usize = 100;
+    let mut ids = Vec::new();
+    for id in raw.split(',') {
+        if ids.len() == MAX_IDS {
+            return Err(("ids", "must contain at most 100 memory IDs"));
+        }
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(("ids", "must contain comma-separated decimal memory IDs"));
+        }
+        ids.push(
+            super::parse_memory_id(id)
+                .map_err(|_| ("ids", "contains an out-of-range memory ID"))?,
+        );
+    }
+    Ok(ids)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MemoryLifecycleDto {
+    Current,
+    Superseded {
+        superseded_by: String,
+    },
+    Forgotten {
+        forgotten_at: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restore_until: Option<u64>,
+    },
+}
+
+impl From<MemoryLifecycleWire> for MemoryLifecycleDto {
+    fn from(lifecycle: MemoryLifecycleWire) -> Self {
+        match lifecycle {
+            MemoryLifecycleWire::Current => Self::Current,
+            MemoryLifecycleWire::Superseded { superseded_by } => Self::Superseded {
+                superseded_by: superseded_by.to_string(),
+            },
+            MemoryLifecycleWire::Forgotten {
+                forgotten_at,
+                restore_until,
+            } => Self::Forgotten {
+                forgotten_at,
+                restore_until,
+            },
         }
     }
 }
 
-/// `GET /v1/memories` response: a page of items plus the resume cursor.
-/// `next_cursor` is omitted when the enumeration is exhausted.
+/// Write provenance. Absent fields are omitted, and an absent source omits `source`.
+#[derive(Serialize)]
+pub struct MemorySourceDto {
+    /// The caller's opaque request ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+    /// The authenticated principal's key ID as a hyphenated UUID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+impl From<MemorySourceWire> for MemorySourceDto {
+    fn from(source: MemorySourceWire) -> Self {
+        Self {
+            client_request_id: source.client_request_id.map(|id| id.as_str().to_owned()),
+            key_id: source.key_id.as_ref().map(uuid_string),
+        }
+    }
+}
+
+impl std::fmt::Debug for MemorySourceDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemorySourceDto").finish_non_exhaustive()
+    }
+}
+
+/// One memory in a scoped page.
+#[derive(Debug, Serialize)]
+pub struct MemoryListItemDto {
+    pub memory_id: String,
+    pub text: String,
+    pub kind: MemoryKindDto,
+    pub speaker: Option<String>,
+    pub space_id: String,
+    pub session_id: String,
+    pub session_ordinal: Option<u64>,
+    pub lifecycle: MemoryLifecycleDto,
+    pub created_at_unix_nanos: u64,
+    pub occurred_at_unix_nanos: u64,
+    pub salience_now: f32,
+    pub salience_initial: f32,
+    pub counts: Known<MemoryRowCounts>,
+    pub pipeline: MemoryPipelineWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<MemorySourceDto>,
+}
+
+impl MemoryListItemDto {
+    #[must_use]
+    pub fn new(m: MemoryListItem, space_id: String) -> Self {
+        Self {
+            memory_id: m.memory_id.to_string(),
+            text: m.text,
+            kind: MemoryKindDto::from_byte(m.kind),
+            speaker: m.speaker,
+            space_id,
+            session_id: m.session_id.to_string(),
+            session_ordinal: m.session_ordinal,
+            lifecycle: m.lifecycle.into(),
+            created_at_unix_nanos: m.created_at_unix_nanos,
+            occurred_at_unix_nanos: m.occurred_at_unix_nanos,
+            salience_now: m.salience_now,
+            salience_initial: m.salience_initial,
+            counts: m.counts,
+            pipeline: m.pipeline,
+            source: m.source.map(MemorySourceDto::from),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryListMetaDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub total: MemoryListTotalWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_through: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MemoryListPageDto {
-    pub items: Vec<MemoryListItemDto>,
-    pub cumulative_count: u32,
-    pub is_final: bool,
+    pub data: Vec<MemoryListItemDto>,
+    pub meta: MemoryListMetaDto,
+}
+
+impl MemoryListPageDto {
+    #[must_use]
+    pub fn new(page: MemoryListResponseFrame, space_id: &str) -> Self {
+        Self {
+            data: page
+                .items
+                .into_iter()
+                .map(|item| MemoryListItemDto::new(item, space_id.to_owned()))
+                .collect(),
+            meta: MemoryListMetaDto {
+                next_cursor: (!page.next_cursor.is_empty()).then(|| hex_encode(&page.next_cursor)),
+                total: page.total,
+                scanned_through: page.scanned_through,
+            },
+        }
+    }
+}
+
+/// `GET /v1/memories/{id}/history` query parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryHistoryQuery {
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+impl MemoryHistoryQuery {
+    pub fn into_request(self, id: &str) -> Result<MemoryHistoryRequest, ApiError> {
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
+        }
+        let memory_id = super::parse_memory_id(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let supplied = list_number(self.limit.as_deref(), "limit")
+            .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
+        let limit = super::bounded("limit", supplied, 50, 100)
+            .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
+        let cursor = self
+            .cursor
+            .as_deref()
+            .map(list_cursor)
+            .transpose()
+            .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
+        Ok(MemoryHistoryRequest {
+            memory_id,
+            limit,
+            cursor: cursor.unwrap_or_default(),
+            act_as: None,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryHistoryChangeDto {
+    Stored,
+    FactAdded,
+    FactSuperseded,
+    FactRetracted,
+    RelationAdded,
+    RelationSuperseded,
+    Linked,
+    Unlinked,
+    Superseded,
+    Forgotten,
+    Restored,
+    Reextracted,
+}
+
+impl From<MemoryHistoryKind> for MemoryHistoryChangeDto {
+    fn from(change: MemoryHistoryKind) -> Self {
+        match change {
+            MemoryHistoryKind::Stored => Self::Stored,
+            MemoryHistoryKind::FactAdded => Self::FactAdded,
+            MemoryHistoryKind::FactSuperseded => Self::FactSuperseded,
+            MemoryHistoryKind::FactRetracted => Self::FactRetracted,
+            MemoryHistoryKind::RelationAdded => Self::RelationAdded,
+            MemoryHistoryKind::RelationSuperseded => Self::RelationSuperseded,
+            MemoryHistoryKind::Linked => Self::Linked,
+            MemoryHistoryKind::Unlinked => Self::Unlinked,
+            MemoryHistoryKind::Superseded => Self::Superseded,
+            MemoryHistoryKind::Forgotten => Self::Forgotten,
+            MemoryHistoryKind::Restored => Self::Restored,
+            MemoryHistoryKind::Reextracted => Self::Reextracted,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryHistoryEntryDto {
+    pub at: u64,
+    pub change: MemoryHistoryChangeDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_memory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+impl From<MemoryHistoryEntry> for MemoryHistoryEntryDto {
+    fn from(entry: MemoryHistoryEntry) -> Self {
+        Self {
+            at: entry.at,
+            change: entry.change.into(),
+            object_id: entry.object_id.as_ref().map(uuid_string),
+            by_memory: entry.by_memory.map(|id| id.to_string()),
+            actor: entry.actor.as_ref().map(uuid_string),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryHistoryMetaDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_before: Option<u64>,
+}
+
+/// Chronological memory changes with pagination and truncation metadata.
+#[derive(Debug, Serialize)]
+pub struct MemoryHistoryPageDto {
+    pub data: Vec<MemoryHistoryEntryDto>,
+    pub meta: MemoryHistoryMetaDto,
+}
+
+impl From<MemoryHistoryResponse> for MemoryHistoryPageDto {
+    fn from(page: MemoryHistoryResponse) -> Self {
+        Self {
+            data: page.items.into_iter().map(Into::into).collect(),
+            meta: MemoryHistoryMetaDto {
+                next_cursor: (!page.next_cursor.is_empty()).then(|| hex_encode(&page.next_cursor)),
+                truncated_before: page.truncated_before,
+            },
+        }
+    }
+}
+
+/// `GET /v1/memories/{id}/similar` query parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySimilarQuery {
+    limit: Option<String>,
+    min_score: Option<f64>,
+    #[serde(default)]
+    same_speaker: bool,
+}
+
+impl MemorySimilarQuery {
+    pub fn into_request(self, id: &str) -> Result<MemorySimilarRequest, ApiError> {
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
+        }
+        let memory_id = super::parse_memory_id(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let supplied = list_number(self.limit.as_deref(), "limit")
+            .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
+        let limit = super::bounded("limit", supplied, 10, 100)
+            .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
+        if self
+            .min_score
+            .is_some_and(|score| !(0.0..=1.0).contains(&score))
+        {
+            return Err(ApiError::invalid_field(
+                "min_score",
+                "must be finite and in 0..=1",
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let min_score = self.min_score.map(|score| score as f32);
+        Ok(MemorySimilarRequest {
+            memory_id,
+            limit: Some(limit),
+            min_score,
+            same_speaker: self.same_speaker,
+            act_as: None,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemorySimilarItemDto {
+    #[serde(flatten)]
+    pub memory: MemoryListItemDto,
+    pub score: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemorySimilarMetaDto {
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemorySimilarPageDto {
+    pub data: Vec<MemorySimilarItemDto>,
+    pub meta: MemorySimilarMetaDto,
+}
+
+impl MemorySimilarPageDto {
+    #[must_use]
+    pub fn new(page: MemorySimilarResponse, space_id: &str) -> Self {
+        Self {
+            data: page
+                .items
+                .into_iter()
+                .map(|item| MemorySimilarItemDto {
+                    memory: MemoryListItemDto::new(item.memory, space_id.to_owned()),
+                    score: item.score,
+                })
+                .collect(),
+            meta: MemorySimilarMetaDto {
+                incomplete: page.incomplete,
+            },
+        }
+    }
+}
+
+/// `GET /v1/memories/{id}/related` query parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRelatedQuery {
+    group: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+impl MemoryRelatedQuery {
+    pub fn into_request(self, id: &str) -> Result<MemoryRelatedRequest, ApiError> {
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
+        }
+        let memory_id = super::parse_memory_id(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let supplied = list_number(self.limit.as_deref(), "limit")
+            .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
+        let limit = super::bounded("limit", supplied, 5, 100)
+            .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
+        if self.cursor.is_some() && self.group.is_none() {
+            return Err(ApiError::invalid_field("cursor", "requires group"));
+        }
+        let group = self
+            .group
+            .as_deref()
+            .map(|group| {
+                MemoryRelatedGroupKind::deserialize(serde::de::value::StrDeserializer::<
+                    serde::de::value::Error,
+                >::new(group))
+                .map_err(|_| ApiError::invalid_field("group", "unknown related group"))
+            })
+            .transpose()?;
+        let cursor = self
+            .cursor
+            .as_deref()
+            .map(list_cursor)
+            .transpose()
+            .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
+        Ok(MemoryRelatedRequest {
+            memory_id,
+            limit,
+            group,
+            cursor: cursor.unwrap_or_default(),
+            act_as: None,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryRelatedItemDto {
+    #[serde(flatten)]
+    pub memory: MemoryListItemDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryRelatedGroupDto {
+    pub group: MemoryRelatedGroupKind,
+    pub count: u64,
+    pub items: Vec<MemoryRelatedItemDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
 
-impl MemoryListPageDto {
-    /// Assemble from the streamed frames: flatten items, carry the tail
-    /// frame's cursor (hex, or omitted when empty). The listing is of the
-    /// request's own space, which the deployment names `space_id`.
+#[derive(Debug, Serialize)]
+pub struct MemoryRelatedMetaDto {}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryRelatedPageDto {
+    pub data: Vec<MemoryRelatedGroupDto>,
+    pub meta: MemoryRelatedMetaDto,
+}
+
+impl MemoryRelatedPageDto {
     #[must_use]
-    pub fn from_frames(
-        frames: Vec<brain_db_sdk::wire::types::MemoryListResponseFrame>,
-        space_id: &str,
-    ) -> Self {
-        let next = frames
-            .last()
-            .map(|f| f.next_cursor.clone())
-            .filter(|c| !c.is_empty())
-            .map(|c| hex_encode(&c));
-        let cumulative_count = frames.last().map_or(0, |frame| frame.cumulative_count);
-        let is_final = frames.last().is_some_and(|frame| frame.is_final);
-        let items = frames
-            .into_iter()
-            .flat_map(|f| f.items)
-            .map(|item| MemoryListItemDto::new(item, space_id.to_owned()))
-            .collect();
+    pub fn new(page: MemoryRelatedResponse, space_id: &str) -> Self {
         Self {
-            items,
-            next_cursor: next,
-            cumulative_count,
-            is_final,
+            data: page
+                .groups
+                .into_iter()
+                .map(|group| MemoryRelatedGroupDto {
+                    group: group.group,
+                    count: group.count,
+                    items: group
+                        .items
+                        .into_iter()
+                        .map(|item| MemoryRelatedItemDto {
+                            memory: MemoryListItemDto::new(item.memory, space_id.to_owned()),
+                            via: item.via.as_ref().map(uuid_string),
+                        })
+                        .collect(),
+                    next_cursor: (!group.next_cursor.is_empty())
+                        .then(|| hex_encode(&group.next_cursor)),
+                })
+                .collect(),
+            meta: MemoryRelatedMetaDto {},
+        }
+    }
+}
+
+/// Canonical memory detail from a single scoped snapshot.
+#[derive(Debug, Serialize)]
+pub struct MemoryDetailDto {
+    pub memory_id: String,
+    pub text: String,
+    pub kind: MemoryKindDto,
+    pub speaker: Option<String>,
+    pub space_id: String,
+    pub session_id: String,
+    pub session_ordinal: Option<u64>,
+    pub lifecycle: MemoryLifecycleDto,
+    pub created_at_unix_nanos: u64,
+    pub occurred_at_unix_nanos: u64,
+    pub salience_now: f32,
+    pub salience_initial: f32,
+    pub counts: Known<MemoryRowCounts>,
+    pub text_len: u32,
+    pub lsn: String,
+    pub occurred_at: Option<u64>,
+    pub stored_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_until: Option<u64>,
+    pub pipeline: Option<MemoryPipelineDetailWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<MemorySourceDto>,
+}
+
+impl MemoryDetailDto {
+    #[must_use]
+    pub fn new(detail: MemoryGetResponse, space_id: String) -> Self {
+        let row = MemoryListItemDto::new(detail.memory, space_id);
+        let restore_until = match &row.lifecycle {
+            MemoryLifecycleDto::Forgotten { restore_until, .. } => *restore_until,
+            MemoryLifecycleDto::Current | MemoryLifecycleDto::Superseded { .. } => None,
+        };
+
+        Self {
+            memory_id: row.memory_id,
+            text: row.text,
+            kind: row.kind,
+            speaker: row.speaker,
+            space_id: row.space_id,
+            session_id: row.session_id,
+            session_ordinal: row.session_ordinal,
+            lifecycle: row.lifecycle,
+            created_at_unix_nanos: row.created_at_unix_nanos,
+            occurred_at_unix_nanos: row.occurred_at_unix_nanos,
+            salience_now: row.salience_now,
+            salience_initial: row.salience_initial,
+            counts: row.counts,
+            source: row.source,
+            text_len: detail.text_len,
+            lsn: detail.lsn.to_string(),
+            occurred_at: detail.occurred_at,
+            stored_at: detail.stored_at,
+            supersedes: detail.supersedes.map(|id| id.to_string()),
+            superseded_by: detail.superseded_by.map(|id| id.to_string()),
+            restore_until,
+            pipeline: match detail.pipeline {
+                Known::Exact { value } => Some(value),
+                Known::Unknown { .. } => None,
+            },
         }
     }
 }
 
 // ---- memory inspect (GET /v1/memories/{id}/inspect) ----------------------
 
-/// `GET /v1/memories/{id}/inspect` response — one memory's durable
-/// write-artifact bundle in a friendly, per-stage shape: what each write
-/// stage produced (embedding vector, stored record, analyzed keyword terms,
-/// extracted knowledge graph) plus the memory text. A stage that did not run
-/// leaves its field empty.
-///
-/// An absent memory is a `404`, the same as every other single-resource read
-/// on this edge (`/v1/entities/{id}`, `/v1/statements/{id}`,
-/// `/v1/relations/{id}`). No special handling here produces that: Brain
-/// answers `MemoryNotFound` in the `NotFound` category and
-/// [`crate::error::ApiError::from_brain`] maps the category, exactly as it does for the
-/// siblings.
-///
-/// An existing memory whose artifact bundle has not been written yet is a
-/// different case and still a `200`: the memory is there, with an empty
-/// `artifact`.
+#[derive(Debug, Deserialize)]
+pub struct MemoryInspectQuery {
+    section_limit: Option<String>,
+    as_of: Option<u64>,
+    include: Option<String>,
+}
+
+impl MemoryInspectQuery {
+    pub fn into_request(self, memory_id: WireMemoryId) -> Result<MemoryInspectRequest, ApiError> {
+        let section_limit = match self.section_limit {
+            None => 50,
+            Some(raw) => {
+                let invalid_limit =
+                    || ApiError::invalid_field("section_limit", "must be between 1 and 200");
+                let limit = raw.parse::<u32>().map_err(|_| invalid_limit())?;
+                if !(1..=200).contains(&limit) {
+                    return Err(invalid_limit());
+                }
+                limit
+            }
+        };
+        let include = match self.include.as_deref() {
+            None => Vec::new(),
+            Some("vector") => vec![MemoryInspectInclude::Vector],
+            Some(_) => return Err(ApiError::invalid_field("include", "expected vector")),
+        };
+        Ok(MemoryInspectRequest {
+            memory_id,
+            section_limit: Some(section_limit),
+            as_of: self.as_of,
+            include,
+            act_as: None,
+        })
+    }
+}
+
+/// One memory's available anatomy.
 #[derive(Debug, Serialize)]
 pub struct MemoryInspectDto {
-    /// Decimal string of the 128-bit memory id (matches `/v1/memories`).
     pub memory_id: String,
     pub text: String,
-    pub artifact: StageArtifactDto,
-    /// Memory↔memory edges anchored at this memory, both directions.
-    ///
-    /// This is the read side of `POST /v1/links`. `artifact.graph` is a
-    /// different thing — the extractor's write-time knowledge graph — and an
-    /// edge asserted with `/v1/links` never appears there, which left linking
-    /// write-only over HTTP.
-    pub edges: Vec<MemoryEdgeDto>,
-    /// How many memory↔memory edges are anchored at this memory in total,
-    /// counted before the engine's per-direction cap. This is the number to
-    /// show a caller who asked how connected a memory is; `edges.len()` is
-    /// only how much of the set this response carried.
-    /// `None` means the server did not report a total; it is distinct from a
-    /// reported total of zero.
-    pub edge_total_count: Option<u32>,
-    /// True when `edges` is a capped view of the set rather than the whole of
-    /// it. The engine answers inspect with a bounded view because it is a
-    /// single-shot diagnostic; a caller that needs the full enumeration reads
-    /// it from `GET /v1/graph`, which paginates. Without this flag a capped
-    /// view is indistinguishable from a complete one.
-    pub edges_truncated: bool,
+    pub sections: MemoryInspectSectionsDto,
+    pub pending: Vec<MemoryInspectSectionName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryInspectSectionsDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statements: Option<InspectSectionDto<InspectStatementDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entities: Option<InspectSectionDto<InspectEntityDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relations: Option<InspectSectionDto<InspectRelationDto>>,
+    pub links: InspectSectionDto<MemoryEdgeDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<InspectSectionDto<InspectQuestionWire>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<InspectSectionDto<InspectKeywordWire>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexing: Option<InspectSectionDto<InspectIndexDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<InspectSectionDto<ExchangeMemberDto>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectSectionDto<T> {
+    pub items: Vec<T>,
+    /// Exact count when available.
+    pub total: Option<u64>,
+    pub truncated: bool,
+}
+
+impl<T> InspectSectionDto<T> {
+    fn project<W>(section: MemoryInspectSection<W>, project: impl FnMut(W) -> T) -> Self {
+        Self {
+            truncated: section.truncated
+                || section
+                    .total
+                    .is_some_and(|total| total > section.rows.len() as u64),
+            total: section.total,
+            items: section.rows.into_iter().map(project).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectStatementDto {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: StatementObjectDto,
+    pub kind: &'static str,
+    pub confidence: f32,
+    pub state: ClaimStateDto,
+    pub valid_from: u64,
+    pub valid_to: Option<u64>,
+    pub superseded_by: Option<String>,
+    pub templated_questions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<InspectOccurrenceWire>,
+}
+
+impl From<InspectStatementWire> for InspectStatementDto {
+    fn from(row: InspectStatementWire) -> Self {
+        let kind = match row.kind {
+            StatementKindWire::Fact => "fact",
+            StatementKindWire::Preference => "preference",
+            StatementKindWire::Event => "event",
+            StatementKindWire::Attribute => "attribute",
+            StatementKindWire::Relation => "relation",
+            StatementKindWire::Directive => "directive",
+            StatementKindWire::Custom(_) => "custom",
+        };
+        Self {
+            id: uuid_string(&row.id),
+            subject: uuid_string(&row.subject),
+            predicate: row.predicate,
+            object: row.object.into(),
+            kind,
+            confidence: row.confidence,
+            state: row.state.into(),
+            valid_from: row.valid_from,
+            valid_to: row.valid_to,
+            superseded_by: row.superseded_by.as_ref().map(uuid_string),
+            templated_questions: row.templated_questions,
+            occurrence: row.occurrence,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectEntityDto {
+    pub id: String,
+    pub name: Option<String>,
+    pub type_qname: String,
+    pub aliases: Vec<String>,
+}
+
+impl From<InspectEntityWire> for InspectEntityDto {
+    fn from(row: InspectEntityWire) -> Self {
+        Self {
+            id: uuid_string(&row.id),
+            name: row.name,
+            type_qname: row.type_qname,
+            aliases: row.aliases,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectRelationDto {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub valid_from: u64,
+    pub valid_to: Option<u64>,
+    pub state: InspectRelationStateWire,
+}
+
+impl From<InspectRelationWire> for InspectRelationDto {
+    fn from(row: InspectRelationWire) -> Self {
+        Self {
+            id: uuid_string(&row.id),
+            subject: uuid_string(&row.subject),
+            predicate: row.predicate,
+            object: uuid_string(&row.object),
+            valid_from: row.valid_from,
+            valid_to: row.valid_to,
+            state: row.state,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectIndexDto {
+    pub index: InspectIndexNameWire,
+    pub state: &'static str,
+    pub at: Option<u64>,
+}
+
+impl From<InspectIndexWire> for InspectIndexDto {
+    fn from(row: InspectIndexWire) -> Self {
+        let state = match row.state {
+            MemoryPipelineWire::Settled => "settled",
+            MemoryPipelineWire::Processing { .. } => "processing",
+            MemoryPipelineWire::Failed { .. } => "failed",
+            MemoryPipelineWire::Unknown { .. } => "unknown",
+        };
+        Self {
+            index: row.index,
+            state,
+            at: row.at,
+        }
+    }
 }
 
 /// One memory↔memory edge.
@@ -1216,18 +1928,44 @@ impl From<MemoryEdgeWire> for MemoryEdgeDto {
     }
 }
 
-impl From<MemoryInspectResponse> for MemoryInspectDto {
-    fn from(r: MemoryInspectResponse) -> Self {
-        // The engine's own verdict on completeness, which also catches an
-        // engine that reports a total without the flag.
-        let edges_truncated = !r.edges_are_complete();
+impl MemoryInspectDto {
+    pub fn new(response: MemoryInspectResponse, include_vector: bool) -> Self {
         Self {
-            memory_id: r.memory_id.to_string(),
-            text: r.text,
-            artifact: StageArtifactDto::from(r.artifact),
-            edge_total_count: r.edge_total_count,
-            edges: r.edges.into_iter().map(MemoryEdgeDto::from).collect(),
-            edges_truncated,
+            memory_id: response.memory_id.to_string(),
+            text: response.text,
+            sections: MemoryInspectSectionsDto {
+                statements: response
+                    .statements
+                    .map(|section| InspectSectionDto::project(section, InspectStatementDto::from)),
+                entities: response
+                    .entities
+                    .map(|section| InspectSectionDto::project(section, InspectEntityDto::from)),
+                relations: response
+                    .relations
+                    .map(|section| InspectSectionDto::project(section, InspectRelationDto::from)),
+                links: InspectSectionDto::project(response.links, MemoryEdgeDto::from),
+                questions: response
+                    .questions
+                    .map(|section| InspectSectionDto::project(section, std::convert::identity)),
+                keywords: response
+                    .keywords
+                    .map(|section| InspectSectionDto::project(section, std::convert::identity)),
+                indexing: response
+                    .indexing
+                    .map(|section| InspectSectionDto::project(section, InspectIndexDto::from)),
+                exchange: response.exchange.map(|section| {
+                    InspectSectionDto::project(section, |member| ExchangeMemberDto {
+                        memory_id: member.memory_id.to_string(),
+                        text: Some(member.text),
+                        occurred_at_unix_nanos: member.occurred_at_unix_nanos,
+                        created_at_unix_nanos: member.created_at_unix_nanos,
+                        speaker: member.speaker,
+                        matched: member.matched,
+                    })
+                }),
+            },
+            pending: response.pending,
+            vector: include_vector.then_some(response.artifact.vector),
         }
     }
 }
@@ -1271,7 +2009,8 @@ pub struct StageRecordDto {
     pub occurred_at_unix_nanos: u64,
     pub vector_dim: u32,
     pub text_len: u32,
-    pub lsn: u64,
+    /// WAL position as a decimal string.
+    pub lsn: String,
 }
 
 impl From<EncodeStageRecord> for StageRecordDto {
@@ -1284,7 +2023,7 @@ impl From<EncodeStageRecord> for StageRecordDto {
             occurred_at_unix_nanos: r.occurred_at_unix_nanos,
             vector_dim: r.vector_dim,
             text_len: r.text_len,
-            lsn: r.lsn,
+            lsn: r.lsn.to_string(),
         }
     }
 }
@@ -1501,8 +2240,7 @@ impl From<EncodeTraceArtifacts> for EncodeTraceArtifactsDto {
     }
 }
 
-/// An entity the write resolved or created. `id` is a UUID, as on
-/// `artifact.graph` of `/v1/memories/{id}/inspect`.
+/// An entity the write resolved or created. `id` is a UUID.
 #[derive(Debug, Serialize)]
 pub struct EncodeTraceEntityDto {
     pub id: String,
@@ -1674,6 +2412,7 @@ impl From<RecallTraceDiagnostics> for RecallTraceDiagnosticsDto {
 /// tagged with their `kind`.
 #[derive(Debug, Serialize)]
 pub struct RecallTraceDto {
+    pub matched_questions: Vec<RecallTraceMatchedQuestionDto>,
     pub occurrence: RecallTraceOccurrenceDto,
     pub diagnostics: RecallTraceDiagnosticsDto,
     pub retrievers: Vec<RecallTraceRetrieverDto>,
@@ -1685,6 +2424,12 @@ pub struct RecallTraceDto {
     pub assembly: RecallTraceAssemblyDto,
     pub resolution: RecallTraceResolutionDto,
     pub embed: RecallTraceEmbedDto,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecallTraceMatchedQuestionDto {
+    pub memory_id: String,
+    pub question: MatchedQuestion,
 }
 
 #[derive(Debug, Serialize)]
@@ -1726,6 +2471,7 @@ impl RecallTraceDto {
     #[must_use]
     pub fn new(t: RecallTrace, spaces: &SpaceNames) -> Self {
         Self {
+            matched_questions: Vec::new(),
             occurrence: RecallTraceOccurrenceDto {
                 seeds: t.occurrence.seeds,
                 admissions: t.occurrence.admissions,
@@ -2159,11 +2905,44 @@ pub struct RecallTraceEmbedDto {
 mod memory_tests {
     use super::*;
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, EdgeKindWire, EncodeGraphEdge, EncodeGraphNode, EncodeResponse,
-        EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord,
-        ForgetResponse, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
-        MemoryListResponseFrame, MemoryResult,
+        AnswerShapeWire, EncodeResponse, ForgetResponse, MemoryKindWire, MemoryResult,
     };
+
+    #[test]
+    fn list_row_counts_render_people() {
+        let row = MemoryListItem {
+            memory_id: 42,
+            space_id: [0xAA; 16],
+            session_id: 0,
+            session_ordinal: None,
+            speaker: None,
+            text: "Example memory".into(),
+            kind: 0,
+            lifecycle: MemoryLifecycleWire::Current,
+            created_at_unix_nanos: 3,
+            occurred_at_unix_nanos: 2,
+            salience_now: 0.5,
+            salience_initial: 0.5,
+            counts: Known::Exact {
+                value: MemoryRowCounts {
+                    statements: 0,
+                    entities: 3,
+                    people: 1,
+                    relations: 0,
+                    links_in: 0,
+                    links_out: 0,
+                },
+            },
+            pipeline: MemoryPipelineWire::Settled,
+            source: None,
+        };
+
+        let json = serde_json::to_value(MemoryListItemDto::new(row, "own".into())).unwrap();
+
+        assert_eq!(json["counts"]["state"], "exact");
+        assert_eq!(json["counts"]["value"]["entities"], 3);
+        assert_eq!(json["counts"]["value"]["people"], 1);
+    }
 
     fn recall_frame(
         shape: AnswerShapeWire,
@@ -2199,12 +2978,18 @@ mod memory_tests {
             text: text.into(),
             similarity_score: 0.9,
             confidence: 0.8,
-            salience: 0.5,
+            salience_now: 0.5,
             kind: MemoryKindWire::Semantic,
             space_id: [tag; 16],
             session_id: 0,
             created_at_unix_nanos: 1,
-            last_accessed_at_unix_nanos: 1,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: brain_db_sdk::wire::types::UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
+            matched_question: None,
             edges: None,
             contributing_retrievers: vec![],
             matched_statements: vec![],
@@ -2219,7 +3004,6 @@ mod memory_tests {
             fused_score: 0.7,
             rerank_score: None,
             salience_initial: 0.5,
-            access_count: 0,
             lsn: 1,
             flags: 0,
             consolidated_at_unix_nanos: None,
@@ -2228,60 +3012,6 @@ mod memory_tests {
             edges_in_count: 0,
             graph: None,
         }
-    }
-
-    #[test]
-    fn list_query_refuses_a_bad_dir_and_defaults_the_rest() {
-        let over = MemoryListQuery {
-            limit: Some(100),
-            cursor: None,
-            dir: None,
-            include_tombstoned: None,
-            ..MemoryListQuery::default()
-        };
-        let req = over.to_request().unwrap();
-        assert_eq!(req.limit, 100);
-        assert!(matches!(req.dir, MemoryListDirWire::Desc)); // default
-        assert_eq!(req.cursor, [] as [u8; 0]);
-        assert!(!req.include_tombstoned);
-
-        let asc = MemoryListQuery {
-            limit: None,
-            cursor: Some("2a00ff".into()),
-            dir: Some(" asc ".into()),
-            include_tombstoned: Some(true),
-            ..MemoryListQuery::default()
-        }
-        .to_request()
-        .unwrap();
-        assert_eq!(asc.limit, LIST_DEFAULT_LIMIT);
-        assert!(matches!(asc.dir, MemoryListDirWire::Asc));
-        assert_eq!(asc.cursor, vec![0x2a, 0x00, 0xff]); // hex-decoded
-        assert!(asc.include_tombstoned);
-
-        assert!(
-            MemoryListQuery {
-                limit: None,
-                cursor: None,
-                dir: Some("sideways".into()),
-                include_tombstoned: None,
-                ..MemoryListQuery::default()
-            }
-            .to_request()
-            .is_err()
-        );
-        // A malformed cursor is rejected too.
-        assert!(
-            MemoryListQuery {
-                limit: None,
-                cursor: Some("zz".into()),
-                dir: None,
-                include_tombstoned: None,
-                ..MemoryListQuery::default()
-            }
-            .to_request()
-            .is_err()
-        );
     }
 
     #[test]
@@ -2308,9 +3038,9 @@ mod memory_tests {
             was_deduplicated: true,
             salience: 0.42,
             auto_edges_added: 3,
-            lsn: 99,
+            lsn: u64::MAX,
             space_id: [0xAB; 16],
-            session_id: 5,
+            session_id: u64::MAX,
             kind: MemoryKindWire::Consolidated,
             created_at_unix_nanos: 1_700_000_000,
             edges_out_count: 0,
@@ -2330,6 +3060,25 @@ mod memory_tests {
         );
         assert_eq!(dto.created_at_unix_nanos, 1_700_000_000);
         assert_eq!(dto.auto_edges_added, 3);
+        let json = serde_json::to_value(dto).unwrap();
+        assert_eq!(json["lsn"], "18446744073709551615");
+        assert_eq!(json["session_id"], "18446744073709551615");
+    }
+
+    #[test]
+    fn stage_record_lsn_is_a_decimal_string() {
+        let dto = StageRecordDto::from(EncodeStageRecord {
+            memory_id: 7,
+            kind: 0,
+            salience: 0.5,
+            created_at_unix_nanos: 100,
+            occurred_at_unix_nanos: 99,
+            vector_dim: 384,
+            text_len: 5,
+            lsn: u64::MAX,
+        });
+        let json = serde_json::to_value(dto).unwrap();
+        assert_eq!(json["lsn"], "18446744073709551615");
     }
 
     #[test]
@@ -2440,7 +3189,7 @@ mod memory_tests {
         assert_eq!(json["empty_reason"], "not_in_force");
         assert_eq!(json["emptied_by_state"], "retracted");
         assert_eq!(json["claims_next_cursor"], "0aff");
-        assert_eq!(json["claims"][0]["state"], "unknown");
+        assert_eq!(json["claims"][0]["state"], "unspecified");
         assert_eq!(json["claims"][0]["tier"], "curated");
         let hit = &json["memories"][0];
         assert_eq!(hit["kind"], "semantic");
@@ -2464,76 +3213,34 @@ mod memory_tests {
         assert!(json.get("claims_next_cursor").is_none(), "{json}");
     }
 
-    /// A namespace-scoped hit from another space is named by the space name
-    /// that derives its storage id; one no listed name derives is `null`.
     #[test]
-    fn a_foreign_hit_is_named_from_the_listing_or_null() {
-        let own = brain_db_sdk::derive_space_id("acme", "own");
-        let other = brain_db_sdk::derive_space_id("acme", "notes");
-        let spaces = SpaceNames::own(own, "own".into()).with_listed("acme", ["own", "", "notes"]);
-        assert_eq!(spaces.name(&own).as_deref(), Some("own"));
-        assert_eq!(spaces.name(&other).as_deref(), Some("notes"));
-        assert_eq!(spaces.name(&[9; 16]), None);
-        let hit = MemoryHit::new(
-            MemoryResult {
-                speaker: None,
-                space_id: [9; 16],
-                ..sample_result(1, "elsewhere")
-            },
-            &spaces,
-            true,
-        );
+    fn recall_hit_with_an_unknown_storage_space_has_no_public_name() {
+        let hit = MemoryHit::new(sample_result(0xBB, "elsewhere"), &names(), true);
         let json = serde_json::to_value(&hit).expect("serialize");
-        assert!(json["space_id"].is_null(), "{json}");
-    }
-
-    #[test]
-    fn only_a_frame_naming_another_space_needs_the_listing() {
-        let own = [0xAA; 16];
-        let mine = recall_frame(
-            AnswerShapeWire::Passages,
-            true,
-            vec![sample_result(0xAA, "a")],
-        );
-        assert!(!crate::port::space_names::foreign_spaces(
-            std::slice::from_ref(&mine),
-            &own
-        ));
-        let theirs = recall_frame(
-            AnswerShapeWire::Passages,
-            true,
-            vec![sample_result(0xBB, "b")],
-        );
-        assert!(crate::port::space_names::foreign_spaces(
-            &[mine, theirs],
-            &own
-        ));
+        assert_eq!(json.get("space_id"), Some(&serde_json::Value::Null));
     }
 
     /// Request enums are names; a number or an unknown name is refused.
     #[test]
     fn request_enums_are_names_only() {
         let body: RecallBody = serde_json::from_str(
-            r#"{"query":"q","want":"singular","kind_filter":["episodic","consolidated"],"claims_cursor":"0aff"}"#,
+            r#"{"query":"q","want":"singular","kinds":["episodic","consolidated"],"claims_cursor":"0aff"}"#,
         )
         .expect("names parse");
         assert_eq!(body.want, Some(WantDto::Singular));
         assert_eq!(
-            body.kind_filter().unwrap(),
-            Some(vec![MemoryKindWire::Episodic, MemoryKindWire::Consolidated])
+            body.kinds().unwrap(),
+            vec![MemoryKindWire::Episodic, MemoryKindWire::Consolidated]
         );
         assert_eq!(body.claims_cursor().unwrap(), vec![0x0a, 0xff]);
         assert!(serde_json::from_str::<RecallBody>(r#"{"query":"q","want":0}"#).is_err());
-        let scoped: RecallBody =
-            serde_json::from_str(r#"{"query":"q","scope":"namespace"}"#).unwrap();
-        assert_eq!(scoped.scope, Some(RecallScopeDto::Namespace));
         assert!(
-            serde_json::from_str::<RecallBody>(r#"{"query":"q","scope":"Namespace"}"#).is_err()
+            serde_json::from_str::<RecallBody>(r#"{"query":"q","scope":"namespace"}"#).is_err()
         );
-        assert!(serde_json::from_str::<RecallBody>(r#"{"query":"q","kind_filter":[1]}"#).is_err());
+        assert!(serde_json::from_str::<RecallBody>(r#"{"query":"q","kinds":[1]}"#).is_err());
         let unknown: RecallBody =
-            serde_json::from_str(r#"{"query":"q","kind_filter":["unknown"]}"#).unwrap();
-        assert!(unknown.kind_filter().is_err());
+            serde_json::from_str(r#"{"query":"q","kinds":["unknown"]}"#).unwrap();
+        assert!(unknown.kinds().is_err());
         let bad_cursor: RecallBody =
             serde_json::from_str(r#"{"query":"q","claims_cursor":"zz"}"#).unwrap();
         assert!(bad_cursor.claims_cursor().is_err());
@@ -2541,12 +3248,6 @@ mod memory_tests {
         let encode: EncodeBody = serde_json::from_str(r#"{"text":"x","wait":"derived"}"#).unwrap();
         assert_eq!(encode.wait, WaitModeDto::Derived);
         assert!(serde_json::from_str::<EncodeBody>(r#"{"text":"x","wait":1}"#).is_err());
-
-        let list: MemoryListQuery =
-            serde_json::from_str(r#"{"sort":"last_accessed","time_axis":"occurred"}"#).unwrap();
-        let req = list.to_request().unwrap();
-        assert_eq!(req.sort, MemoryListSortWire::LastAccessed);
-        assert_eq!(req.time_axis, MemoryListTimeAxisWire::Occurred);
     }
 
     #[test]
@@ -2586,70 +3287,12 @@ mod memory_tests {
             memory_id: 42,
             was_already_forgotten: true,
             edges_removed: 4,
+            restore_until: Some(123),
         });
         assert_eq!(dto.memory_id, "42");
         assert!(dto.was_already_forgotten);
         assert_eq!(dto.edges_removed, 4);
-    }
-
-    fn sample_list_item(tag: u8) -> MemoryListItem {
-        MemoryListItem {
-            memory_id: u128::from_be_bytes([tag; 16]),
-            space_id: [0; 16],
-            session_id: 0,
-            text: "row".into(),
-            kind: 1,
-            state: 0,
-            created_at_unix_nanos: 10,
-            occurred_at_unix_nanos: 0,
-            last_accessed_at_unix_nanos: 11,
-            salience: 0.5,
-            access_count: 2,
-            source_request_id: [0; 16],
-            statement_count: 1,
-            entity_count: 2,
-            relation_count: 3,
-        }
-    }
-
-    #[test]
-    fn list_page_flattens_frames_and_hex_encodes_tail_cursor() {
-        // Two frames; the tail carries a resume cursor -> surfaced as hex.
-        let frames = vec![
-            MemoryListResponseFrame {
-                items: vec![sample_list_item(1)],
-                next_cursor: Vec::new(),
-                cumulative_count: 1,
-                is_final: false,
-            },
-            MemoryListResponseFrame {
-                items: vec![sample_list_item(2)],
-                next_cursor: vec![0x2a, 0xff],
-                cumulative_count: 2,
-                is_final: true,
-            },
-        ];
-        let dto = MemoryListPageDto::from_frames(frames, "own");
-        assert_eq!(dto.items.len(), 2);
-        assert_eq!(dto.items[0].statement_count, 1);
-        assert_eq!(dto.items[1].relation_count, 3);
-        assert_eq!(dto.next_cursor.as_deref(), Some("2aff"));
-        let row = serde_json::to_value(&dto.items[0]).expect("serialize");
-        assert_eq!(row["kind"], "semantic");
-        assert_eq!(row["state"], "active");
-        assert_eq!(row["space_id"], "own");
-
-        // An empty tail cursor means "exhausted" -> omitted.
-        let done = MemoryListPageDto::from_frames(
-            vec![MemoryListResponseFrame {
-                items: vec![sample_list_item(3)],
-                next_cursor: Vec::new(),
-                cumulative_count: 1,
-                is_final: true,
-            }],
-            "own",
-        );
-        assert!(done.next_cursor.is_none());
+        assert_eq!(dto.restore_until, Some(123));
     }
 
     /// A caller that does not set `include_graph` sees no `graph` key at all,
@@ -2772,146 +3415,6 @@ mod memory_tests {
         assert!(json.get("object_entity_id").is_none(), "{json}");
         assert!(json.get("event_at_unix_nanos").is_none(), "{json}");
     }
-
-    #[test]
-    fn inspect_maps_stages_and_renders_graph_ids_as_uuids() {
-        let resp = MemoryInspectResponse {
-            memory_id: 0,
-            text: "hello".into(),
-            artifact: EncodeStageArtifact {
-                vector: vec![0.1, 0.2],
-                record: Some(EncodeStageRecord {
-                    memory_id: 0,
-                    kind: 1,
-                    salience: 0.5,
-                    created_at_unix_nanos: 1,
-                    occurred_at_unix_nanos: 0,
-                    vector_dim: 384,
-                    text_len: 5,
-                    lsn: 7,
-                }),
-                keyword_fields: vec![EncodeStageKeywordField {
-                    field: "text".into(),
-                    terms: vec!["hello".into()],
-                }],
-                graph: Some(EncodeStageGraph {
-                    nodes: vec![EncodeGraphNode {
-                        id: [0x11; 16],
-                        name: Some("Ada".into()),
-                        kind: "entity".into(),
-                        type_qname: "brain:Person".into(),
-                    }],
-                    edges: vec![EncodeGraphEdge {
-                        source: [0x11; 16],
-                        target: [0x22; 16],
-                        predicate: "born_in".into(),
-                        kind: "statement".into(),
-                        confidence: 0.9,
-                        event_at_unix_nanos: Some(123),
-                    }],
-                }),
-            },
-            edges: vec![
-                MemoryEdgeWire {
-                    kind: EdgeKindWire::Caused,
-                    direction: EdgeDirectionWire::Outgoing,
-                    peer: 42,
-                    weight: 0.75,
-                    created_at_unix_nanos: 900,
-                    annotation: Some("manually asserted".into()),
-                },
-                MemoryEdgeWire {
-                    kind: EdgeKindWire::Supports,
-                    direction: EdgeDirectionWire::Incoming,
-                    peer: 7,
-                    weight: 0.25,
-                    created_at_unix_nanos: 901,
-                    annotation: None,
-                },
-            ],
-            edge_total_count: Some(2),
-            edges_truncated: false,
-        };
-        let dto = MemoryInspectDto::from(resp);
-        assert_eq!(dto.text, "hello");
-        assert_eq!(dto.artifact.vector, vec![0.1, 0.2]);
-        assert_eq!(dto.artifact.record.as_ref().unwrap().vector_dim, 384);
-        let graph = dto.artifact.graph.unwrap();
-        assert_eq!(graph.nodes[0].id, "11111111-1111-1111-1111-111111111111");
-        assert_eq!(
-            graph.edges[0].source,
-            "11111111-1111-1111-1111-111111111111"
-        );
-        assert_eq!(
-            graph.edges[0].target,
-            "22222222-2222-2222-2222-222222222222"
-        );
-        assert_eq!(graph.edges[0].event_at_unix_nanos, Some(123));
-
-        // The memory-edge read side: both directions survive, the kind keeps
-        // the wire vocabulary `POST /v1/links` accepts, and `peer` is the
-        // decimal form that can be fed straight back into a path parameter.
-        // `artifact.graph` above is a different thing entirely — these two must
-        // not be conflated, which is why both are asserted in one test.
-        assert_eq!(dto.edges.len(), 2);
-        assert_eq!(dto.edges[0].kind, "caused");
-        assert_eq!(dto.edges[0].direction, "outgoing");
-        assert_eq!(dto.edges[0].peer, "42");
-        assert_eq!(dto.edges[0].weight, 0.75);
-        assert_eq!(dto.edges[0].created_at_unix_nanos, 900);
-        assert_eq!(
-            dto.edges[0].annotation.as_deref(),
-            Some("manually asserted")
-        );
-        assert_eq!(dto.edges[1].kind, "supports");
-        assert_eq!(dto.edges[1].direction, "incoming");
-        assert_eq!(dto.edges[1].peer, "7");
-        assert!(dto.edges[1].annotation.is_none());
-        // A complete view reports the count it carried and claims no cut.
-        assert_eq!(dto.edge_total_count, Some(2));
-        assert!(!dto.edges_truncated);
-    }
-
-    /// Inspect answers with a bounded edge view, so a caller needs the true
-    /// total and an explicit cut flag to tell a capped answer from a whole
-    /// one. A total below what arrived is reported as what arrived, because a
-    /// count smaller than the edges in hand cannot be right.
-    #[test]
-    fn inspect_preserves_the_engine_edge_total_and_truncation() {
-        let edge = || MemoryEdgeWire {
-            kind: EdgeKindWire::Caused,
-            direction: EdgeDirectionWire::Outgoing,
-            peer: 5,
-            weight: 0.5,
-            created_at_unix_nanos: 1,
-            annotation: None,
-        };
-        let bundle = EncodeStageArtifact::default;
-
-        let cut = MemoryInspectDto::from(MemoryInspectResponse {
-            memory_id: 1,
-            text: String::new(),
-            artifact: bundle(),
-            edges: vec![edge()],
-            edge_total_count: Some(900),
-            edges_truncated: true,
-        });
-        assert_eq!(cut.edges.len(), 1);
-        assert_eq!(cut.edge_total_count, Some(900));
-        assert!(cut.edges_truncated);
-
-        let engine_zero = MemoryInspectDto::from(MemoryInspectResponse {
-            memory_id: 2,
-            text: String::new(),
-            artifact: bundle(),
-            edges: vec![edge(), edge()],
-            edge_total_count: Some(0),
-            edges_truncated: false,
-        });
-        assert_eq!(engine_zero.edges.len(), 2);
-        assert_eq!(engine_zero.edge_total_count, Some(0));
-        assert!(!engine_zero.edges_truncated);
-    }
 }
 
 // --- Direct vector encode ---------------------------------------------------
@@ -2932,9 +3435,9 @@ pub struct EncodeVectorBody {
     /// A 16-byte identifier for the model that produced it, lowercase hex
     /// (32 characters).
     pub model_fingerprint: String,
-    /// Optional session id.
+    /// Optional session ID as a canonical decimal string.
     #[serde(default)]
-    pub session: Option<u64>,
+    pub session: Option<DecimalU64>,
     /// The memory's kind; `episodic` when omitted.
     #[serde(default)]
     pub kind: Option<MemoryKindDto>,
@@ -2970,7 +3473,7 @@ impl EncodeVectorBody {
             text: self.text,
             vector: self.vector,
             model_fingerprint,
-            session_id: self.session.unwrap_or(0),
+            session_id: self.session.map_or(0, DecimalU64::get),
             kind,
             salience_hint: self.salience_hint.unwrap_or(0.0),
             edges: Vec::new(),
@@ -2992,11 +3495,12 @@ impl EncodeVectorBody {
 /// caller reimplements over `/v1/recall`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MaterializeProceduralBody {
-    /// Only directives from these sessions. At most `MAX_SESSION_FILTER`
+    /// Only directives from these sessions, given as canonical decimal strings.
+    /// At most `MAX_SESSION_FILTER`
     /// (1024) of them — Brain refuses a longer list, so a caller wanting a
     /// wider read drops the filter rather than enumerating every session.
     #[serde(default)]
-    pub sessions: Vec<u64>,
+    pub sessions: Vec<DecimalU64>,
     /// How many to consider. `0` = the server default.
     #[serde(default)]
     pub top_k: u32,
@@ -3021,7 +3525,9 @@ impl MaterializeProceduralBody {
         }
         Ok(MaterializeProceduralRequest {
             space_id: [0u8; 16],
-            session_filter: super::session_filter(self.sessions)?,
+            session_filter: super::session_filter(
+                self.sessions.into_iter().map(DecimalU64::get).collect(),
+            )?,
             top_k: self.top_k,
             min_confidence: self.min_confidence,
             categories: self.categories,
@@ -3200,7 +3706,7 @@ mod memory_extras_tests {
     #[test]
     fn materialize_carries_filters_and_guards_confidence() {
         let req = MaterializeProceduralBody {
-            sessions: vec![1, 2],
+            sessions: vec![1_u64.into(), 2_u64.into()],
             top_k: 5,
             min_confidence: 0.4,
             categories: vec!["tone".into()],
@@ -3226,7 +3732,7 @@ mod memory_extras_tests {
         use super::super::MAX_SESSION_FILTER;
 
         let req = MaterializeProceduralBody {
-            sessions: vec![1; MAX_SESSION_FILTER],
+            sessions: vec![1_u64.into(); MAX_SESSION_FILTER],
             ..MaterializeProceduralBody::default()
         }
         .to_request()
@@ -3234,7 +3740,7 @@ mod memory_extras_tests {
         assert_eq!(req.session_filter.unwrap().len(), MAX_SESSION_FILTER);
 
         let err = MaterializeProceduralBody {
-            sessions: vec![1; MAX_SESSION_FILTER + 1],
+            sessions: vec![1_u64.into(); MAX_SESSION_FILTER + 1],
             ..MaterializeProceduralBody::default()
         }
         .to_request()

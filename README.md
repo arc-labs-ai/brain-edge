@@ -25,6 +25,13 @@ Auth: `Authorization: Bearer <key>` (or `X-API-Key`). The key is forwarded to
 Brain as its wire credential — Brain resolves `(namespace, agent, permissions)`
 from it, so your key's scoping is honored end to end.
 
+Every 64-bit ID and LSN in requests and responses uses a canonical decimal
+string (`"0"` or decimal digits without a leading zero), with JSON numbers
+and non-canonical strings refused as `422 validation.failed` in bodies and
+non-canonical path or query values refused as `400 request.invalid`, subject
+to the filter-list error documented in [Change feed](#change-feed).
+Timestamps and counts stay JSON numbers.
+
 ### `X-Brain-Subject` — naming the end user a request acts for
 
 Brain seals each end user's rows under that user's own data key, and erasure is
@@ -44,7 +51,7 @@ space, your subject strings can never name another tenant's.
 
 | | |
 | --- | --- |
-| Header absent | Delegated `POST /v1/memories` returns HTTP 400 with problem code `scope.subject_required`. Delegated reads can omit the header. |
+| Header absent | Delegated `POST /v1/memories`, `POST /v1/memories/{id}/supersede`, `POST /v1/memories/{id}/restore` and `POST /v1/memories/{id}/reextract` return HTTP 400 with problem code `scope.subject_required`. Delegated reads can omit the header. |
 | Value | Visible ASCII, `0x21`–`0x7E` — no spaces, no tabs, no control characters, nothing above ASCII. Encode anything else |
 | Length | 1–256 bytes |
 | Matching | Byte for byte. The value is never trimmed, truncated or case-folded — `Alice` and `alice` are two different end users |
@@ -59,11 +66,9 @@ unreachable by erasure.
 as is replaced wholesale by the one this edge resolved, so an `act_as` in a
 request body is discarded exactly as a caller-supplied namespace is.
 
-**Not to be confused with `subject` in a `POST /v1/recall` body.** That one
-names an *entity in the graph* and anchors a fact-shaped lookup — "what is
-known about Lina". This header names the *end user whose rows are being read or
-written*. They are independent: a request may send both, and neither affects
-the other.
+The `X-Brain-Subject` header names the end user whose rows are being read or
+written. A `POST /v1/recall` request may also send a `subject` in its body to
+name a graph entity for the lookup.
 
 Self-hosted, the header is not read: the key you authenticate with *is* the
 subject there, and erasing a subject means destroying that key's data set.
@@ -72,11 +77,18 @@ subject there, and erasing a subject means destroying that key's data set.
 
 | Method   | Path              | Body / query                               | Returns |
 | -------- | ----------------- | ------------------------------------------ | ------- |
-| `POST`   | `/v1/memories`    | `{ text, speaker?, session?, occurred_at_unix_nanos?, wait?, allow_duplicates? }`         | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` |
-| `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — `next_cursor` is omitted on the last page |
-| `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed }` |
-| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, stored record, keyword terms, extracted graph). A stage that did not run leaves its field empty |
-| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject?, include_text?, include_trace? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, speaker, similarity_score, fused_score, rerank_score, confidence, salience, kind, created_at_unix_nanos, contributing_retrievers, matched_statements, exchange }], trace? }` — each hit includes `matched_statements: [{ text, subject, event_at_unix_nanos }]`, empty when no statements matched. Each required `exchange` lists one to three turns in session order with `memory_id` (decimal string), `text` (null when `include_text: false`), `occurred_at_unix_nanos`, `created_at_unix_nanos`, `speaker` and `matched`. Exactly one turn is matched and its ID equals the hit ID. Unknown occurrence times, statement event times, and speakers are null. `contributing_retrievers` names the lanes that found the hit: `semantic`, `lexical`, `graph`, `statement`. Hits keep Brain's ranking order, led by `fused_score` descending (reciprocal-rank fusion of the lanes that found the hit); `rerank_score` is the reranker's raw score, `null` when it did not score the hit, and when present the order blends both; `similarity_score` is only the semantic lane's cosine, `0` for a hit found outside the semantic lane, and never decides the order; `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is"; `include_trace: true` includes the full engine trace as a JSON object with `retrievers`, `space_reads`, `filter_chain`, `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution` and `embed`, plus `occurrence: { seeds, admissions, visited, cap }`. `visited` includes rejected entries and `cap` is the first traversal cap hit, or null. A space read reports `coverage: "unavailable"` when the engine has no resident coverage measurement. The trace contains integer IDs up to 128 bits and requires a lossless JSON decoder |
+| `POST`   | `/v1/memories`    | `{ text, speaker?, session?, occurred_at_unix_nanos?, wait?, allow_duplicates?, client_request_id? }`         | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` — optional `session` and returned `memory_id` are decimal strings |
+| `GET`    | `/v1/memories`    | `limit?` (1–100, default 50), `cursor?`, `sort?` (`created`), `dir?` (`desc` default \| `asc`), `q?`, `kinds?`, `state?`, `pipeline?`, `speaker?`, `entity?`, `session?`, `ids?`, `created_from?`, `created_to?` | `{ data, meta }` — memory rows and pagination metadata |
+| `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed, restore_until }` — `restore_until` is the restore deadline in Unix nanoseconds, `null` when there is none |
+| `GET` | `/v1/memories/{id}` | — | The memory list row plus `text_len`, `lsn`, `occurred_at`, `stored_at`, `supersedes?`, `superseded_by?`, `restore_until?`, `pipeline` and `source?` — see [Memory lifecycle writes](#memory-lifecycle-writes) |
+| `POST` | `/v1/memories/{id}/supersede` | `{ text, speaker?, session?, occurred_at_unix_nanos?, client_request_id? }` | `{ memory_id, superseded_id, lsn, pending_stages }` — writes the replacement and retires `{id}` in one transaction |
+| `POST` | `/v1/memories/{id}/restore` | — | `{ memory_id, outcome }` — `outcome` is `restored` or `already_active` |
+| `POST` | `/v1/memories/{id}/reextract` | — | `{ memory_id, outcome, write_lsn }` — `outcome` is `queued` or `already_extracted` |
+| `GET` | `/v1/memories/{id}/inspect` | `section_limit?` (1–200, default 50), `as_of?` (record time in Unix nanoseconds), `include?` (`vector`) | `{ memory_id, text, sections, pending, vector? }` — memory anatomy |
+| `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
+| `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
+| `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus an optional `via` UUID |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, memories, shape_disposition, claims, is_final, cumulative_count, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -91,6 +103,213 @@ subject there, and erasing a subject means destroying that key's data set.
 Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of`.
 
 Memory ids are decimal strings (they exceed the JS safe-integer range).
+
+#### Recall
+
+`query` is a required string. Recall searches the authenticated caller's resolved
+`(namespace, space)`. `max_results` defaults to 10, accepts 0 for Brain's server
+default and is clamped to 1,000. `include_text` and `include_graph` default to
+`true`. `include_edges` and `include_trace` default to `false`.
+
+- `kinds` is an array of memory kinds and defaults to an empty array, which selects
+  all kinds. `speaker` filters by stored speaker and `entity` takes a UUID.
+- `state` accepts `current` (default), `superseded` and `forgotten`.
+  `confidence_threshold` and `salience_floor` are numeric and default to 0.
+- `session_filter` takes an array of canonical unsigned 64-bit decimal strings. Omit it
+  or pass an empty array to search across sessions in the resolved space.
+  `age_bound_unix_nanos` sets a lower event-time cutoff. Use
+  `as_of_record_time_unix_nanos` to read as of a record time. Both take unsigned
+  Unix nanoseconds and default to absent.
+- `subject` names a graph entity. `want` accepts `singular`, `set`, `scalar`
+  or `passages`. A shaped claim lookup can supply `resolved_cell` with a UUID
+  `subject` and a string `predicate`. Pass the returned lowercase hexadecimal
+  `claims_next_cursor` as `claims_cursor` to fetch the next claims page.
+
+`memories` carries hits in Brain's returned ranking order. `evidence_complete`
+is false when the answer rests on more evidence than the response includes.
+Each hit carries:
+
+- Decimal strings `memory_id` and `session_id`, a nullable numeric
+  `session_ordinal`, and a nullable `space_id`.
+- `text`, nullable `speaker`, `kind`, `confidence`, `salience_now` and
+  `salience_initial`. `lifecycle`, `counts` and `pipeline` use the state objects
+  described in the memory read and lifecycle sections below.
+- Numeric `created_at_unix_nanos`, nullable `occurred_at_unix_nanos` and
+  `consolidated_at_unix_nanos`, decimal string `lsn`, numeric `flags`, and numeric
+  `edges_in_count` and `edges_out_count`. `graph` is present when enrichment is
+  returned. `edges` is nullable.
+- `fused_score` is the reciprocal-rank fusion score. `rerank_score` is the
+  cross-encoder's raw score, or null when the hit was unscored. The HTTP
+  projection sets `score` to `rerank_score` when present and to `fused_score`
+  otherwise. `similarity_score` is the semantic lane's cosine, or 0 for hits
+  found outside that lane. `contributing_retrievers` names the lanes that found
+  the hit (`semantic`, `lexical`, `graph`, `statement`).
+- `matched_statements` is an array of `{ text, subject, event_at_unix_nanos }`
+  with nullable event times. It is empty when no statements matched.
+  `matched_question` is null or `{ ordinal, source, text }` with a numeric
+  ordinal and source `hyde` or `turn`.
+- `exchange` contains one to three turns in session order, each with
+  `memory_id` (decimal string), `text`, `occurred_at_unix_nanos`,
+  `created_at_unix_nanos`, `speaker` and `matched`. Exactly one turn is matched
+  and its ID equals the hit ID. Occurrence times and speakers can be null.
+  Exchange text is null when `include_text` is false.
+
+With `include_trace: true`, the returned trace contains `matched_questions`
+with one `{ memory_id, question }` entry for each hit with a matched question.
+The ID is a decimal string and `question` is the hit's `matched_question`
+object. The trace also includes `retrievers`, `space_reads`, `filter_chain`,
+`rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
+`diagnostics` and `occurrence: { seeds, admissions, visited, cap }`. The
+`visited` count includes rejected entries. `cap` is the first traversal cap
+hit, or null. A space read reports `coverage: "unavailable"` when Brain has
+no resident coverage measurement.
+
+An invalid `kinds`, `entity` or `state` filter returns `400 request.invalid`.
+An undeclared request field returns `422 validation.failed`. Recall returns
+Problems as `application/problem+json` and reports retry waits in
+`Retry-After` for `429 rate_limited` and `503 engine.unavailable` when
+Brain supplies a retry delay.
+
+#### Memory read responses
+
+The list defaults to `state=current` and also accepts `superseded` and
+`forgotten`. `pipeline` accepts `settled`, `processing` and `failed`. Pass
+`entity` as a UUID, `session` as a canonical unsigned 64-bit decimal string,
+`kinds` as comma-separated
+memory kinds and `ids` as up to 100 comma-separated decimal memory IDs.
+`created_from` and `created_to` are Unix nanoseconds in ascending range order.
+
+List rows carry the decimal string `memory_id`, `text`, `kind`, nullable
+`speaker`, `space_id`, decimal string `session_id`, nullable numeric `session_ordinal`,
+`created_at_unix_nanos`, `occurred_at_unix_nanos`, `lifecycle`, `salience_now`,
+`salience_initial`, `counts` and `pipeline`. When present, `source` contains
+optional `client_request_id` (the caller-supplied request ID) and `key_id`
+(the authenticated Brain principal's key UUID).
+
+`counts` is `{ state: "exact", value: { statements, entities, relations, links_in, links_out } }`
+or `{ state: "unknown", reason }`.
+`pipeline` is `{ state: "settled" }`, `{ state: "processing", stage? }`,
+`{ state: "failed", stage, cause }` or `{ state: "unknown", reason }`, with
+snake_case stage and cause names. Similar rows share this shape.
+
+`meta.total` carries `exactness` (`exact`, `estimate` or `unknown`) and a
+numeric `value` when exact or estimated. A page can be short and still have
+`meta.next_cursor`. Pass that opaque hex token back with the same filters.
+The cursor is omitted when the scan is exhausted. `meta.scanned_through`,
+when present, gives the creation time reached when the visit budget stopped
+the page.
+
+Inspect always includes the `links` section. `statements`, `entities`,
+`relations`, `questions`, `keywords`, `indexing` and `exchange` are included
+when available. Each section has `{ items, total, truncated }`, with `total`
+null when an exact count is unavailable. `pending` names sections still being
+processed. Request `include=vector` to include the `vector` field.
+
+History entries carry `at` (record time in Unix nanoseconds, a JSON number),
+`change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
+and `actor` (UUID). `change` is one of `stored`, `fact_added`,
+`fact_superseded`, `fact_retracted`, `relation_added`, `relation_superseded`,
+`linked`, `unlinked`, `superseded`, `forgotten`, `restored` and `reextracted`.
+`meta.next_cursor` is an opaque hex token, omitted when the history is
+exhausted. `meta.truncated_before`, when present, is the Unix-nanosecond time
+before which older entries are no longer kept.
+
+Related reads return one entry per group. `group` is one of `shared_entity`,
+`shared_relation`, `contradicts`, `supersedes`, `superseded_by` and
+`same_exchange`. Without `group`, every group is returned with up to `limit`
+items each; with `group`, only that group. `count` is the group's exact total as
+a JSON number. A group's `next_cursor` is an opaque hex token, omitted when the
+group is exhausted; pass it back with the same `group` to read the next page.
+
+#### Memory lifecycle writes
+
+A memory is `current`, `superseded` or `forgotten`; `lifecycle` on the list row
+and detail reports which, as `{ state: "current" }`,
+`{ state: "superseded", superseded_by }` or
+`{ state: "forgotten", forgotten_at, restore_until? }`. Supersede, restore and
+reextract act on the credential's resolved `(namespace, space)`, take the
+decimal memory ID in the path, need `X-Brain-Subject` when delegated, and
+forward `Idempotency-Key`. Each returns `200` with only its documented
+resource fields. Refusals use `application/problem+json` with the matched route
+template as `instance`, for example `/v1/memories/{id}/supersede`. A memory that
+is missing or belongs to another space receives `404 resource.not_found`.
+
+**Write source.** `POST /v1/memories` and `POST /v1/memories/{id}/supersede`
+accept an optional `client_request_id`: an opaque caller ID of 1–128 UTF-8
+bytes, stored with the memory. An empty or longer value is
+`400 request.invalid` naming the field, and nothing is written. The memory
+then reports `source` on its list row and detail, with `client_request_id`
+when one was supplied and `key_id`, the UUID of the Brain key that wrote it.
+Absent fields are omitted, and `source` is omitted when the memory has no
+recorded source. The session stays on the row's `session_id` and
+`session_ordinal`. `client_request_id` is attribution, not deduplication: send
+`Idempotency-Key` to make a retry safe.
+
+For encode and supersede, the credential resolver's request ID hook can supply
+a host ID after body validation. A host ID replaces the body ID. If the hook
+returns no ID, the edge forwards the body value.
+
+**Detail.** `GET /v1/memories/{id}` returns the list row's fields plus
+`text_len`, `lsn` (decimal string), `occurred_at` (nullable) and `stored_at`
+(Unix nanoseconds), `supersedes` and `superseded_by` (decimal memory IDs, each
+omitted when absent), `restore_until` (present only on a softly forgotten
+memory with a deadline), `pipeline` (null when unknown) and `source`. The detail
+is read from one snapshot. A path ID that is not a decimal memory ID is
+`400 request.invalid`, a missing memory `404 resource.not_found`.
+
+**Supersede.** `POST /v1/memories/{id}/supersede` writes `text` as a new
+memory and marks `{id}` superseded by it, in one durable transaction. The body
+accepts optional `speaker`, `occurred_at_unix_nanos`, `client_request_id` and
+`session`. Send `session` as a canonical unsigned 64-bit decimal string such
+as `"9007199254740993"`. Omit it to use session `"0"`. Any invalid `session`
+receives `422 validation.failed` on `session`. Unknown fields are refused. The
+result names the new `memory_id`, the replaced `superseded_id` and the commit
+`lsn`, all decimal strings, plus the `pending_stages` still to run (`auto_edge`,
+`temporal_edge`, `extractor`). The default `state=current` list no longer
+returns the predecessor; `state=superseded` does. Of two concurrent
+supersedes of one memory, one commits and the other gets
+`409 memory.already_superseded`. A replay with the same `Idempotency-Key`
+returns the committed result. Requires the ENCODE and FORGET permissions.
+
+**Forget and restore.** `DELETE /v1/memories` forgets softly by default and
+returns `restore_until`, the Unix-nanosecond deadline before which the memory
+can be restored. A hard forget returns `restore_until: null` and cannot be
+undone. The window is Brain's `[memory] forget_grace`, 604800 seconds (seven
+days) unless configured
+([brain-db spec](../brain-db/spec/15_background_workers/03_substrate_sweepers.md)).
+`POST /v1/memories/{id}/restore` takes no body. Before the deadline it returns
+`outcome: "restored"`, and the memory is current again; on a memory that is
+already current it returns `already_active` and changes nothing. At or after
+the deadline it is `409 memory.restore_window_closed`, whether or not the rows
+have been reclaimed, and a hard-forgotten memory is `409 memory.hard_forgotten`.
+Requires the FORGET permission.
+
+**Reextract.** `POST /v1/memories/{id}/reextract` takes no body and retries
+extraction for one memory. It returns `queued` with the `write_lsn` of the
+queued retry (an existing one when a retry is already queued) or
+`already_extracted` with the memory's write LSN, a decimal string. Follow the
+retry on the [change feed](#change-feed). A forgotten memory is
+`409 memory.forgotten`. Requires the ENCODE permission.
+
+A replay of restore or reextract with the same `Idempotency-Key` returns the
+first answer, including `already_active`, `already_extracted` and an already
+queued `queued`, and changes nothing. The same key with a different request is
+`409 resource.conflict`.
+
+| Route | Route-specific status and code |
+| ----- | ------------------------------ |
+| Supersede | `400 request.malformed` for an invalid memory ID or a body that is not JSON. `422 validation.failed` for a missing `text`, an unknown field, or any invalid `session`. `400 request.invalid` for an invalid `client_request_id`. `409 memory.already_superseded`, `409 memory.forgotten` |
+| Restore | `400 request.malformed` for an invalid memory ID. `409 memory.hard_forgotten`, `409 memory.restore_window_closed` |
+| Reextract | `400 request.malformed` for an invalid memory ID. `409 memory.forgotten` |
+| Encode | `400 request.invalid` for `client_request_id` |
+
+Each lifecycle problem also carries `lifecycle_reason` (`already_superseded`,
+`forgotten`, `hard_forgotten` or `restore_window_closed`) and the native
+`engine_code`. A lifecycle conflict carries no `Retry-After`: retrying
+unchanged gets the same answer. A `409` without `lifecycle_reason` keeps its
+generic code, such as `resource.conflict` for an idempotency conflict, and a
+missing memory stays `404` and an unavailable engine `503` even when Brain names
+a lifecycle reason.
 
 ### Typed graph
 
@@ -107,18 +326,18 @@ relation and statement ids are **UUID strings**.
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
-| `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain |
+| `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain, with `evidence` as an array of decimal memory ID strings |
 | `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name }`                                     | the updated entity — retains the replaced canonical spelling as an alias. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's. Refused in a created space ¹ |
 | `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }`. Refused in a created space ¹ |
-| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — an `evidence` memory id that is not active in the space is `400` `request.invalid` on field `evidence`, not `404` |
+| `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — `session_id` is a canonical decimal string. An `evidence` memory id that is not active in the space is `400` `request.invalid` on field `evidence`, not `404` |
 | `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them. Refused in a created space ¹ |
 | `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
 | `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
-| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
+| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — `session_id` is a canonical decimal string. In a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export |
@@ -185,13 +404,57 @@ conversation's memories inside it. Space state reads require the caller's own sp
 
 | Method   | Path                | Body / query        | Returns |
 | -------- | ------------------- | ------------------- | ------- |
-| `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, brain_space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — idempotent on the id you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
-| `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, brain_space_id, sessions }` |
-| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — removes the session after forgetting its memories, softly by default or immediately with `hard` |
+| `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, brain_space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — `session_id` is a canonical decimal string in both directions. Creation is idempotent on the ID you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
+| `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, brain_space_id, sessions }` — each `session_id` is a canonical decimal string |
+| `GET` | `/v1/sessions/{id}` | Canonical unsigned 64-bit decimal session ID | `{ session_id, title?, memory_count, created_at, last_active }` — `session_id` is a decimal string. `memory_count` and the Unix-nanosecond timestamps are JSON numbers |
+| `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — the path ID and returned `session_id` use canonical decimal strings. Removes the session after forgetting its memories, softly by default or immediately with `hard` |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
-| `GET` | `/v1/spaces/{space}/state` | — | `{ counts, stored_bytes, stats_epoch, receipt }` — counts and store sizes are exact or carry an unknown reason. `{space}` is the caller's own space as `/v1/whoami` names it (`space_id`, or `space` where set); anything else is `404` |
+| `GET` | `/v1/spaces/{space}/state` | — | `{ counts, by_kind, stored_bytes, stats_epoch }` — space census and logical storage sizes |
+| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, auto_edges_pending, temporal_edges_pending, failed_writes, first_failure, latest_failure }` — write settlement and pipeline counters |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
+
+The census wraps each of `counts`, `by_kind` and `stored_bytes` in
+`{ state: "exact", value }` or `{ state: "unknown", reason }`. The unknown
+reason is `rebuilding` or `unavailable`. `counts` covers `memories`, `entities`,
+`relations`, `sessions`, `statements` and `forgotten` (soft-forgotten memories
+still within the restore window). `by_kind` covers `episodic`, `semantic` and
+`consolidated`. Each cardinality inside an exact wrapper has
+`{ exactness: "exact", value }` with a JSON number or `{ exactness: "unindexed" }`.
+The exact `stored_bytes` value contains numeric `records`, `vectors`, `lexical`
+and `graph` sizes.
+
+Space status returns counts as JSON numbers and `settled` as a boolean.
+`accepted_write_lsn`, `settled_through_lsn` and each failure's `write_lsn` are
+decimal strings. `first_failure` and `latest_failure` are null or
+`{ write_lsn, member, stage, cause }`. `member` is numeric. Stage and cause
+names use snake_case, such as `statement_indexing` and `retry_exhausted`.
+
+#### Scope and errors for memory, session and space reads
+
+The memory list, inspect, similar, history, related, single-session read,
+census and status operate on the credential's resolved `(namespace, space)`. For census and
+status, `{space}` must match the caller's `space_id` or its `space` slug as
+reported by `/v1/whoami`. Each read returns `200` on success and uses
+`application/problem+json` for API errors.
+
+On success, inspect, census and status add a top-level `receipt` object and,
+when tracing is enabled, a hex `trace_id`. Memory list, history, similar,
+related and single-session reads return bare JSON bodies.
+
+| Read | Route-specific status and code |
+| ---- | ------------------------------ |
+| Memory list | `400 request.invalid` for invalid filters, limits or cursors. `400 request.malformed` for a query that cannot be decoded |
+| Inspect | `400 request.malformed` for an invalid memory ID or a query that cannot be decoded. `400 request.invalid` for a refused `section_limit`, `include` or `as_of`. `404 resource.not_found` for a missing memory |
+| Similar | `400 request.invalid` for an invalid decimal memory ID, limit or score outside the accepted range. `400 request.malformed` for a query that cannot be decoded. `404 resource.not_found` for a missing seed memory |
+| History | `400 request.invalid` for an invalid decimal memory ID, limit or cursor. `400 request.malformed` for a query that cannot be decoded or an unknown query parameter. `404 resource.not_found` for a missing memory |
+| Related | `400 request.invalid` for an invalid decimal memory ID, limit, cursor or unknown `group`, and for a `cursor` without `group`. `400 request.malformed` for a query that cannot be decoded or an unknown query parameter. `404 resource.not_found` for a missing memory |
+| Single session | `400 request.invalid` for an invalid session ID. `404 resource.not_found` for a missing session |
+| Census and status | `404 resource.not_found` when `{space}` does not name the caller's space |
+
+Shared problems include `400 scope.space_required` when scope is missing,
+`401 auth.missing_key` or `401 auth.invalid_key`, `403 auth.forbidden`,
+`429 rate_limited` and `503 engine.unavailable`.
 
 Memory, statement, entity, relation and graph reads, including
 `POST /v1/entities/resolve`, against a space that was never created return
@@ -220,11 +483,48 @@ same way, for the same reason. A request with no body, or with
 | ------ | ------------------------------- | ------------------------------------------------ | ------- |
 | `POST` | `/v1/procedural/materialize` | `{ sessions?, top_k?, min_confidence?, categories? }` | `{ system_block, statement_ids, total_candidates, trimmed_by_budget }` — the learned standing instructions, with the statement ids behind each line. `sessions` names at most **1024** sessions, same as the query verbs; `trimmed_by_budget` is the one to read before treating the block as complete |
 | `POST` | `/v1/memories/vector` | `{ text, vector, model_fingerprint, session?, kind?, salience_hint?, deduplicate? }` | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` — same shape as `POST /v1/memories` |
-| `GET` | `/v1/subscribe` | `{ sessions?, kinds?, memories?, include_history?, from_lsn?, max_inflight? }` | `{ event_type, memory_id, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph, edge, stage_kind, stage_outcome, stage }` — **Server-Sent Events**: an opening `receipt` event, followed by change events |
+| `GET` | `/v1/subscribe` | `sessions?`, `kinds?`, `memories?`, `include_history?` (default `false`), `from_cursor?`, `max_inflight?` (default 256) | **Server-Sent Events**: an opening `receipt` event, then change events, then a `closed` event — see [Change feed](#change-feed) |
 
 `POST /v1/memories/vector` bypasses the edge's own embedding step, so the
 vector's dimension must match what `/v1/capabilities` reports as `vector_dim`;
 a mismatch is a `400`.
+
+#### Change feed
+
+`GET /v1/subscribe` streams the caller's own space only. `sessions`, `kinds`
+and `memories` are comma-separated lists of canonical decimal session IDs,
+memory kind names and decimal memory IDs. An empty list means no filter.
+`include_history=true`
+replays history before following the live feed.
+
+A journal cursor is `<generation UUID>:<position>`. `from_cursor` starts the
+feed after that cursor. On reconnect, the `Last-Event-ID` header takes
+precedence over a `from_cursor` still in the URL. A malformed cursor in either
+place is `400 request.invalid` naming `Last-Event-ID` or `from_cursor`. A
+malformed filter list is `400 request.malformed`.
+
+| SSE event | Frame `id` | `data` |
+| --------- | ---------- | ------ |
+| `receipt` | — | `{ receipt }` — first frame of every feed |
+| `lifecycle` | journal cursor | `{ memory_id?, position, write_lsn, member, attempt, state }` |
+| `superseded` | journal cursor | `{ memory_id, superseded_by }` |
+| `forgotten` | journal cursor | `{ memory_id, mode }` — mode `soft` or `hard` |
+| `restored` | journal cursor | `{ memory_id }` |
+| `lagged` | journal cursor | `{ first_missed, last_missed }` — journal positions the reader missed |
+| `closed` | — | `{ final_cursor, reason }` — the last forwarded journal cursor (or `null`) and `unsubscribed`, `ended` or `error` |
+| unnamed (`message`) | — | `{ event_type, memory_id?, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph?, edge?, stage_kind?, stage_outcome?, stage? }` — a change event |
+
+Memory IDs, `session_id`, `lsn`, `position`, `write_lsn`, `attempt`,
+`first_missed`, `last_missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle
+`state` is tagged by `state`: `accepted`, `repair_started`, `settled`,
+`history_changed` (with numeric `ordinal`), `failed` (with `stage` and `cause`),
+or `queued`, `started`, `retrying`, `skipped`, `completed` (adding numeric
+`count`) and `replaced` (adding `replacement`), each carrying an `obligation`
+`{ stage, item, token }` with a UUID `item` and decimal `token`. Stage and cause
+names are snake_case, such as `statement_indexing` and `retry_exhausted`.
+
+A comment frame is sent every 15 seconds on a quiet feed. Closing the HTTP
+connection ends the native subscription.
 
 ### BYOK LLM credential
 
@@ -282,9 +582,10 @@ generated before a handler runs — the `413` from the body cap and the `408` fr
 the timeout.
 
 Requests answered by Brain carry a `brain-server-request-id` response header
-(32 lowercase hex characters) and a `receipt` in the JSON body. On SUBSCRIBE,
-the receipt is the first SSE event. Send `traceparent` to propagate tracing
-and `Idempotency-Key` to identify a repeat of the same operation within a space.
+(32 lowercase hex characters). On `GET /v1/subscribe`, the receipt is the
+first SSE event. Send `traceparent`
+to propagate tracing and `Idempotency-Key` to identify a repeat of the same
+operation within a space.
 
 Session POST and DELETE use a fresh native request identity for every HTTP call.
 POST returns 201 when it creates the session and 200 when the session ID
@@ -439,16 +740,16 @@ missing. See the comments in `docker-compose.yml`.
 ## Scope
 
 The edge covers the **request/response data plane**: memory (encode, recall,
-forget, list, inspect), reasoning (plan, reason), the memory graph, the typed
+forget, list, inspect, supersede, restore, reextract), reasoning (plan, reason), the memory graph, the typed
 graph (entities, relations, statements, export), and schema. That is the surface
-most integrations need, and it's reachable with nothing but curl.
+most integrations need, and it's reachable with nothing but curl. The
+`SUBSCRIBE` change feed is available as SSE at `GET /v1/subscribe`.
 
 **What it deliberately does not expose:**
 
-- **Open-ended streams** — `SUBSCRIBE` / `UNSUBSCRIBE`, and the schema *version*
-  listing. The rule is flatten it or omit it, never half-expose it: where a verb
-  streams but terminates (traverse, list, graph export) the edge folds the frames
-  into one JSON body; where it doesn't, it's left off.
+- **Explicit unsubscribe and schema version listing** — `UNSUBSCRIBE` has no
+  HTTP route. Close the SSE connection to end the subscription. Schema version
+  listing also has no HTTP route.
 - **Transactions** — `TXN_BEGIN` / `TXN_COMMIT` / `TXN_ABORT` are scoped to a
   connection, and HTTP requests don't own one. Handing out a transaction id over
   a pooled connection would be a correctness lie, not a convenience.

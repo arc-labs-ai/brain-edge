@@ -20,14 +20,20 @@ attributes. Anything the parser cannot read lands in `unparsed` rather than
 being dropped, because a silent drop is the failure this exists to prevent.
 
 Usage:
-    http_manifest.py <brain-edge-src-dir> > routes.json
+    http_manifest.py <brain-edge-src-dir> [--manifest-path <Cargo.toml>] > routes.json
+
+Shared protocol DTOs are read from the Cargo-resolved brain-db-sdk package.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import os
 import re
-import sys
+import subprocess
+from collections import deque
 from pathlib import Path
 
 # --- route table -----------------------------------------------------------
@@ -117,35 +123,8 @@ def parse_routes(text: str) -> list[dict]:
 # signature this cannot read is reported as unparsed — which is what the
 # "a non-empty unparsed list is not trustworthy" rule in contract/SOURCE.txt
 # depends on being true.
-# Three return shapes, in one alternation so a handler is read once:
-#
-#   -> Result<Json<R>, ApiError>                     a plain JSON response
-#   -> Result<(StatusCode, Json<R>), ApiError>       201-vs-200 on an idempotent create
-#   -> Result<Sse<SseStream<R>>, ApiError>           a Server-Sent Events stream
-#
-# The SSE arm is why `SseStream` is generic in its item: a stream's contract is
-# the DTO each frame carries, and naming it in the signature is what lets that
-# contract be read from here rather than inferred from the handler body. An
-# `impl Stream` return, or axum's `.keep_alive()` wrapper, would erase it.
-# Four return shapes, in one alternation so a handler is read once:
-#
-#   -> Result<Json<R>, ApiError>                     a plain JSON response
-#   -> Result<(StatusCode, Json<R>), ApiError>       201-vs-200 on an idempotent create
-#   -> Result<Sse<SseStream<R>>, ApiError>           a Server-Sent Events stream
-#   -> Result<Response, ApiError>                    an opaque byte passthrough
-#
-# `Json` may be written qualified (`axum::response::Json<R>`), which is how
-# `llm_proxy::resolve` writes it — that route was reported unparsed purely
-# because the path prefix was not allowed for, and it carries an ordinary
-# JSON DTO like any other.
-#
-# The `Response` arm is the broker's proxy to OpenAI and Anthropic. Those
-# bodies are those providers' shapes, not ours, so there is no DTO to record
-# — but "this route is a passthrough" is a fact about the contract, while
-# "the parser could not read this" is a defect. Recording it as the former
-# keeps `unparsed` meaningful: contract/SOURCE.txt makes a non-empty
-# unparsed list the signal that the manifest is not to be trusted, and three
-# permanent entries would have retired that signal by making it always true.
+# A bare Response can carry a DTO or opaque bytes. JSON bodies name the
+# DTO at the construction site, either directly or through a local wrapper.
 SIGNATURE = re.compile(
     r"\s*\((?P<args>.*?)\)\s*->\s*Result<\s*"
     r"(?:"
@@ -153,7 +132,7 @@ SIGNATURE = re.compile(
     r"|(?:\(\s*HeaderMap\s*,\s*)?(?:Extension<[^>]*>\s*,\s*)?"
     r"Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*,?\s*\)?"
     r"|(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_json>\w+)>"
-    r"|(?P<passthrough>Response)\s*,"
+    r"|(?P<raw_response>Response)\s*,\s*ApiError>\s*\{"
     r")",
     re.S,
 )
@@ -171,9 +150,40 @@ HANDLER_SPLIT = re.compile(r"pub async fn (\w+)")
 JSON_ARG = re.compile(r"(?:Api)?Json\((?:\w+)\):\s*(?:Api)?Json<(\w+)>")
 QUERY_ARG = re.compile(r"(?:Api)?Query\((?:\w+)\):\s*(?:Api)?Query<(\w+)>")
 
+JSON_VALUE = re.compile(r"\bJson\s*\(")
+RESPONSE_HELPER = re.compile(
+    r"^fn (\w+)<[^>]+>\(\s*(\w+)\s*:[^)]*\)\s*->\s*Response\s*\{",
+    re.M,
+)
+DTO_VALUE = re.compile(r"\s*(?:\w+::)*([A-Z]\w*)\s*(?:\{|::\s*\w+\s*\()")
+
+
+def json_response_type(body: str, constructors: re.Pattern, handler: str) -> str | None:
+    types = set()
+    for constructor in constructors.finditer(body):
+        dto = DTO_VALUE.match(body, constructor.end())
+        if dto is None:
+            raise ValueError(f"{handler}: cannot resolve JSON response DTO")
+        types.add(dto[1])
+    if len(types) > 1:
+        raise ValueError(f"{handler}: multiple JSON response DTOs: {', '.join(sorted(types))}")
+    return next(iter(types), None)
+
 
 def parse_handlers(text: str, module: str) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    text = strip_line_comments(text)
+    wrappers = [
+        re.escape(helper[1])
+        for helper in RESPONSE_HELPER.finditer(text)
+        if re.search(
+            rf"{JSON_VALUE.pattern}\s*{re.escape(helper[2])}\s*\)\s*\.into_response\(",
+            declaration_body(text, helper.end()),
+        )
+    ]
+    constructors = re.compile("|".join([JSON_VALUE.pattern] + [
+        rf"\bOk\s*\(\s*(?:\w+::)*{wrapper}\s*\(" for wrapper in wrappers
+    ]))
     marks = list(HANDLER_SPLIT.finditer(text))
     for i, m in enumerate(marks):
         # Everything up to the next `pub async fn`, so a match can never
@@ -191,25 +201,39 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
             "query": query.group(1) if query else None,
             "response": sse or sig.group("resp_created") or sig.group("resp_json"),
         }
-        if sig.group("passthrough"):
-            # No DTO either way: the request body is whatever the provider
-            # takes and the response is whatever it returns.
-            entry["request_body"] = None
-            entry["streaming"] = "passthrough"
+        handler = f"{module}::{m.group(1)}"
+        if sig.group("raw_response"):
+            entry["response"] = json_response_type(
+                declaration_body(text, sig.end()), constructors, handler
+            )
+            if entry["response"] is None:
+                entry["streaming"] = "passthrough"
         if sse:
             # A streaming route is not a JSON route that happens to be slow:
             # the client needs a reader, `response` is the type of EACH frame
             # rather than of the body, and the body never ends on its own. The
             # SDK checkers have to be able to tell the two apart.
             entry["streaming"] = "sse"
-        out[f"{module}::{m.group(1)}"] = entry
+        out[handler] = entry
     return out
 
 
 # --- DTOs ------------------------------------------------------------------
 
 SERDE_ATTR = re.compile(r"#\[serde\((.*?)\)\]", re.S)
-FIELD = re.compile(r"^\s*pub\s+(\w+)\s*:\s*(.+?),?\s*$")
+ATTRIBUTE = r'#\[(?:"(?:\\.|[^"\\])*"|[^"\]])*\]'
+DECLARATION = re.compile(
+    rf"^[ \t]*(?P<attrs>(?:{ATTRIBUTE}\s*)*)"
+    r"(?P<visibility>pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum)\s+"
+    r"(?P<name>\w+)(?:<(?P<params>\w+(?:\s*,\s*\w+)*)>)?\s*\{",
+    re.M,
+)
+FIELD = re.compile(
+    rf"(?P<attrs>(?:{ATTRIBUTE}\s*)*)(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?P<name>\w+)\s*:\s*(?P<type>.+)",
+    re.S,
+)
+RUST_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[<>(){}\[\],]')
 
 
 def strip_line_comments(text: str) -> str:
@@ -267,7 +291,7 @@ def shape(ty: str) -> str:
     m = re.match(r"^(?:BTreeMap|HashMap)<\s*(?:String|&'static str|&str)\s*,\s*(.+)>$", ty)
     if m:
         return f"map(string, {shape(m.group(1))})"
-    if ty in ("String", "&str", "&'static str"):
+    if ty in ("DecimalU64", "String", "&str", "&'static str"):
         return "string"
     if ty == "bool":
         return "bool"
@@ -278,135 +302,233 @@ def shape(ty: str) -> str:
     return ty  # a named DTO; resolved by the reader
 
 
-def parse_enums(text: str) -> tuple[dict, list]:
-    """Externally-tagged enum DTOs: `{"Variant": payload}` or a bare string."""
-    out: dict = {}
-    unparsed: list = []
-    for m in re.finditer(r"pub enum (\w+)\s*\{", text):
-        name = m.group(1)
-        # `#[serde(tag = "kind", rename_all = "snake_case")]` decides whether
-        # the JSON is `{"kind": "...", ...}` or externally tagged; a client
-        # cannot write the type without it.
-        head = text[max(0, m.start() - 300) : m.start()]
-        container = serde_attrs(head[head.rfind("#[serde") :] if "#[serde" in head else "")
-        brace = text.index("{", m.end() - 1)
-        depth = 0
-        for j in range(brace, len(text)):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-        else:
-            unparsed.append(f"enum {name}: unbalanced braces")
+def declaration_body(text: str, start: int) -> str:
+    depth = 1
+    for token in RUST_TOKEN.finditer(text, start):
+        if token.group() == "{":
+            depth += 1
+        elif token.group() == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:token.start()]
+    raise ValueError("unbalanced declaration braces")
+
+
+def split_items(text: str) -> list[str]:
+    """Split comma-separated Rust items, including nested types and attributes."""
+    items = []
+    depth = start = 0
+    for token in RUST_TOKEN.finditer(text):
+        value = token.group()
+        if value in ("<", "(", "{", "["):
+            depth += 1
+        elif value in (">", ")", "}", "]"):
+            depth -= 1
+        elif value == "," and depth == 0:
+            items.append(text[start:token.start()].strip())
+            start = token.end()
+        if depth < 0:
+            raise ValueError("unbalanced delimiters")
+    if depth:
+        raise ValueError("unbalanced delimiters")
+    items.append(text[start:].strip())
+    return [item for item in items if item]
+
+
+def parse_fields(text: str, bindings: dict[str, str], *, variant: bool = False) -> list[dict]:
+    fields = []
+    for item in split_items(text):
+        field = FIELD.fullmatch(item)
+        if field is None:
+            raise ValueError(f"unsupported field: {item}")
+        ty = re.sub(r"\b\w+\b", lambda m: bindings.get(m.group(), m.group()), field["type"])
+        attrs = serde_attrs(field["attrs"])
+        entry = {"name": field["name"], "shape": shape(ty)}
+        if attrs or not variant:
+            entry["serde"] = attrs
+        fields.append(entry)
+    return fields
+
+
+def parse_declaration(text: str, mark: re.Match, args: list[str]) -> dict:
+    params = split_items(mark["params"] or "")
+    if len(params) != len(args):
+        raise ValueError(f"expected {len(params)} type arguments, got {len(args)}")
+    bindings = dict(zip(params, args))
+    body = declaration_body(text, mark.end())
+    if mark["kind"] == "struct":
+        return {"fields": parse_fields(body, bindings)}
+
+    container = serde_attrs(mark["attrs"])
+    variants = []
+    for item in split_items(body):
+        variant = re.fullmatch(
+            rf"(?:{ATTRIBUTE}\s*)*(\w+)(?:\s*\((.*)\)|\s*\{{(.*)\}})?",
+            item,
+            re.S,
+        )
+        if variant is None:
+            raise ValueError(f"unsupported variant: {item}")
+        name, payload, fields = variant.groups()
+        entry = {"name": name}
+        if payload is not None:
+            entry["payload"] = shape(re.sub(
+                r"\b\w+\b", lambda m: bindings.get(m.group(), m.group()), payload
+            ))
+        elif fields is not None or "tag" in container:
+            entry["fields"] = parse_fields(fields or "", bindings, variant=True)
+        variants.append(entry)
+    return {"variants": variants, "serde": container}
+
+
+def declarations(files: list[Path]) -> dict:
+    index = {}
+    for path in files:
+        text = strip_line_comments(path.read_text())
+        for mark in DECLARATION.finditer(text):
+            index.setdefault(mark["name"], []).append((path, text, mark))
+    return index
+
+
+def collect_types(src: Path, routes: list[dict], wire_files: list[Path]) -> tuple[dict, dict, list]:
+    dto_files = set((src / "dto").glob("*.rs"))
+    local = declarations(sorted(src.rglob("*.rs")))
+    shared = declarations(wire_files)
+    dtos, enums, unparsed = {}, {}, []
+    seen = {"string", "bool", "int", "float"}
+    pending = deque(
+        (name, str(path.relative_to(src)))
+        for name, candidates in local.items()
+        for path, _, mark in candidates
+        if path in dto_files and not mark["params"] and mark["visibility"]
+    )
+    pending.extend(
+        (route[key], route["handler"])
+        for route in routes
+        for key in ("request_body", "query", "response")
+        if route.get(key)
+    )
+    while pending:
+        ty, owner = pending.popleft()
+        while wrapper := re.fullmatch(r"(?:opt\(|list\(|map\(string, )(.*)\)", ty):
+            ty = wrapper[1]
+        if ty in seen:
             continue
-
-        variants = []
-        buf = ""
-        depth2 = 0
-        for raw in text[brace + 1 : j].split("\n"):
-            line = raw.strip()
-            if not line or line.startswith("#["):
-                continue
-            buf = (buf + " " + line).strip() if buf else line
-            # Count THIS line's brackets, not the whole accumulated buffer.
-            # Counting `buf` re-counted every earlier line on each pass, so
-            # `depth2` only ever climbed: a struct variant written across
-            # several lines — which is how rustfmt writes any variant with
-            # more than a field or two — never balanced back to 0 and was
-            # dropped without a word. `GraphEventDto`'s 13 variants all
-            # vanished that way, leaving `variants: []` in the manifest.
-            depth2 += line.count("(") - line.count(")") + line.count("{") - line.count("}")
-            if depth2 > 0:
-                continue
-            item = buf.rstrip(",").strip()
-            buf = ""
-            if not item:
-                continue
-            vm = re.match(r"^(\w+)\s*\((.+)\)$", item)
-            if vm:
-                variants.append({"name": vm.group(1), "payload": shape(vm.group(2))})
-                continue
-            # Struct variants: `Text { value: String }`. These are the actual
-            # shape of the object/value DTOs, which serde renders with an
-            # adjacent tag (`#[serde(tag = "kind")]`) plus the variant's own
-            # fields, so a client needs the field list, not just the name.
-            vm = re.match(r"^(\w+)\s*\{(.*)\}$", item)
-            if vm:
-                fields = []
-                for part in vm.group(2).split(","):
-                    part = part.strip()
-                    if not part:
-                        continue
-                    fname, _, fty = part.partition(":")
-                    fields.append({"name": fname.strip(), "shape": shape(fty)})
-                variants.append({"name": vm.group(1), "fields": fields})
-                continue
-            if re.match(r"^\w+$", item):
-                variants.append({"name": item})
-            else:
-                unparsed.append(f"enum {name}: {item}")
-        # A variant still being accumulated when the body ran out means the
-        # bracket tracking lost its place. Say so: silently returning a short
-        # variant list is what made the bug above invisible.
-        if buf.strip():
-            unparsed.append(f"enum {name}: unterminated variant `{buf.strip()[:60]}`")
-        out[name] = {"variants": variants, "serde": container}
-    return out, unparsed
-
-
-def parse_dtos(text: str) -> tuple[dict, list]:
-    text = strip_line_comments(text)
-    dtos: dict = {}
-    unparsed: list = []
-    for m in re.finditer(r"pub struct (\w+)\s*\{", text):
-        name = m.group(1)
-        brace = text.index("{", m.end() - 1)
-        depth = 0
-        for j in range(brace, len(text)):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-        else:
-            unparsed.append(f"struct {name}: unbalanced braces")
+        seen.add(ty)
+        generic = re.fullmatch(r"(\w+)<(.+)>", ty)
+        name = generic[1] if generic else ty
+        candidates = local.get(name) or shared.get(name, [])
+        preferred = [entry for entry in candidates if entry[0] in dto_files]
+        candidates = preferred or candidates
+        if len(candidates) != 1:
+            problem = "ambiguous declarations" if candidates else "no definition"
+            unparsed.append(f"{owner} references `{ty}`: {problem}")
             continue
-
-        fields = []
-        pending: list[str] = []
-        buf = ""
-        angle = 0
-        for raw in text[brace + 1 : j].split("\n"):
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith("#["):
-                pending.append(line)
-                continue
-            buf = (buf + " " + line).strip() if buf else line
-            angle += buf.count("<") - buf.count(">")
-            if angle > 0:
-                continue
-            fm = FIELD.match(buf)
-            if fm:
-                fields.append(
-                    {
-                        "name": fm.group(1),
-                        "shape": shape(fm.group(2)),
-                        "serde": serde_attrs(" ".join(pending)),
-                    }
-                )
-            elif buf not in ("", "}"):
-                unparsed.append(f"struct {name}: {buf}")
-            pending, buf = [], ""
-        dtos[name] = {"fields": fields}
-    return dtos, unparsed
+        path, text, mark = candidates[0]
+        try:
+            args = split_items(generic[2]) if generic else []
+            definition = parse_declaration(text, mark, args)
+        except ValueError as error:
+            unparsed.append(f"{path.name}: {ty}: {error}")
+            continue
+        if mark["kind"] == "struct":
+            dtos[ty] = definition
+            fields = definition["fields"]
+        else:
+            enums[ty] = definition
+            fields = [
+                field for variant in definition["variants"] for field in variant.get("fields", [])
+            ]
+            pending.extend(
+                (variant["payload"], f"{ty}.{variant['name']}")
+                for variant in definition["variants"] if "payload" in variant
+            )
+        pending.extend((field["shape"], f"{ty}.{field['name']}") for field in fields)
+    return dtos, enums, unparsed
 
 
-def collect(src: Path) -> dict:
+def resolve_sdk(edge_root: Path, manifest_path: Path) -> tuple[Path, str]:
+    command = ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(manifest_path)]
+    try:
+        result = subprocess.run(command, cwd=edge_root, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"cargo metadata failed for {manifest_path} (exit {error.returncode}): "
+            f"{error.stderr.strip()}"
+        ) from error
+    except OSError as error:
+        raise ValueError(f"could not run cargo metadata for {manifest_path}: {error}") from error
+
+    metadata = json.loads(result.stdout)
+    resolution = metadata["resolve"]
+    root = next(node for node in resolution["nodes"] if node["id"] == resolution["root"])
+    dependencies = {dep["pkg"] for dep in root["deps"]}
+    sdk_packages = [
+        package for package in metadata["packages"]
+        if package["id"] in dependencies and package["name"] == "brain-db-sdk"
+    ]
+    if len(sdk_packages) != 1:
+        raise ValueError(f"{manifest_path}: expected one resolved brain-db-sdk dependency")
+    sdk = sdk_packages[0]
+    return Path(sdk["manifest_path"]).parent, sdk["version"]
+
+
+def edge_head(edge_root: Path) -> dict:
+    def git(*args: str) -> str:
+        command = ["git", "-C", str(edge_root), *args]
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(
+                f"git {' '.join(args)} failed in brain-edge (exit {error.returncode}): "
+                f"{error.stderr.strip()}"
+            ) from error
+        except OSError as error:
+            raise ValueError(f"could not run git {' '.join(args)}: {error}") from error
+        return result.stdout.strip()
+
+    return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain"))}
+
+
+def sdk_location(sdk_root: Path, edge_root: Path, version: str) -> str:
+    """Names the SDK package without an absolute path: relative to the brain-edge root
+    when it sits in the work tree, otherwise the registry coordinate."""
+    if sdk_root.is_relative_to(edge_root.parent):
+        return Path(os.path.relpath(sdk_root, edge_root)).as_posix()
+    return f"registry:brain-db-sdk@{version}"
+
+
+def regeneration_command(src: Path, manifest_path: Path, edge_root: Path) -> str:
+    """The regeneration command as run from the brain-edge root."""
+    command = ["python3", "tools/http_manifest.py", Path(os.path.relpath(src, edge_root)).as_posix()]
+    if manifest_path != edge_root / "Cargo.toml":
+        if not manifest_path.is_relative_to(edge_root.parent):
+            raise ValueError(f"{manifest_path}: --manifest-path must lie inside the work tree")
+        command += ["--manifest-path", Path(os.path.relpath(manifest_path, edge_root)).as_posix()]
+    return " ".join(command)
+
+
+def rust_tree_digest(root: Path, files: list[Path]) -> str:
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def collect(src: Path, manifest_path: Path | None = None) -> dict:
+    src = src.resolve()
+    edge_root = src.parent
+    manifest_path = (manifest_path or edge_root / "Cargo.toml").resolve()
+    sdk_root, sdk_version = resolve_sdk(edge_root, manifest_path)
+    sdk_root = sdk_root.resolve()
+    command = regeneration_command(src, manifest_path, edge_root)
+    head = edge_head(edge_root)
+    wire_files = sorted((sdk_root / "src" / "wire").rglob("*.rs"))
+    if not wire_files:
+        raise ValueError(f"{sdk_root}: no Rust sources found in src/wire")
+
     routes = parse_routes((src / "app" / "mod.rs").read_text())
 
     handlers: dict = {}
@@ -415,18 +537,7 @@ def collect(src: Path) -> dict:
             continue
         handlers.update(parse_handlers(f.read_text(), f.stem))
 
-    dtos: dict = {}
-    unparsed: list = []
-    enums: dict = {}
-    for f in sorted((src / "dto").glob("*.rs")):
-        text = f.read_text()
-        d, u = parse_dtos(text)
-        dtos.update(d)
-        unparsed += [f"{f.name}: {x}" for x in u]
-        e, u2 = parse_enums(strip_line_comments(text))
-        enums.update(e)
-        unparsed += [f"{f.name}: {x}" for x in u2]
-
+    unparsed = []
     for r in routes:
         sig = handlers.get(r["handler"])
         if sig is None:
@@ -434,38 +545,44 @@ def collect(src: Path) -> dict:
             continue
         r.update(sig)
 
-    # Validate the manifest against itself. An empty `unparsed` only means
-    # nothing FAILED to parse -- it says nothing about types the parser never
-    # looked for, which is how the enum DTOs disappeared without a trace. Any
-    # type a field references but that has no definition is reported here.
-    scalars = {"string", "bool", "int", "float"}
-    defined = set(dtos) | set(enums) | scalars
-
-    def leaf(sh: str) -> str:
-        while True:
-            m = re.match(r"^(?:opt|list)\((.*)\)$", sh) or re.match(r"^map\(string, (.*)\)$", sh)
-            if not m:
-                return sh
-            sh = m.group(1)
-
-    for owner, d in dtos.items():
-        for f in d["fields"]:
-            ty = leaf(f["shape"])
-            if ty not in defined:
-                unparsed.append(
-                    f"{owner}.{f['name']} references `{ty}`, which has no definition "
-                    "in this manifest"
-                )
+    dtos, enums, type_errors = collect_types(src, routes, wire_files)
+    unparsed.extend(type_errors)
+    for route in routes:
+        response = route.get("response")
+        if response and response not in dtos and response not in enums:
+            raise ValueError(f"{route['handler']}: cannot resolve response DTO `{response}`")
 
     return {
         "routes": sorted(routes, key=lambda r: (r["path"], r["method"])),
         "dtos": dtos,
         "enums": enums,
+        "source": {
+            "brain_edge": {
+                "commit": head["commit"],
+                "dirty": head["dirty"],
+                "tree": src.relative_to(edge_root.parent).as_posix(),
+                "rust_tree_sha256": rust_tree_digest(src, sorted(src.rglob("*.rs"))),
+            },
+            "brain_db_sdk": {
+                "package_root": sdk_location(sdk_root, edge_root, sdk_version),
+                "version": sdk_version,
+                "wire_tree_sha256": rust_tree_digest(sdk_root, wire_files),
+            },
+            "command": command,
+            "digest_method": "SHA-256 of ordered Rust paths relative to the hashed root, "
+            "each followed by NUL and the raw SHA-256 of the file bytes",
+        },
         "unparsed": unparsed,
     }
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    print(json.dumps(collect(Path(sys.argv[1]).expanduser()), indent=1, sort_keys=True))
+    parser = argparse.ArgumentParser(description="Emit the brain-edge HTTP contract as JSON.")
+    parser.add_argument("src", type=Path, help="brain-edge source directory")
+    parser.add_argument("--manifest-path", type=Path, help="Cargo manifest (default: next to src)")
+    args = parser.parse_args()
+    try:
+        manifest = collect(args.src, args.manifest_path)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+    print(json.dumps(manifest, indent=1, sort_keys=True))

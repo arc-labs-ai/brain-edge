@@ -13,9 +13,9 @@
 //! task, including on an idle feed. The task sends one native UNSUBSCRIBE
 //! before releasing the handle.
 //!
-//! Lifecycle and lag frames carry journal cursors for `Last-Event-ID`
-//! resumption. A connected reader receives a `closed` event with the last
-//! forwarded journal cursor when the feed ends.
+//! The `lifecycle`, `lagged`, `superseded`, `forgotten`, and `restored` frames
+//! carry journal cursors for `Last-Event-ID` resumption. A connected reader
+//! receives a `closed` event with the last forwarded journal cursor when the feed ends.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -36,8 +36,8 @@ use crate::app::extract::ApiQuery;
 use crate::app::telemetry::{call_options, split_answer};
 use crate::dto::receipt::ReceiptDto;
 use crate::dto::subscribe::{
-    LaggedEventDto, LifecycleEventDto, SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto,
-    format_cursor,
+    ForgottenEventDto, LaggedEventDto, LifecycleEventDto, RestoredEventDto, SubscribeQuery,
+    SubscriptionClosedDto, SubscriptionEventDto, SupersededEventDto, format_cursor,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -114,13 +114,25 @@ fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
             .event("lagged")
             .id(format_cursor(body.cursor))
             .json_data(LaggedEventDto::from(*body)),
+        Some(SubscriptionJournalEvent::Superseded(body)) => Event::default()
+            .event("superseded")
+            .id(format_cursor(body.cursor))
+            .json_data(SupersededEventDto::from(*body)),
+        Some(SubscriptionJournalEvent::Forgotten(body)) => Event::default()
+            .event("forgotten")
+            .id(format_cursor(body.cursor))
+            .json_data(ForgottenEventDto::from(*body)),
+        Some(SubscriptionJournalEvent::Restored(body)) => Event::default()
+            .event("restored")
+            .id(format_cursor(body.cursor))
+            .json_data(RestoredEventDto::from(*body)),
         None => Event::default().json_data(SubscriptionEventDto::from(event)),
     }
 }
 
 /// `GET /v1/subscribe` — the caller's change feed, as Server-Sent Events.
 ///
-/// Lifecycle and lag IDs resume the journal after the last received position.
+/// Journal event IDs resume the journal after the last received position.
 pub async fn subscribe(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -137,7 +149,7 @@ pub async fn subscribe(
         .get("last-event-id")
         .map(|value| value.to_str())
         .transpose()
-        .map_err(|_| ApiError::bad_request("invalid Last-Event-ID"))?;
+        .map_err(|_| ApiError::invalid_field("Last-Event-ID", "invalid subscription cursor"))?;
 
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
@@ -147,9 +159,7 @@ pub async fn subscribe(
     // caller turned out to be, not what they asked for. `ident` rather than
     // `connection()` so a hosted tenant gets its own space and not the shared
     // service principal's.
-    let mut req = query
-        .to_request(ident.space_id(client.connection()), resume_from)
-        .map_err(ApiError::bad_request)?;
+    let mut req = query.to_request(ident.space_id(client.connection()), resume_from)?;
     ident.scope(&mut req);
 
     let options = call_options(&headers, &ident, client.connection())?;

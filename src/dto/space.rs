@@ -23,10 +23,10 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    Known, LifecycleFailureCause, LifecycleStage, SpaceCounts, SpaceCreateRequest,
-    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest,
-    SpaceListResponse, SpaceStateResponse, SpaceStatusFailure, SpaceStatusResponse,
-    StoreClassBytes, UnknownReason,
+    Count, ExtractionMode, Known, LifecycleFailureCause, LifecycleStage, MemoryKindCounts,
+    SpaceCounts, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse,
+    SpaceListRequest, SpaceListResponse, SpaceStateResponse, SpaceStatusFailure,
+    SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,7 @@ impl CreateSpaceBody {
             metadata: self.metadata.as_ref().map(|m| m.as_bytes().to_vec()),
 
             act_as: None,
+            extraction: ExtractionMode::Enabled,
         }
     }
 }
@@ -305,10 +306,12 @@ mod space_tests {
     }
 }
 
-/// Current scoped statistics returned by Brain.
+/// Extraction mode and current scoped statistics returned by Brain.
 #[derive(Debug, Serialize)]
 pub struct SpaceStateDto {
+    pub extraction: &'static str,
     pub counts: KnownCountsDto,
+    pub by_kind: KnownMemoryKindCountsDto,
     pub stored_bytes: KnownBytesDto,
     pub stats_epoch: u64,
 }
@@ -332,10 +335,43 @@ pub enum KnownBytesDto {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct SpaceCountsDto {
-    pub memories: u64,
-    pub entities: u64,
-    pub relations: u64,
-    pub sessions: u64,
+    pub memories: CountDto,
+    pub entities: CountDto,
+    pub relations: CountDto,
+    pub sessions: CountDto,
+    pub statements: CountDto,
+    /// Soft-forgotten memories still within their restore window.
+    pub forgotten: CountDto,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KnownMemoryKindCountsDto {
+    Exact { value: MemoryKindCountsDto },
+    Unknown { reason: UnknownReasonDto },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct MemoryKindCountsDto {
+    pub episodic: CountDto,
+    pub semantic: CountDto,
+    pub consolidated: CountDto,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "exactness", rename_all = "snake_case")]
+pub enum CountDto {
+    Exact { value: u64 },
+    Unindexed,
+}
+
+impl From<Count> for CountDto {
+    fn from(count: Count) -> Self {
+        match count {
+            Count::Exact { value } => Self::Exact { value },
+            Count::Unindexed => Self::Unindexed,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -368,10 +404,29 @@ impl From<Known<SpaceCounts>> for KnownCountsDto {
         match known {
             Known::Exact { value } => Self::Exact {
                 value: SpaceCountsDto {
-                    memories: value.memories,
-                    entities: value.entities,
-                    relations: value.relations,
-                    sessions: value.sessions,
+                    memories: value.memories.into(),
+                    entities: value.entities.into(),
+                    relations: value.relations.into(),
+                    sessions: value.sessions.into(),
+                    statements: value.statements.into(),
+                    forgotten: value.forgotten.into(),
+                },
+            },
+            Known::Unknown { reason } => Self::Unknown {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+impl From<Known<MemoryKindCounts>> for KnownMemoryKindCountsDto {
+    fn from(known: Known<MemoryKindCounts>) -> Self {
+        match known {
+            Known::Exact { value } => Self::Exact {
+                value: MemoryKindCountsDto {
+                    episodic: value.episodic.into(),
+                    semantic: value.semantic.into(),
+                    consolidated: value.consolidated.into(),
                 },
             },
             Known::Unknown { reason } => Self::Unknown {
@@ -402,7 +457,12 @@ impl From<Known<StoreClassBytes>> for KnownBytesDto {
 impl From<SpaceStateResponse> for SpaceStateDto {
     fn from(value: SpaceStateResponse) -> Self {
         Self {
+            extraction: match value.extraction {
+                ExtractionMode::Enabled => "enabled",
+                ExtractionMode::Disabled => "disabled",
+            },
             counts: value.counts.into(),
+            by_kind: value.by_kind.into(),
             stored_bytes: value.stored_bytes.into(),
             stats_epoch: value.stats_epoch,
         }
@@ -415,15 +475,15 @@ pub struct SpaceStatusDto {
     pub accepted_write_lsn: String,
     pub settled_through_lsn: String,
     pub settled: bool,
-    pub extraction_pending: String,
-    pub entity_resolution_pending: String,
-    pub statement_indexing_pending: String,
-    pub lexical_publication_pending: String,
-    pub statement_vectors_queued: String,
-    pub statement_vectors_in_flight: String,
-    pub auto_edges_pending: String,
-    pub temporal_edges_pending: String,
-    pub failed_writes: String,
+    pub extraction_pending: u64,
+    pub entity_resolution_pending: u64,
+    pub statement_indexing_pending: u64,
+    pub lexical_publication_pending: u64,
+    pub statement_vectors_queued: u64,
+    pub statement_vectors_in_flight: u64,
+    pub auto_edges_pending: u64,
+    pub temporal_edges_pending: u64,
+    pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailureDto>,
     pub latest_failure: Option<SpaceStatusFailureDto>,
 }
@@ -434,15 +494,15 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             accepted_write_lsn: value.accepted_write_lsn.to_string(),
             settled_through_lsn: value.settled_through_lsn.to_string(),
             settled: value.settled,
-            extraction_pending: value.extraction_pending.to_string(),
-            entity_resolution_pending: value.entity_resolution_pending.to_string(),
-            statement_indexing_pending: value.statement_indexing_pending.to_string(),
-            lexical_publication_pending: value.lexical_publication_pending.to_string(),
-            statement_vectors_queued: value.statement_vectors_queued.to_string(),
-            statement_vectors_in_flight: value.statement_vectors_in_flight.to_string(),
-            auto_edges_pending: value.auto_edges_pending.to_string(),
-            temporal_edges_pending: value.temporal_edges_pending.to_string(),
-            failed_writes: value.failed_writes.to_string(),
+            extraction_pending: value.extraction_pending,
+            entity_resolution_pending: value.entity_resolution_pending,
+            statement_indexing_pending: value.statement_indexing_pending,
+            lexical_publication_pending: value.lexical_publication_pending,
+            statement_vectors_queued: value.statement_vectors_queued,
+            statement_vectors_in_flight: value.statement_vectors_in_flight,
+            auto_edges_pending: value.auto_edges_pending,
+            temporal_edges_pending: value.temporal_edges_pending,
+            failed_writes: value.failed_writes,
             first_failure: value.first_failure.map(Into::into),
             latest_failure: value.latest_failure.map(Into::into),
         }
@@ -454,8 +514,8 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
 pub struct SpaceStatusFailureDto {
     pub write_lsn: String,
     pub member: u32,
-    pub stage: LifecycleStage,
-    pub cause: LifecycleFailureCause,
+    pub stage: &'static str,
+    pub cause: &'static str,
 }
 
 impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
@@ -463,8 +523,21 @@ impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
         Self {
             write_lsn: value.write_lsn.to_string(),
             member: value.member,
-            stage: value.stage,
-            cause: value.cause,
+            stage: match value.stage {
+                LifecycleStage::Extraction => "extraction",
+                LifecycleStage::EntityResolution => "entity_resolution",
+                LifecycleStage::StatementIndexing => "statement_indexing",
+                LifecycleStage::LexicalPublication => "lexical_publication",
+                LifecycleStage::StatementVectors => "statement_vectors",
+                LifecycleStage::AutoEdges => "auto_edges",
+                LifecycleStage::TemporalEdges => "temporal_edges",
+            },
+            cause: match value.cause {
+                LifecycleFailureCause::PermanentProviderFailure => "permanent_provider_failure",
+                LifecycleFailureCause::RetryExhausted => "retry_exhausted",
+                LifecycleFailureCause::PublicationFailed => "publication_failed",
+                LifecycleFailureCause::InvalidData => "invalid_data",
+            },
         }
     }
 }
@@ -476,12 +549,22 @@ mod state_tests {
     #[test]
     fn state_renders_known_and_unknown_statistics_by_name() {
         let json = serde_json::to_value(SpaceStateDto::from(SpaceStateResponse {
+            extraction: ExtractionMode::Disabled,
             counts: Known::Exact {
                 value: SpaceCounts {
-                    memories: 3,
-                    entities: 2,
-                    relations: 1,
-                    sessions: 0,
+                    memories: Count::Exact { value: 12 },
+                    entities: Count::Exact { value: 2 },
+                    relations: Count::Unindexed,
+                    sessions: Count::Exact { value: 0 },
+                    statements: Count::Exact { value: 5 },
+                    forgotten: Count::Exact { value: 1 },
+                },
+            },
+            by_kind: Known::Exact {
+                value: MemoryKindCounts {
+                    episodic: Count::Exact { value: 4 },
+                    semantic: Count::Exact { value: 8 },
+                    consolidated: Count::Unindexed,
                 },
             },
             stored_bytes: Known::Unknown {
@@ -493,10 +576,39 @@ mod state_tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "counts": {"state": "exact", "value": {"memories": 3, "entities": 2, "relations": 1, "sessions": 0}},
+                "extraction": "disabled",
+                "counts": {"state": "exact", "value": {
+                    "memories": {"exactness": "exact", "value": 12},
+                    "entities": {"exactness": "exact", "value": 2},
+                    "relations": {"exactness": "unindexed"},
+                    "sessions": {"exactness": "exact", "value": 0},
+                    "statements": {"exactness": "exact", "value": 5},
+                    "forgotten": {"exactness": "exact", "value": 1}
+                }},
+                "by_kind": {"state": "exact", "value": {
+                    "episodic": {"exactness": "exact", "value": 4},
+                    "semantic": {"exactness": "exact", "value": 8},
+                    "consolidated": {"exactness": "unindexed"}
+                }},
                 "stored_bytes": {"state": "unknown", "reason": "rebuilding"},
                 "stats_epoch": 7
             })
         );
+
+        let json = serde_json::to_value(SpaceStateDto::from(SpaceStateResponse {
+            extraction: ExtractionMode::Enabled,
+            counts: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            by_kind: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            stored_bytes: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            stats_epoch: 0,
+        }))
+        .unwrap();
+        assert_eq!(json["extraction"], "enabled");
     }
 }

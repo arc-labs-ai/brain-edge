@@ -7,7 +7,7 @@ use axum::extract::{MatchedPath, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire};
+use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire, MemoryLifecycleReason};
 use brain_db_sdk::{BrainError, Receipt, ServerRequestId};
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::Serialize;
@@ -81,6 +81,8 @@ struct Problem<'a> {
     expected: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     actual: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifecycle_reason: Option<MemoryLifecycleReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<ReceiptDto>,
     #[serde(flatten)]
@@ -325,6 +327,19 @@ fn from_brain_server(
     details: Option<&brain_db_sdk::wire::types::ErrorDetails>,
 ) -> ApiError {
     let (status, code) = status_and_code(category, wire_code);
+    let code = if category == ErrorCategoryWire::Conflict
+        && wire_code != ErrorCodeWire::IdempotencyConflict
+    {
+        match details.and_then(|details| details.lifecycle_reason) {
+            Some(MemoryLifecycleReason::AlreadySuperseded) => "memory.already_superseded",
+            Some(MemoryLifecycleReason::Forgotten) => "memory.forgotten",
+            Some(MemoryLifecycleReason::HardForgotten) => "memory.hard_forgotten",
+            Some(MemoryLifecycleReason::RestoreWindowClosed) => "memory.restore_window_closed",
+            None => code,
+        }
+    } else {
+        code
+    };
     // Brain's own message is about THIS caller's request, so it is
     // returned as-is for the statuses that describe the request.
     // The 5xx arms are the edge reporting its own trouble.
@@ -605,6 +620,11 @@ impl ApiError {
     /// A `400` for a malformed request the edge itself rejects.
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::local_bad_request("request.malformed", message)
+    }
+
+    /// A request field refused before dispatch to Brain.
+    pub fn invalid_field(field: &str, message: &str) -> Self {
+        Self::local_bad_request("request.invalid", format!("{field}: {message}"))
     }
 
     /// A delegated memory write without its end-user header.
@@ -1024,6 +1044,7 @@ impl IntoResponse for ApiError {
             engine_code: self.engine_code,
             expected: details.and_then(|detail| detail.expected.as_deref()),
             actual: details.and_then(|detail| detail.actual.as_deref()),
+            lifecycle_reason: details.and_then(|detail| detail.lifecycle_reason),
             receipt,
             quota_reset,
         };
@@ -1602,6 +1623,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memories_lifecycle_problems_use_typed_native_codes() {
+        for (reason, name) in [
+            (
+                MemoryLifecycleReason::AlreadySuperseded,
+                "already_superseded",
+            ),
+            (MemoryLifecycleReason::Forgotten, "forgotten"),
+            (MemoryLifecycleReason::HardForgotten, "hard_forgotten"),
+            (
+                MemoryLifecycleReason::RestoreWindowClosed,
+                "restore_window_closed",
+            ),
+        ] {
+            let error = server_with_details(
+                ErrorCodeWire::TransactionConflict,
+                ErrorCategoryWire::Conflict,
+                "memory lifecycle conflict",
+                brain_db_sdk::wire::types::ErrorDetails {
+                    field: None,
+                    expected: None,
+                    actual: None,
+                    lifecycle_reason: Some(reason),
+                },
+                None,
+            );
+            let response = ApiError::from_brain(&error).into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
+            assert_eq!(body["code"], format!("memory.{name}"));
+            assert_eq!(body["lifecycle_reason"], name);
+            assert_eq!(body["engine_code"], "transaction_conflict");
+            assert_eq!(body["detail"], "memory lifecycle conflict");
+        }
+    }
+
+    #[tokio::test]
+    async fn memories_lifecycle_problems_preserve_generic_conflicts() {
+        let ordinary = server_with_code(
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            "transaction conflict",
+        );
+        let with_reason = |code, category, retry_after_ms| {
+            server_with_details(
+                code,
+                category,
+                "engine refusal",
+                brain_db_sdk::wire::types::ErrorDetails {
+                    field: None,
+                    expected: None,
+                    actual: None,
+                    lifecycle_reason: Some(MemoryLifecycleReason::Forgotten),
+                },
+                retry_after_ms,
+            )
+        };
+        let idempotency = with_reason(
+            ErrorCodeWire::IdempotencyConflict,
+            ErrorCategoryWire::Conflict,
+            None,
+        );
+        let missing = with_reason(
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            None,
+        );
+        let unavailable = with_reason(
+            ErrorCodeWire::ShardUnavailable,
+            ErrorCategoryWire::Unavailable,
+            Some(1500),
+        );
+
+        for (error, status, code, retry_after) in [
+            (ordinary, StatusCode::CONFLICT, "resource.conflict", None),
+            (idempotency, StatusCode::CONFLICT, "resource.conflict", None),
+            (missing, StatusCode::NOT_FOUND, "resource.not_found", None),
+            (
+                unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine.unavailable",
+                Some("2"),
+            ),
+            (
+                BrainError::Timeout(std::time::Duration::from_secs(1)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine.unavailable",
+                None,
+            ),
+            (
+                BrainError::Closed,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine.unavailable",
+                None,
+            ),
+        ] {
+            let response = ApiError::from_brain(&error).into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers().get(header::RETRY_AFTER),
+                retry_after.map(HeaderValue::from_static).as_ref(),
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("body is json");
+            assert_eq!(body["code"], code);
+        }
+    }
+
+    #[tokio::test]
     async fn details_and_retry_hint_reach_the_error_response() {
         let err = ApiError::from_brain(&server_with_details(
             ErrorCodeWire::InvalidArgument,
@@ -1611,6 +1745,7 @@ mod tests {
                 field: Some("text".into()),
                 expected: Some("384".into()),
                 actual: Some("768".into()),
+                lifecycle_reason: None,
             },
             Some(1500),
         ));

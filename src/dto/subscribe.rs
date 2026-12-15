@@ -6,23 +6,24 @@
 //! route is SSE rather than a JSON response — see the handler for why this is
 //! not a WebSocket and how teardown works.
 //!
-//! Lifecycle and lag frames carry opaque exact-space journal cursors as SSE
-//! IDs. Reconnect with `Last-Event-ID` or set `from_cursor` for an initial replay.
+//! Journal frames carry opaque exact-space cursors as SSE IDs. Reconnect with `Last-Event-ID` or set `from_cursor` for an initial replay.
 
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    EdgeEventPayload, EdgeKindWire, EventType, GraphEventPayload, LaggedEvent, LifecycleEvent,
-    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, StageKind,
-    StageOutcome, StagePayload, SubscribeRequest, SubscriptionCursor, SubscriptionEvent,
-    SubscriptionFilter,
+    EdgeEventPayload, EdgeKindWire, EventType, ForgetMode, ForgottenEvent, GraphEventPayload,
+    LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation, LifecycleStage,
+    LifecycleState, RestoredEvent, StageKind, StageOutcome, StagePayload, SubscribeRequest,
+    SubscriptionCursor, SubscriptionEvent, SubscriptionFilter, SupersededEvent,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::ApiError;
+
 use super::graph::edge_kind_str;
 use super::memory::MemoryKindDto;
-use super::{mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
+use super::{DecimalU64, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default inflight budget when the caller does not say. Bounds how far ahead
 /// Brain may run of a slow reader.
@@ -34,7 +35,7 @@ const DEFAULT_MAX_INFLIGHT: u32 = 256;
 /// subscription is one readable URL that survives being pasted into a shell.
 #[derive(Debug, Default, Deserialize)]
 pub struct SubscribeQuery {
-    /// Only events from these sessions. Comma-separated `u64`s.
+    /// Only events from these sessions. Comma-separated canonical decimal session IDs.
     #[serde(default)]
     pub sessions: Option<String>,
     /// Only events for these memory kinds. Comma-separated kind names.
@@ -66,13 +67,24 @@ impl SubscribeQuery {
         &self,
         space_id: [u8; 16],
         resume_from: Option<&str>,
-    ) -> Result<SubscribeRequest, String> {
+    ) -> Result<SubscribeRequest, ApiError> {
         let sessions = csv(self.sessions.as_ref(), |s| {
-            s.parse::<u64>()
+            s.parse::<DecimalU64>()
+                .map(DecimalU64::get)
                 .map_err(|_| format!("`{s}` is not a session id"))
-        })?;
-        let kinds = csv(self.kinds.as_ref(), memory_kind)?;
-        let memory_ids = csv(self.memories.as_ref(), parse_memory_id)?;
+        })
+        .map_err(ApiError::bad_request)?;
+        let kinds = csv(self.kinds.as_ref(), memory_kind).map_err(ApiError::bad_request)?;
+        let memory_ids =
+            csv(self.memories.as_ref(), parse_memory_id).map_err(ApiError::bad_request)?;
+        let (cursor_field, cursor) = match resume_from {
+            Some(value) => ("Last-Event-ID", Some(value)),
+            None => ("from_cursor", self.from_cursor.as_deref()),
+        };
+        let from_cursor = cursor
+            .map(parse_cursor)
+            .transpose()
+            .map_err(|message| ApiError::invalid_field(cursor_field, &message))?;
 
         Ok(SubscribeRequest {
             filter: SubscriptionFilter {
@@ -92,10 +104,7 @@ impl SubscribeQuery {
                 memory_ids,
             },
             include_history: self.include_history,
-            from_cursor: resume_from
-                .or(self.from_cursor.as_deref())
-                .map(parse_cursor)
-                .transpose()?,
+            from_cursor,
             max_inflight: self.max_inflight.unwrap_or(DEFAULT_MAX_INFLIGHT),
             act_as: None,
         })
@@ -129,6 +138,8 @@ fn event_type_str(t: EventType) -> &'static str {
         EventType::Lagged => "lagged",
         EventType::Encoded => "encoded",
         EventType::Forgotten => "forgotten",
+        EventType::Superseded => "superseded",
+        EventType::Restored => "restored",
         EventType::Reclaimed => "reclaimed",
         EventType::KindChanged => "kind_changed",
         EventType::EntityCreated => "entity_created",
@@ -503,14 +514,16 @@ impl StageEventDto {
 pub struct SubscriptionEventDto {
     pub event_type: &'static str,
     /// Decimal string: a memory id exceeds the JS safe-integer range.
-    pub memory_id: String,
-    pub session_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<String>,
+    /// Session ID as a decimal string.
+    pub session_id: String,
     pub text: String,
     pub kind: MemoryKindDto,
     pub salience: f32,
     pub timestamp_unix_nanos: u64,
-    /// WAL position of the business event.
-    pub lsn: u64,
+    /// WAL position of the business event as a decimal string.
+    pub lsn: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<GraphEventDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -527,13 +540,13 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
     fn from(e: SubscriptionEvent) -> Self {
         Self {
             event_type: event_type_str(e.event_type),
-            memory_id: e.memory_id.to_string(),
-            session_id: e.session_id,
+            memory_id: e.memory_id.map(|id| id.to_string()),
+            session_id: e.session_id.to_string(),
             text: e.text,
             kind: MemoryKindDto::from(e.kind),
             salience: e.salience,
             timestamp_unix_nanos: e.timestamp_unix_nanos,
-            lsn: e.lsn,
+            lsn: e.lsn.to_string(),
             graph: e.graph_payload.map(GraphEventDto::from),
             edge: e.edge_payload.map(EdgeEventDto::from),
             stage_kind: e.stage_kind.map(stage_kind_str),
@@ -545,6 +558,8 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
 
 #[derive(Debug, Serialize)]
 pub struct LifecycleEventDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<String>,
     pub position: String,
     pub write_lsn: String,
     pub member: u32,
@@ -555,6 +570,7 @@ pub struct LifecycleEventDto {
 impl From<LifecycleEvent> for LifecycleEventDto {
     fn from(event: LifecycleEvent) -> Self {
         Self {
+            memory_id: event.memory_id.map(|id| id.to_string()),
             position: event.cursor.position.to_string(),
             write_lsn: event.write_lsn.to_string(),
             member: event.member,
@@ -580,17 +596,23 @@ pub enum LifecycleStateDto {
     },
     Completed {
         obligation: LifecycleObligationDto,
-        count: String,
+        count: u64,
+    },
+    Skipped {
+        obligation: LifecycleObligationDto,
     },
     Replaced {
         obligation: LifecycleObligationDto,
         replacement: LifecycleObligationDto,
     },
     Failed {
-        stage: LifecycleStage,
-        cause: LifecycleFailureCause,
+        stage: &'static str,
+        cause: &'static str,
     },
     Settled,
+    HistoryChanged {
+        ordinal: u16,
+    },
 }
 
 impl From<LifecycleState> for LifecycleStateDto {
@@ -609,7 +631,10 @@ impl From<LifecycleState> for LifecycleStateDto {
             },
             LifecycleState::Completed { obligation, count } => Self::Completed {
                 obligation: obligation.into(),
-                count: count.to_string(),
+                count,
+            },
+            LifecycleState::Skipped { obligation } => Self::Skipped {
+                obligation: obligation.into(),
             },
             LifecycleState::Replaced {
                 obligation,
@@ -618,7 +643,11 @@ impl From<LifecycleState> for LifecycleStateDto {
                 obligation: obligation.into(),
                 replacement: replacement.into(),
             },
-            LifecycleState::Failed { stage, cause } => Self::Failed { stage, cause },
+            LifecycleState::Failed { stage, cause } => Self::Failed {
+                stage: lifecycle_stage_str(stage),
+                cause: lifecycle_failure_cause_str(cause),
+            },
+            LifecycleState::HistoryChanged { ordinal } => Self::HistoryChanged { ordinal },
             LifecycleState::Settled => Self::Settled,
         }
     }
@@ -626,7 +655,7 @@ impl From<LifecycleState> for LifecycleStateDto {
 
 #[derive(Debug, Serialize)]
 pub struct LifecycleObligationDto {
-    pub stage: LifecycleStage,
+    pub stage: &'static str,
     pub item: String,
     pub token: String,
 }
@@ -634,9 +663,76 @@ pub struct LifecycleObligationDto {
 impl From<LifecycleObligation> for LifecycleObligationDto {
     fn from(obligation: LifecycleObligation) -> Self {
         Self {
-            stage: obligation.stage,
+            stage: lifecycle_stage_str(obligation.stage),
             item: uuid_string(&obligation.item),
             token: obligation.token.to_string(),
+        }
+    }
+}
+
+fn lifecycle_stage_str(stage: LifecycleStage) -> &'static str {
+    match stage {
+        LifecycleStage::Extraction => "extraction",
+        LifecycleStage::EntityResolution => "entity_resolution",
+        LifecycleStage::StatementIndexing => "statement_indexing",
+        LifecycleStage::LexicalPublication => "lexical_publication",
+        LifecycleStage::StatementVectors => "statement_vectors",
+        LifecycleStage::AutoEdges => "auto_edges",
+        LifecycleStage::TemporalEdges => "temporal_edges",
+    }
+}
+
+fn lifecycle_failure_cause_str(cause: LifecycleFailureCause) -> &'static str {
+    match cause {
+        LifecycleFailureCause::PermanentProviderFailure => "permanent_provider_failure",
+        LifecycleFailureCause::RetryExhausted => "retry_exhausted",
+        LifecycleFailureCause::PublicationFailed => "publication_failed",
+        LifecycleFailureCause::InvalidData => "invalid_data",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SupersededEventDto {
+    pub memory_id: String,
+    pub superseded_by: String,
+}
+
+impl From<SupersededEvent> for SupersededEventDto {
+    fn from(event: SupersededEvent) -> Self {
+        Self {
+            memory_id: event.memory_id.to_string(),
+            superseded_by: event.superseded_by.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ForgottenEventDto {
+    memory_id: String,
+    mode: &'static str,
+}
+
+impl From<ForgottenEvent> for ForgottenEventDto {
+    fn from(event: ForgottenEvent) -> Self {
+        Self {
+            memory_id: event.memory_id.to_string(),
+            mode: match event.mode {
+                ForgetMode::Soft => "soft",
+                ForgetMode::Hard => "hard",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RestoredEventDto {
+    pub memory_id: String,
+}
+
+impl From<RestoredEvent> for RestoredEventDto {
+    fn from(event: RestoredEvent) -> Self {
+        Self {
+            memory_id: event.memory_id.to_string(),
         }
     }
 }
@@ -691,6 +787,19 @@ mod subscribe_tests {
             vec![MemoryKindWire::Semantic, MemoryKindWire::Consolidated],
         );
         assert_eq!(req.filter.memory_ids.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sessions_require_canonical_decimal_ids() {
+        let mut q = SubscribeQuery {
+            sessions: Some("7,08".into()),
+            ..query()
+        };
+        assert!(q.to_request([7u8; 16], None).is_err());
+
+        q.sessions = Some("7,8".into());
+        let req = q.to_request([7u8; 16], None).unwrap();
+        assert_eq!(req.filter.session_filter.as_deref(), Some(&[7, 8][..]));
     }
 
     #[test]
@@ -776,7 +885,7 @@ mod subscribe_tests {
     fn event(t: EventType) -> SubscriptionEvent {
         SubscriptionEvent {
             event_type: t,
-            memory_id: 5,
+            memory_id: Some(u128::MAX),
             session_id: 1,
             text: "hello".into(),
             kind: MemoryKindWire::Semantic,
@@ -793,11 +902,93 @@ mod subscribe_tests {
     }
 
     #[test]
-    fn a_memory_id_on_the_feed_is_decimal_like_everywhere_else() {
+    fn feed_ids_and_lsn_are_decimal_strings() {
         let dto = SubscriptionEventDto::from(event(EventType::Encoded));
-        assert_eq!(dto.memory_id, "5");
+        assert_eq!(dto.memory_id, Some(u128::MAX.to_string()));
         assert_eq!(dto.event_type, "encoded");
-        assert_eq!(dto.lsn, 42);
+        let json = serde_json::to_value(dto).unwrap();
+        assert_eq!(json["session_id"], "1");
+        assert_eq!(json["lsn"], "42");
+        assert_eq!(json["timestamp_unix_nanos"], 7);
+    }
+
+    #[test]
+    fn forgotten_frame_renders_memory_id_and_mode() {
+        let cursor = SubscriptionCursor {
+            generation: [7; 16],
+            position: 12,
+        };
+        for (mode, expected_mode) in [(ForgetMode::Soft, "soft"), (ForgetMode::Hard, "hard")] {
+            let event = ForgottenEvent {
+                cursor,
+                memory_id: u128::MAX,
+                mode,
+            };
+            let json = serde_json::to_value(ForgottenEventDto::from(event)).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"memory_id": u128::MAX.to_string(), "mode": expected_mode})
+            );
+        }
+    }
+
+    #[test]
+    fn lagged_event_omits_memory_id() {
+        let cursor = SubscriptionCursor {
+            generation: [7; 16],
+            position: 12,
+        };
+        let lagged = LaggedEvent {
+            cursor,
+            first_missed: 10,
+            last_missed: 12,
+        };
+        let json = serde_json::to_value(LaggedEventDto::from(lagged)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"first_missed": "10", "last_missed": "12"})
+        );
+
+        let mut event = event(EventType::Lagged);
+        event.memory_id = None;
+        let json = serde_json::to_value(SubscriptionEventDto::from(event)).unwrap();
+        assert!(json.get("memory_id").is_none());
+    }
+
+    #[test]
+    fn lifecycle_events_use_decimal_ids_named_stages_and_numeric_counts() {
+        let mut event = LifecycleEvent {
+            cursor: SubscriptionCursor {
+                generation: [7; 16],
+                position: 12,
+            },
+            memory_id: Some(u128::MAX),
+            write_lsn: 10,
+            member: 0,
+            attempt: 1,
+            state: LifecycleState::Completed {
+                obligation: LifecycleObligation {
+                    stage: LifecycleStage::StatementVectors,
+                    item: [0; 16],
+                    token: 1,
+                },
+                count: 3,
+            },
+        };
+        let json = serde_json::to_value(LifecycleEventDto::from(event)).unwrap();
+        assert_eq!(json["memory_id"], u128::MAX.to_string());
+        assert_eq!(json["state"]["obligation"]["stage"], "statement_vectors");
+        assert_eq!(json["state"]["count"], 3);
+
+        event.memory_id = None;
+        event.state = LifecycleState::Failed {
+            stage: LifecycleStage::EntityResolution,
+            cause: LifecycleFailureCause::RetryExhausted,
+        };
+        let json = serde_json::to_value(LifecycleEventDto::from(event)).unwrap();
+        assert!(json.get("memory_id").is_none());
+        assert_eq!(json["state"]["stage"], "entity_resolution");
+        assert_eq!(json["state"]["cause"], "retry_exhausted");
     }
 
     #[test]

@@ -204,7 +204,17 @@ define_data_routes! {
                 .get(handlers::memory::list)
                 .delete(handlers::memory::forget),
         )
+        .route("/v1/memories/{id}", get(handlers::memory::detail))
         .route("/v1/memories/{id}/inspect", get(handlers::memory::inspect))
+        .route("/v1/memories/{id}/history", get(handlers::memory::history))
+        .route("/v1/memories/{id}/similar", get(handlers::memory::similar))
+        .route("/v1/memories/{id}/related", get(handlers::memory::related))
+        .route("/v1/memories/{id}/supersede", post(handlers::memory::supersede))
+        .route("/v1/memories/{id}/restore", post(handlers::memory::restore))
+        .route(
+            "/v1/memories/{id}/reextract",
+            post(handlers::memory::reextract),
+        )
         .route("/v1/recall", post(handlers::memory::recall))
         // reasoning
         .route("/v1/plan", post(handlers::reasoning::plan))
@@ -312,13 +322,15 @@ define_data_routes! {
         )
         .route("/v1/spaces/{space}/state", get(handlers::space::state))
         .route("/v1/spaces/{space}/status", get(handlers::space::status))
-        // session lifecycle — SESSION_CREATE / SESSION_LIST / SESSION_DELETE
-        // (0x0073-0x0075). A session has an id, so create and delete name one.
+        // Sessions in the caller's effective space.
         .route(
             "/v1/sessions",
             post(handlers::session::create).get(handlers::session::list),
         )
-        .route("/v1/sessions/{id}", delete(handlers::session::delete))
+        .route(
+            "/v1/sessions/{id}",
+            get(handlers::session::get).delete(handlers::session::delete),
+        )
         // The change feed — SUBSCRIBE (0x0030) as Server-Sent Events.
         // Unsubscribe is the client closing the stream; see the handler.
         .route("/v1/subscribe", get(handlers::subscribe::subscribe))

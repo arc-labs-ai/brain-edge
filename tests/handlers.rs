@@ -34,22 +34,38 @@ use brain_db_sdk::wire::types::{
     ActAs, AuthOkPayload, AuthPayload, Capabilities, EdgeDirectionWire, EdgeKindWire,
     EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest, EntityCreateResponse,
     EntityGetResponse, EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView,
-    ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
-    GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
-    GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, LinkResponse, MatchedStatement,
-    MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
-    MemoryListResponseFrame, MemoryResult, PingRequest, PlanResponseFrame, PlanStatus, PlanStep,
-    PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest, RecallResponseFrame,
+    ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetMode,
+    ForgetRequest, ForgetResponse, GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire,
+    GraphFetchResponseFrame, GraphNode, GraphNodeKindWire, HelloPayload, InferenceKind,
+    InferenceStep, Known, LinkResponse, MatchedQuestion, MatchedQuestionSourceWire,
+    MatchedStatement, MemoryEdgeWire, MemoryGetRequest, MemoryGetResponse, MemoryHistoryEntry,
+    MemoryHistoryKind, MemoryHistoryRequest, MemoryHistoryResponse, MemoryInspectRequest,
+    MemoryInspectResponse, MemoryKindWire, MemoryLifecycleReason, MemoryLifecycleWire,
+    MemoryListDirWire, MemoryListItem, MemoryListPipelineWire, MemoryListRequest,
+    MemoryListResponseFrame, MemoryListSortWire, MemoryListStateWire, MemoryListTotalWire,
+    MemoryPipelineCauseWire, MemoryPipelineDetailWire, MemoryPipelineStageRecordWire,
+    MemoryPipelineStageStateWire, MemoryPipelineStageWire, MemoryPipelineWire, MemoryRelatedGroup,
+    MemoryRelatedGroupKind, MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse,
+    MemoryResult, MemoryRowCounts, MemorySimilarItem, MemorySimilarRequest, MemorySimilarResponse,
+    MemorySourceWire, MemorySupersedeRequest, MemorySupersedeResponse, PingRequest,
+    PlanResponseFrame, PlanStatus, PlanStep, PongResponse, ReasonResponseFrame, ReasonStatus,
+    RecallRequest, RecallResponseFrame, ReextractOutcome, ReextractRequest, ReextractResponse,
     RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
     RelationListToResponseFrame, RelationSupersedeRequest, RelationTraverseResponseFrame,
-    RelationView, ResolutionOutcomeWire, RetrieverNameWire, SchemaGetResponse,
-    SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
-    SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, ServerFeatures,
-    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
-    SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
-    StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
-    TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
+    RelationView, ResolutionOutcomeWire, RestoreOutcome, RestoreRequest, RestoreResponse,
+    RetrieverNameWire, SchemaGetResponse, SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope,
+    SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
+    ServerFeatures, SessionCreateResponse, SessionDeleteResponse, SessionGetRequest,
+    SessionListResponse, SessionView, SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse,
+    SpacePermissions, SpaceView, StatementCreateRequest, StatementCreateResponse,
+    StatementGetResponse, StatementKindWire, StatementListResponseFrame, StatementObjectWire,
+    StatementValueWire, StatementView, TransitionKind, TraversalPathWire, TraversalStepWire,
+    UnlinkResponse, WelcomePayload,
+};
+use brain_db_sdk::wire::types::{
+    ClientRequestId, Count, ExtractionMode, LifecycleFailureCause, LifecycleStage,
+    MemoryKindCounts, SpaceCounts, SpaceStateRequest, SpaceStateResponse, SpaceStatusFailure,
+    SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use serde_json::json;
 
@@ -177,12 +193,18 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         text: text.into(),
         similarity_score: 0.9,
         confidence: 0.8,
-        salience: 0.5,
+        salience_now: 0.5,
         kind: MemoryKindWire::Semantic,
         space_id: [tag; 16],
         session_id: 0,
         created_at_unix_nanos: 1,
-        last_accessed_at_unix_nanos: 1,
+        session_ordinal: None,
+        lifecycle: MemoryLifecycleWire::Current,
+        counts: Known::Unknown {
+            reason: brain_db_sdk::wire::types::UnknownReason::Unavailable,
+        },
+        pipeline: MemoryPipelineWire::Settled,
+        matched_question: None,
         edges: None,
         contributing_retrievers: vec![],
         matched_statements: vec![],
@@ -197,7 +219,6 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         fused_score: 0.7,
         rerank_score: None,
         salience_initial: 0.5,
-        access_count: 0,
         lsn: 1,
         flags: 0,
         consolidated_at_unix_nanos: None,
@@ -247,23 +268,38 @@ fn sample_traversal_step() -> TraversalStepWire {
     }
 }
 
-fn sample_memory_list_item(tag: u8) -> MemoryListItem {
+const WIDE_SESSION_ID: u64 = 9_007_199_254_740_993;
+const WIDE_SESSION_DECIMAL: &str = "9007199254740993";
+
+fn sample_memory_list_item(
+    lifecycle: MemoryLifecycleWire,
+    pipeline: MemoryPipelineWire,
+) -> MemoryListItem {
     MemoryListItem {
-        memory_id: u128::from_be_bytes(id16(tag)),
+        memory_id: u128::MAX,
         space_id: [0; 16],
-        session_id: 0,
+        session_id: WIDE_SESSION_ID,
+        session_ordinal: Some(4),
+        speaker: Some("Grace Hopper".into()),
         text: "row".into(),
         kind: 1,
-        state: 0,
+        lifecycle,
         created_at_unix_nanos: 10,
-        occurred_at_unix_nanos: 0,
-        last_accessed_at_unix_nanos: 11,
-        salience: 0.5,
-        access_count: 2,
-        source_request_id: [0; 16],
-        statement_count: 1,
-        entity_count: 2,
-        relation_count: 3,
+        occurred_at_unix_nanos: 8,
+        salience_now: 0.5,
+        salience_initial: 0.75,
+        counts: Known::Exact {
+            value: MemoryRowCounts {
+                statements: 1,
+                entities: 2,
+                people: 1,
+                relations: 3,
+                links_in: 4,
+                links_out: 5,
+            },
+        },
+        pipeline,
+        source: None,
     }
 }
 
@@ -376,12 +412,7 @@ async fn send_stream_frame<T: serde::Serialize + Sync>(
 /// not what the handler meant to send.
 type EncodeLog = Arc<Mutex<Vec<EncodeRequest>>>;
 
-/// What the mock Brain was actually asked to recall.
-///
-/// The edge forwards `max_results` verbatim and applies no ceiling of its own,
-/// so the only way to hold that forwarding is to read the request the engine
-/// received rather than the answer it gave — a mock's canned reply is the same
-/// whatever was asked.
+/// Every RECALL request the mock decoded off the wire.
 type RecallLog = Arc<Mutex<Vec<RecallRequest>>>;
 
 /// Run the handshake, then dispatch every op frame until the socket closes.
@@ -494,7 +525,12 @@ struct Script {
     /// Whether this Brain already holds the caller's space: the first
     /// SPACE_CREATE creates it, every later one is an idempotent replay.
     provisioned: Arc<AtomicBool>,
+    restored: Arc<AtomicBool>,
+    reextract: Option<ReextractResponse>,
+    detail_source: Option<MemorySourceWire>,
     subscription: Option<SettlementFeed>,
+    space_status: Option<SpaceStatusResponse>,
+    space_state: Option<SpaceStateResponse>,
 }
 
 #[derive(Clone, Copy)]
@@ -547,16 +583,52 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
         }
         if let Some(payload) = script.refusal.as_ref() {
             send_refusal(&mut sock, &f, payload).await;
+        } else if f.opcode == Opcode::RestoreReq.as_u16() {
+            let request: RestoreRequest =
+                from_cbor_bytes(request_body(&f)).expect("decode restore");
+            let outcome = if script.restored.swap(true, Ordering::SeqCst) {
+                RestoreOutcome::AlreadyActive
+            } else {
+                RestoreOutcome::Restored
+            };
+            send_frame(
+                &mut sock,
+                Opcode::RestoreResp,
+                f.stream_id,
+                &RestoreResponse {
+                    memory_id: request.memory_id,
+                    outcome,
+                },
+            )
+            .await;
+        } else if let Some(response) = script
+            .reextract
+            .as_ref()
+            .filter(|_| f.opcode == Opcode::ReextractReq.as_u16())
+        {
+            send_frame(&mut sock, Opcode::ReextractResp, f.stream_id, response).await;
+        } else if f.opcode == Opcode::MemoryGetReq.as_u16() {
+            dispatch_memory_detail(&mut sock, &f, script.detail_source.clone()).await;
         } else if let Some(feed) = script.subscription.filter(|_| {
             f.opcode == Opcode::SubscribeReq.as_u16() || f.opcode == Opcode::UnsubscribeReq.as_u16()
         }) {
             reply_to_settlement_feed(&mut sock, &f, feed).await;
+        } else if let Some(snapshot) = script
+            .space_state
+            .as_ref()
+            .filter(|_| f.opcode == Opcode::SpaceStateReq.as_u16())
+        {
+            send_frame(&mut sock, Opcode::SpaceStateResp, f.stream_id, snapshot).await;
         } else if f.opcode == Opcode::SpaceStatusReq.as_u16() {
+            let status = script
+                .space_status
+                .clone()
+                .unwrap_or_else(settlement_snapshot);
             let payload = answered_payload(
                 f.opcode,
                 f.stream_id,
                 ReceiptOutcome::Ok,
-                &to_cbor_bytes(&settlement_snapshot()),
+                &to_cbor_bytes(&status),
             );
             let reply = Frame::new(
                 Opcode::SpaceStatusResp.as_u16(),
@@ -610,6 +682,11 @@ fn statement_recall_hit() -> MemoryResult {
         fused_score: 0.0635,
         rerank_score: Some(4.25),
         contributing_retrievers: vec![RetrieverNameWire::Statement],
+        matched_question: Some(MatchedQuestion {
+            ordinal: 2,
+            source: MatchedQuestionSourceWire::Hyde,
+            text: "How do I enable dark mode?".into(),
+        }),
         matched_statements: vec![
             MatchedStatement {
                 text: "Settings uses dark mode".into(),
@@ -630,6 +707,7 @@ fn statement_recall_hit() -> MemoryResult {
             speaker: Some("Ada".into()),
             matched: true,
         }],
+        session_id: WIDE_SESSION_ID,
         ..sample_memory_result(0xAA, "first hit")
     }
 }
@@ -673,6 +751,19 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 pending_stages: vec![brain_db_sdk::wire::types::StageKind::Extractor],
                 has_active_schema: true,
                 trace: (!request.wait.is_ack()).then(sample_encode_trace),
+            },
+        )
+        .await;
+    } else if op == Opcode::MemorySupersedeReq.as_u16() {
+        send_frame(
+            sock,
+            Opcode::MemorySupersedeResp,
+            sid,
+            &MemorySupersedeResponse {
+                memory_id: u128::MAX,
+                superseded_id: LIFECYCLE_MEMORY_ID,
+                lsn: u64::MAX,
+                pending_stages: vec![brain_db_sdk::wire::types::StageKind::Extractor],
             },
         )
         .await;
@@ -830,48 +921,111 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
-/// Memory-verb ops beyond encode/recall: list (streamed), forget, inspect.
+/// Memory-verb ops beyond encode/recall.
 async fn dispatch_memory_ops(sock: &mut TcpStream, f: &Frame) {
     let sid = f.stream_id;
     let op = f.opcode;
 
+    if op == Opcode::MemoryGetReq.as_u16() {
+        dispatch_memory_detail(sock, f, None).await;
+        return;
+    }
     if op == Opcode::MemoryListReq.as_u16() {
-        // Two frames: the first non-final, the tail EOS-final with a cursor.
-        send_stream_frame(
-            sock,
-            Opcode::MemoryListResp,
-            sid,
-            &MemoryListResponseFrame {
-                items: vec![sample_memory_list_item(0xC1)],
-                next_cursor: Vec::new(),
-                cumulative_count: 1,
-                is_final: false,
-            },
-            false,
-        )
-        .await;
-        send_stream_frame(
-            sock,
-            Opcode::MemoryListResp,
-            sid,
-            &MemoryListResponseFrame {
-                items: vec![sample_memory_list_item(0xC2)],
+        let req: MemoryListRequest = from_cbor_bytes(request_body(f)).expect("decode list");
+        let page = match req.pipeline {
+            Some(MemoryListPipelineWire::Processing) => MemoryListResponseFrame {
+                items: vec![],
                 next_cursor: vec![0x2a, 0xff],
-                cumulative_count: 2,
-                is_final: true,
+                total: MemoryListTotalWire::Unknown,
+                scanned_through: Some(9),
             },
-            true,
+            Some(MemoryListPipelineWire::Failed) => MemoryListResponseFrame {
+                items: vec![sample_memory_list_item(
+                    MemoryLifecycleWire::Current,
+                    MemoryPipelineWire::Failed {
+                        stage: MemoryPipelineStageWire::StatementIndexing,
+                        cause: MemoryPipelineCauseWire::PermanentProviderFailure,
+                    },
+                )],
+                next_cursor: vec![],
+                total: MemoryListTotalWire::Estimate { value: 12 },
+                scanned_through: None,
+            },
+            None if req.ids == [1, 2] => {
+                let mut sourced = sample_memory_list_item(
+                    MemoryLifecycleWire::Current,
+                    MemoryPipelineWire::Settled,
+                );
+                sourced.memory_id = 1;
+                let mut unsourced = sourced.clone();
+                unsourced.memory_id = 2;
+                sourced.source = Some(MemorySourceWire {
+                    client_request_id: Some(
+                        "list-row-request"
+                            .to_owned()
+                            .try_into()
+                            .expect("valid client request ID"),
+                    ),
+                    key_id: Some([0x12; 16]),
+                });
+                MemoryListResponseFrame {
+                    items: vec![sourced, unsourced],
+                    next_cursor: vec![],
+                    total: MemoryListTotalWire::Exact { value: 2 },
+                    scanned_through: None,
+                }
+            }
+            _ => MemoryListResponseFrame {
+                items: vec![sample_memory_list_item(
+                    MemoryLifecycleWire::Superseded {
+                        superseded_by: u128::MAX - 1,
+                    },
+                    MemoryPipelineWire::Settled,
+                )],
+                next_cursor: vec![],
+                total: MemoryListTotalWire::Exact { value: 10 },
+                scanned_through: None,
+            },
+        };
+        send_frame(sock, Opcode::MemoryListResp, sid, &page).await;
+    } else if op == Opcode::MemoryHistoryReq.as_u16() {
+        dispatch_memory_history(sock, f).await;
+    } else if op == Opcode::MemoryRelatedReq.as_u16() {
+        dispatch_memory_related(sock, f).await;
+    } else if op == Opcode::MemorySimilarReq.as_u16() {
+        let items = [(u128::MAX - 1, 0.875), (u128::MAX - 2, 0.625)]
+            .into_iter()
+            .map(|(memory_id, score)| {
+                let mut memory = sample_memory_list_item(
+                    MemoryLifecycleWire::Current,
+                    MemoryPipelineWire::Settled,
+                );
+                memory.memory_id = memory_id;
+                memory.speaker = None;
+                MemorySimilarItem { memory, score }
+            })
+            .collect();
+        send_frame(
+            sock,
+            Opcode::MemorySimilarResp,
+            sid,
+            &MemorySimilarResponse {
+                items,
+                incomplete: true,
+            },
         )
         .await;
     } else if op == Opcode::ForgetReq.as_u16() {
+        let request: ForgetRequest = from_cbor_bytes(request_body(f)).expect("decode forget");
         send_frame(
             sock,
             Opcode::ForgetResp,
             sid,
             &ForgetResponse {
-                memory_id: 12345,
+                memory_id: request.memory_id,
                 was_already_forgotten: false,
                 edges_removed: 3,
+                restore_until: (request.mode == ForgetMode::Soft).then_some(123),
             },
         )
         .await;
@@ -880,6 +1034,151 @@ async fn dispatch_memory_ops(sock: &mut TcpStream, f: &Frame) {
     } else {
         dispatch_reasoning_ops(sock, f).await;
     }
+}
+
+const MAX_LIFECYCLE_TEST_MEMORY_ID: u128 = !(u16::MAX as u128);
+
+async fn dispatch_memory_related(sock: &mut TcpStream, frame: &Frame) {
+    let req: MemoryRelatedRequest = from_cbor_bytes(request_body(frame)).expect("decode related");
+    let item = |memory_id, via| {
+        let mut memory =
+            sample_memory_list_item(MemoryLifecycleWire::Current, MemoryPipelineWire::Settled);
+        memory.memory_id = memory_id;
+        MemoryRelatedItem { memory, via }
+    };
+    let groups = if req.cursor.is_empty() {
+        vec![
+            MemoryRelatedGroup {
+                group: MemoryRelatedGroupKind::SharedEntity,
+                count: 3,
+                items: vec![
+                    item(MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16), Some([0x12; 16])),
+                    item(MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16), Some([0x34; 16])),
+                ],
+                next_cursor: vec![0xca, 0xfe],
+            },
+            MemoryRelatedGroup {
+                group: MemoryRelatedGroupKind::SameExchange,
+                count: 2,
+                items: vec![item(7 << 16, None)],
+                next_cursor: vec![0x01, 0xff],
+            },
+        ]
+    } else {
+        vec![MemoryRelatedGroup {
+            group: MemoryRelatedGroupKind::SharedEntity,
+            count: 3,
+            items: vec![item(8 << 16, Some([0x12; 16]))],
+            next_cursor: vec![],
+        }]
+    };
+    send_frame(
+        sock,
+        Opcode::MemoryRelatedResp,
+        frame.stream_id,
+        &MemoryRelatedResponse { groups },
+    )
+    .await;
+}
+
+async fn dispatch_memory_history(sock: &mut TcpStream, frame: &Frame) {
+    let req: MemoryHistoryRequest = from_cbor_bytes(request_body(frame)).expect("decode history");
+    let cutoff = u64::MAX - 3;
+    let (items, next_cursor) = if req.cursor.is_empty() {
+        (
+            vec![
+                MemoryHistoryEntry {
+                    at: cutoff + 1,
+                    change: MemoryHistoryKind::FactRetracted,
+                    object_id: Some([0x12; 16]),
+                    by_memory: Some(131_072),
+                    actor: Some([0x34; 16]),
+                },
+                MemoryHistoryEntry {
+                    at: cutoff + 2,
+                    change: MemoryHistoryKind::Linked,
+                    object_id: None,
+                    by_memory: None,
+                    actor: None,
+                },
+            ],
+            vec![0x0a, 0xff],
+        )
+    } else {
+        assert_eq!(req.cursor, [0x0a, 0xff]);
+        (
+            vec![MemoryHistoryEntry {
+                at: cutoff + 3,
+                change: MemoryHistoryKind::Superseded,
+                object_id: None,
+                by_memory: Some(196_608),
+                actor: None,
+            }],
+            Vec::new(),
+        )
+    };
+    send_frame(
+        sock,
+        Opcode::MemoryHistoryResp,
+        frame.stream_id,
+        &MemoryHistoryResponse {
+            items,
+            next_cursor,
+            truncated_before: Some(cutoff),
+        },
+    )
+    .await;
+}
+
+async fn dispatch_memory_detail(sock: &mut TcpStream, f: &Frame, source: Option<MemorySourceWire>) {
+    let req: MemoryGetRequest = from_cbor_bytes(request_body(f)).expect("decode detail");
+    assert_eq!(req.memory_id, u128::MAX);
+    let failed = MemoryPipelineCauseWire::PermanentProviderFailure;
+    let mut memory = sample_memory_list_item(
+        MemoryLifecycleWire::Forgotten {
+            forgotten_at: 20,
+            restore_until: Some(30),
+        },
+        MemoryPipelineWire::Failed {
+            stage: MemoryPipelineStageWire::Extraction,
+            cause: failed,
+        },
+    );
+    memory.source = source;
+    send_frame(
+        sock,
+        Opcode::MemoryGetResp,
+        f.stream_id,
+        &MemoryGetResponse {
+            memory,
+            text_len: 3,
+            lsn: u64::MAX,
+            occurred_at: Some(8),
+            stored_at: 10,
+            supersedes: Some(u128::MAX - 1),
+            superseded_by: None,
+            pipeline: Known::Exact {
+                value: MemoryPipelineDetailWire {
+                    settled: true,
+                    stages: vec![
+                        MemoryPipelineStageRecordWire {
+                            stage: MemoryPipelineStageWire::Extraction,
+                            state: MemoryPipelineStageStateWire::Failed { cause: failed },
+                            attempt: 2,
+                            at: Some(12),
+                        },
+                        MemoryPipelineStageRecordWire {
+                            stage: MemoryPipelineStageWire::EntityResolution,
+                            state: MemoryPipelineStageStateWire::Skipped,
+                            attempt: 0,
+                            at: None,
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    .await;
 }
 
 /// Reasoning + memory-graph edge ops: plan, reason (both streamed), link, unlink.
@@ -891,14 +1190,8 @@ async fn dispatch_memory_ops(sock: &mut TcpStream, f: &Frame) {
 /// the ordinary category mapping and the second into a `200`, and both
 /// directions need covering.
 async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
-    // An id the engine does not have — or that belongs to another tenant,
-    // which it reports the same way rather than as forbidden. The edge parses
-    // the path segment as a u128, so "99" arrives as 99.
-    const ABSENT_ID: u128 = 99;
-
-    let absent = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
-        .is_ok_and(|r| r.memory_id == ABSENT_ID);
-    if absent {
+    let request: MemoryInspectRequest = from_cbor_bytes(request_body(f)).expect("decode inspect");
+    if request.memory_id == 99 {
         send_refusal(
             sock,
             f,
@@ -914,10 +1207,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
         return;
     }
 
-    let special = from_cbor_bytes::<MemoryInspectRequest>(request_body(f))
-        .ok()
-        .map(|r| r.memory_id);
-    if special == Some(98) {
+    if request.memory_id == 98 {
         send_refusal(
             sock,
             f,
@@ -932,7 +1222,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
         .await;
         return;
     }
-    if special == Some(97) {
+    if request.memory_id == 97 {
         send_refusal(
             sock,
             f,
@@ -944,6 +1234,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
                     field: Some("text".into()),
                     expected: Some("384".into()),
                     actual: Some("768".into()),
+                    lifecycle_reason: None,
                 }),
                 retry_after_ms: None,
             }),
@@ -956,25 +1247,44 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
         sock,
         Opcode::MemoryInspectResp,
         f.stream_id,
-        &MemoryInspectResponse {
-            memory_id: u128::from_be_bytes(id16(0x2a)),
-            text: "remembered text".into(),
-            artifact: EncodeStageArtifact {
-                vector: vec![0.1, 0.2, 0.3],
-                record: None,
-                keyword_fields: Vec::new(),
-                graph: None,
-            },
-            // Both directions, and one edge with an annotation: the read side
-            // of `POST /v1/links`, which had no HTTP reader at all until
-            // MEMORY_INSPECT started returning it.
-            edges: vec![
+        &inspect_fixture(&request),
+    )
+    .await;
+}
+
+fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
+    use brain_db_sdk::wire::types::{
+        ExchangeMember, InspectEntityWire, InspectIndexNameWire, InspectIndexWire,
+        InspectKeywordWire, InspectQuestionWire, InspectRelationStateWire, InspectRelationWire,
+        InspectTextRangeWire, MemoryInspectSection, MemoryInspectSectionName,
+    };
+
+    fn section<T>(item: T) -> MemoryInspectSection<T> {
+        MemoryInspectSection {
+            rows: vec![item],
+            total: Some(1),
+            truncated: false,
+        }
+    }
+
+    let range = InspectTextRangeWire { start: 0, end: 10 };
+    MemoryInspectResponse {
+        memory_id: request.memory_id,
+        text: "remembered text".into(),
+        artifact: EncodeStageArtifact {
+            vector: vec![0.125, 0.25, 0.5],
+            record: None,
+            keyword_fields: Vec::new(),
+            graph: None,
+        },
+        links: MemoryInspectSection {
+            rows: vec![
                 MemoryEdgeWire {
                     kind: EdgeKindWire::Caused,
                     direction: EdgeDirectionWire::Outgoing,
                     peer: 77,
                     weight: 0.5,
-                    created_at_unix_nanos: 1_000,
+                    created_at_unix_nanos: 100,
                     annotation: Some("manually asserted".into()),
                 },
                 MemoryEdgeWire {
@@ -982,17 +1292,102 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
                     direction: EdgeDirectionWire::Incoming,
                     peer: 78,
                     weight: 0.25,
-                    created_at_unix_nanos: 1_001,
+                    created_at_unix_nanos: 101,
                     annotation: None,
                 },
             ],
-            // A whole view: the total matches what the frame carries, so the
-            // route has nothing to flag as cut.
-            edge_total_count: Some(2),
-            edges_truncated: false,
+            total: Some(3),
+            truncated: true,
         },
-    )
-    .await;
+        statements: Some(section(inspect_statement_fixture(request.as_of, range))),
+        entities: Some(section(InspectEntityWire {
+            id: id16(2),
+            name: Some("Ada".into()),
+            type_qname: "brain:Person".into(),
+            aliases: vec!["Ada Lovelace".into()],
+        })),
+        relations: request.as_of.map(|_| {
+            section(InspectRelationWire {
+                id: id16(4),
+                subject: id16(2),
+                predicate: "visited".into(),
+                object: id16(3),
+                valid_from: 100,
+                valid_to: Some(150),
+                state: InspectRelationStateWire::Superseded,
+            })
+        }),
+        questions: Some(section(InspectQuestionWire {
+            ordinal: 0,
+            text: "Where did Ada go?".into(),
+            source: MatchedQuestionSourceWire::Turn,
+            answer_range: Some(range),
+        })),
+        keywords: Some(section(InspectKeywordWire {
+            field: "text".into(),
+            term: "remembered".into(),
+            ranges: vec![range],
+        })),
+        indexing: Some(section(InspectIndexWire {
+            index: InspectIndexNameWire::Graph,
+            state: MemoryPipelineWire::Processing { stage: None },
+            at: None,
+        })),
+        exchange: Some(section(ExchangeMember {
+            memory_id: request.memory_id,
+            text: "remembered text".into(),
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 100,
+            speaker: Some("Ada".into()),
+            matched: true,
+        })),
+        pending: if request.as_of.is_none() {
+            vec![MemoryInspectSectionName::Relations]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn inspect_statement_fixture(
+    as_of: Option<u64>,
+    range: brain_db_sdk::wire::types::InspectTextRangeWire,
+) -> brain_db_sdk::wire::types::InspectStatementWire {
+    use brain_db_sdk::wire::types::{
+        ClaimStateWire, InspectOccurrenceTimeWire, InspectOccurrenceWire, InspectStatementWire,
+        StatementKindWire, StatementObjectWire,
+    };
+
+    InspectStatementWire {
+        id: id16(1),
+        subject: id16(2),
+        predicate: "visited".into(),
+        object: StatementObjectWire::EntityRef(id16(3)),
+        kind: StatementKindWire::Event,
+        confidence: 0.75,
+        state: if as_of.is_some() {
+            ClaimStateWire::Superseded
+        } else {
+            ClaimStateWire::Current
+        },
+        valid_from: 100,
+        valid_to: None,
+        superseded_by: None,
+        templated_questions: vec!["Where did Ada go?".into()],
+        occurrence: Some(InspectOccurrenceWire {
+            kind: "visit".into(),
+            actor: Some("Ada".into()),
+            object: None,
+            place: Some("London".into()),
+            time: Some(InspectOccurrenceTimeWire {
+                value: Some(100),
+                precision: "day".into(),
+                raw: Some("Monday".into()),
+            }),
+            reporter: None,
+            role_ranges: std::iter::once(("actor".into(), vec![range])).collect(),
+        }),
+    }
 }
 
 async fn dispatch_reasoning_ops(sock: &mut TcpStream, f: &Frame) {
@@ -1304,10 +1699,14 @@ async fn answer_space_read(sock: &mut TcpStream, f: &Frame) {
             Opcode::SpaceStateResp,
             f.stream_id,
             &brain_db_sdk::wire::types::SpaceStateResponse {
+                extraction: ExtractionMode::Enabled,
                 counts: brain_db_sdk::wire::types::Known::Unknown {
                     reason: brain_db_sdk::wire::types::UnknownReason::Rebuilding,
                 },
                 stored_bytes: brain_db_sdk::wire::types::Known::Unknown {
+                    reason: brain_db_sdk::wire::types::UnknownReason::Rebuilding,
+                },
+                by_kind: Known::Unknown {
                     reason: brain_db_sdk::wire::types::UnknownReason::Rebuilding,
                 },
                 stats_epoch: 4,
@@ -1322,6 +1721,41 @@ async fn answer_space_read(sock: &mut TcpStream, f: &Frame) {
             &space_list_response(),
         )
         .await;
+    }
+}
+
+async fn answer_session_get(sock: &mut TcpStream, f: &Frame) {
+    let req: SessionGetRequest = from_cbor_bytes(request_body(f)).expect("decode session get");
+    if req.session_id == u64::MAX
+        && req
+            .act_as
+            .is_some_and(|actor| actor.namespace == "acme" && actor.space == "support-bot")
+    {
+        send_frame(
+            sock,
+            Opcode::SessionGetResp,
+            f.stream_id,
+            &SessionView {
+                session_id: req.session_id,
+                title: Some("Planning".into()),
+                memory_count: 17,
+                created_at_unix_nanos: 100,
+                last_active_unix_nanos: 200,
+            },
+        )
+        .await;
+    } else {
+        let error = ErrorResponse {
+            code: ErrorCodeWire::MemoryNotFound,
+            category: ErrorCategoryWire::NotFound,
+            message: format!(
+                "session not found: session {} does not exist",
+                req.session_id
+            ),
+            details: None,
+            retry_after_ms: None,
+        };
+        send_refusal(sock, f, &to_cbor_bytes(&error)).await;
     }
 }
 
@@ -1375,6 +1809,8 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
             },
         )
         .await;
+    } else if f.opcode == Opcode::SessionGetReq.as_u16() {
+        answer_session_get(sock, f).await;
     } else if f.opcode == Opcode::SessionListReq.as_u16() {
         send_frame(
             sock,
@@ -1878,25 +2314,230 @@ async fn space_state_is_addressed_as_whoami_names_the_space() {
             assert_eq!(status, expected, "{path}: {body}");
             if status == StatusCode::OK {
                 assert_eq!(body["stats_epoch"], 4, "{body}");
+                assert_eq!(body["extraction"], "enabled", "{body}");
             }
         }
     }
 }
 
+#[tokio::test]
+async fn memories_census_projects_cardinality_and_exactness() {
+    let wide = 9_007_199_254_740_993_u64;
+    let exact = |value| Count::Exact { value };
+    let (addr, script) = spawn_scripted_mock(Script {
+        space_state: Some(SpaceStateResponse {
+            extraction: ExtractionMode::Enabled,
+            counts: Known::Exact {
+                value: SpaceCounts {
+                    memories: exact(12),
+                    entities: exact(3),
+                    relations: Count::Unindexed,
+                    sessions: exact(0),
+                    statements: exact(wide),
+                    forgotten: exact(2),
+                },
+            },
+            by_kind: Known::Exact {
+                value: MemoryKindCounts {
+                    episodic: exact(4),
+                    semantic: exact(8),
+                    consolidated: Count::Unindexed,
+                },
+            },
+            stored_bytes: Known::Exact {
+                value: StoreClassBytes {
+                    records: wide,
+                    vectors: 32,
+                    lexical: 16,
+                    graph: 0,
+                },
+            },
+            stats_epoch: wide,
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let path = format!("/v1/spaces/{NAMED_KEY_SPACE}/state");
+    let (status, body) = send(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counts"],
+        json!({"state": "exact", "value": {
+            "memories": {"exactness": "exact", "value": 12},
+            "entities": {"exactness": "exact", "value": 3},
+            "relations": {"exactness": "unindexed"},
+            "sessions": {"exactness": "exact", "value": 0},
+            "statements": {"exactness": "exact", "value": wide},
+            "forgotten": {"exactness": "exact", "value": 2}
+        }})
+    );
+    assert_eq!(
+        body["by_kind"],
+        json!({"state": "exact", "value": {
+            "episodic": {"exactness": "exact", "value": 4},
+            "semantic": {"exactness": "exact", "value": 8},
+            "consolidated": {"exactness": "unindexed"}
+        }})
+    );
+    assert_eq!(
+        body["stored_bytes"],
+        json!({"state": "exact", "value": {
+            "records": wide, "vectors": 32, "lexical": 16, "graph": 0
+        }})
+    );
+    assert_eq!(body["stats_epoch"], wide);
+    assert_eq!(body["extraction"], "enabled");
+
+    assert_eq!(script.opcodes(), [Opcode::SpaceStateReq.as_u16()]);
+    let frames = script.frames();
+    let request: SpaceStateRequest =
+        from_cbor_bytes(request_body(&frames[0])).expect("state request");
+    let actor = request.act_as.expect("delegated actor");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, NAMED_KEY_SPACE);
+}
+
+#[tokio::test]
+async fn memories_census_preserves_unavailable_and_scope_refusal() {
+    let (addr, script) = spawn_scripted_mock(Script {
+        space_state: Some(SpaceStateResponse {
+            extraction: ExtractionMode::Enabled,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            by_kind: Known::Unknown {
+                reason: UnknownReason::Rebuilding,
+            },
+            stored_bytes: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            stats_epoch: 4,
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, body) = send(state.clone(), "GET", "/v1/spaces/notes/state", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counts"],
+        json!({"state": "unknown", "reason": "unavailable"})
+    );
+    assert_eq!(
+        body["by_kind"],
+        json!({"state": "unknown", "reason": "rebuilding"})
+    );
+    assert_eq!(
+        body["stored_bytes"],
+        json!({"state": "unknown", "reason": "unavailable"})
+    );
+    assert_eq!(body["stats_epoch"], 4);
+    assert_eq!(body["extraction"], "enabled");
+
+    let path = "/v1/spaces/other/state";
+    let (status, headers, body) = send_with_headers(state, "GET", path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(body["code"], "resource.not_found");
+    assert_eq!(body["status"], 404);
+    assert_eq!(body["detail"], "space not found");
+    for key in ["type", "title", "instance", "trace_id"] {
+        assert!(
+            body[key].as_str().is_some_and(|value| !value.is_empty()),
+            "{key}: {body}"
+        );
+    }
+    for key in [
+        "counts",
+        "by_kind",
+        "stored_bytes",
+        "stats_epoch",
+        "extraction",
+    ] {
+        assert!(body.get(key).is_none(), "{key}: {body}");
+    }
+    assert_eq!(script.opcodes(), [Opcode::SpaceStateReq.as_u16()]);
+}
+
 /// Every session response from `state`, as `(status, body)`, in the order
 /// provision, list, erase.
 async fn session_responses(state: EdgeState) -> Vec<(StatusCode, serde_json::Value)> {
-    vec![
-        send(
-            state.clone(),
-            "POST",
-            "/v1/sessions",
-            Some(r#"{"session_id":9}"#),
-        )
-        .await,
-        send(state.clone(), "GET", "/v1/sessions", None).await,
-        send(state, "DELETE", "/v1/sessions/9", None).await,
-    ]
+    let provision = send(
+        state.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(r#"{"session_id":"9"}"#),
+    )
+    .await;
+    let list = send(state.clone(), "GET", "/v1/sessions", None).await;
+    let erase = send(state, "DELETE", "/v1/sessions/9", None).await;
+    assert_eq!(provision.1["session_id"], "9", "{}", provision.1);
+    assert_eq!(list.1["sessions"][0]["session_id"], "9", "{}", list.1);
+    assert_eq!(erase.1["session_id"], "9", "{}", erase.1);
+    vec![provision, list, erase]
+}
+
+#[tokio::test]
+async fn memories_session_projects_bare_resource() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let path = format!("/v1/sessions/{}", u64::MAX);
+    let (status, headers, body) = send_with_headers(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "session_id": u64::MAX.to_string(),
+            "title": "Planning",
+            "memory_count": 17,
+            "created_at": 100,
+            "last_active": 200,
+        })
+    );
+    assert_eq!(script.opcodes(), [Opcode::SessionGetReq.as_u16()]);
+    let request = sent::<SessionGetRequest>(&script, Opcode::SessionGetReq);
+    assert_eq!(request.session_id, u64::MAX);
+    let actor = request.act_as.expect("delegated session read");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, "support-bot");
+}
+
+#[tokio::test]
+async fn memories_session_refuses_invalid_and_foreign_ids() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    for id in ["abc", "+42", "-1", "08", "18446744073709551616", "%FF"] {
+        let path = format!("/v1/sessions/{id}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "request.invalid");
+        assert!(
+            body["detail"].as_str().unwrap().starts_with("id:"),
+            "{body}"
+        );
+        assert_eq!(body["trace_id"], headers["x-request-id"].to_str().unwrap());
+    }
+    assert!(script.opcodes().is_empty());
+
+    for id in [91, u64::MAX] {
+        let path = format!("/v1/sessions/{id}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "resource.not_found");
+        assert_eq!(body["instance"], "/v1/sessions/{id}");
+        assert_eq!(body["trace_id"], headers["x-request-id"].to_str().unwrap());
+        assert_eq!(
+            body["detail"],
+            format!("session not found: session {id} does not exist")
+        );
+        assert!(body.get("session_id").is_none(), "{body}");
+    }
+    assert_eq!(script.opcodes(), [Opcode::SessionGetReq.as_u16(); 2]);
 }
 
 #[tokio::test]
@@ -1906,7 +2547,7 @@ async fn session_mutations_use_fresh_native_request_identity() {
         (
             "POST",
             "/v1/sessions",
-            r#"{"session_id":9}"#,
+            r#"{"session_id":"9"}"#,
             StatusCode::CREATED,
         ),
         ("DELETE", "/v1/sessions/9", "", StatusCode::OK),
@@ -1923,6 +2564,11 @@ async fn session_mutations_use_fresh_native_request_identity() {
             .await
             .unwrap();
         assert_eq!(response.status(), expected);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["session_id"], "9");
     }
 }
 
@@ -1996,19 +2642,14 @@ async fn passthrough_receipt_in_body_and_header() {
     assert_eq!(receipt["outcome"], serde_json::json!({"kind": "ok"}));
     assert!(receipt.get("rows_scanned").is_none(), "{receipt}");
 
-    for (method, path, request, op) in [
-        ("POST", "/v1/recall", Some(RECALL_BODY), "recall"),
-        ("GET", "/v1/memories", None, "memory_list"),
-    ] {
-        let (status, headers, body) =
-            send_with_headers(mock_state().await, method, path, request).await;
-        assert_eq!(status, StatusCode::OK, "{path}: {body}");
-        let id = headers["brain-server-request-id"].to_str().unwrap();
-        assert_eq!(id.len(), 32);
-        assert_eq!(body["receipt"]["server_request_id"], id);
-        assert_eq!(body["receipt"]["op"], op);
-        assert_eq!(body["receipt"]["outcome"], json!({"kind": "ok"}));
-    }
+    let (status, headers, body) =
+        send_with_headers(mock_state().await, "POST", "/v1/recall", Some(RECALL_BODY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = headers["brain-server-request-id"].to_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(body["receipt"]["server_request_id"], id);
+    assert_eq!(body["receipt"]["op"], "recall");
+    assert_eq!(body["receipt"]["outcome"], json!({"kind": "ok"}));
 }
 
 /// Drive a recall through the real router and return what Brain was sent.
@@ -2034,20 +2675,15 @@ async fn recall_sent(body: &str) -> (StatusCode, Vec<RecallRequest>) {
     (status, sent)
 }
 
-/// The edge forwards the caller's `max_results` verbatim and applies no
-/// ceiling of its own.
-///
-/// What the engine then does with it is the engine's business; what this holds
-/// is that the number arrives unaltered, so a short answer is never the edge's
-/// doing.
+/// A bound within the engine maximum reaches Brain unchanged.
 #[tokio::test]
-async fn recall_forwards_max_results_verbatim() {
+async fn recall_forwards_max_results_within_engine_limit() {
     let (status, sent) = recall_sent(r#"{"query":"dark mode","max_results":25}"#).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sent.len(), 1, "exactly one recall reached Brain");
     assert_eq!(
         sent[0].max_results, 25,
-        "the caller asked for 25 and the edge must pass 25, not a bound of its own",
+        "the bound is within the engine maximum",
     );
 }
 
@@ -2067,6 +2703,172 @@ async fn recall_omitted_max_results_sends_the_builder_default() {
         sent[0].max_results, 10,
         "an omitted bound travels as the builder's default, never as 0",
     );
+}
+
+#[tokio::test]
+async fn memories_recall_forwards_filters_and_projects_question() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let (status, headers, problem) = send_with_headers(
+        state.clone(),
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","session_filter":[8]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(problem["code"], "validation.failed");
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+    let (status, body) = send(
+        state,
+        "POST",
+        "/v1/recall",
+        Some(
+            r#"{
+            "query": "dark mode", "kinds": ["semantic", "episodic"], "speaker": "Ada",
+            "entity": "12121212-1212-1212-1212-121212121212", "state": "superseded",
+            "session_filter": ["8"], "max_results": 4294967295, "include_text": false, "include_trace": true
+        }"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request: RecallRequest = sent(&script, Opcode::RecallReq);
+    assert_eq!(request.session_filter, Some(vec![8]));
+    assert_eq!(
+        request.kinds,
+        [MemoryKindWire::Semantic, MemoryKindWire::Episodic]
+    );
+    assert_eq!(request.speaker.as_deref(), Some("Ada"));
+    assert_eq!(request.entity, Some([0x12; 16]));
+    assert_eq!(request.state, MemoryListStateWire::Superseded);
+    assert_eq!(request.max_results, 1_000);
+    assert_eq!(
+        request.scope,
+        brain_db_sdk::wire::types::RecallScopeWire::Space
+    );
+    let act_as = request.act_as.expect("delegated identity reaches Brain");
+    assert_eq!(act_as.namespace, "acme");
+    assert_eq!(act_as.space, "support-bot");
+    assert!(!request.include_text);
+    assert!(request.trace);
+    assert_eq!(
+        script
+            .frames
+            .lock()
+            .expect("frame log")
+            .iter()
+            .filter(|frame| frame.opcode != Opcode::Bye.as_u16())
+            .map(|frame| frame.opcode)
+            .collect::<Vec<_>>(),
+        [Opcode::RecallReq.as_u16()]
+    );
+
+    let first = &body["memories"][0];
+    let second = &body["memories"][1];
+    let question = json!({"ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?"});
+    assert_eq!(first["memory_id"], "170");
+    assert_eq!(first["session_id"], WIDE_SESSION_DECIMAL);
+    assert_eq!(first.get("session_ordinal"), Some(&serde_json::Value::Null));
+    assert_eq!(second["session_id"], "0");
+    assert_eq!(first["score"], 4.25);
+    assert_eq!(second["score"], second["fused_score"]);
+    assert_eq!(first["speaker"], "Ada");
+    assert_eq!(first["lifecycle"]["state"], "current");
+    assert_eq!(first["pipeline"]["state"], "settled");
+    assert_eq!(first["counts"]["state"], "unknown");
+    assert_eq!(first["salience_now"], 0.5);
+    assert_eq!(first["exchange"][0]["memory_id"], "170");
+    assert!(first["exchange"][0]["text"].is_null());
+    assert_eq!(first["matched_question"], question);
+    assert_eq!(
+        second.get("matched_question"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        body["trace"]["matched_questions"],
+        json!([{"memory_id": "170", "question": question}])
+    );
+}
+
+#[tokio::test]
+async fn memories_recall_refuses_bad_filter_and_preserves_problem() {
+    for (category, engine_code, expected_status, expected_code) in [
+        (
+            ErrorCategoryWire::ResourceExhausted,
+            ErrorCodeWire::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+        (
+            ErrorCategoryWire::Unavailable,
+            ErrorCodeWire::ShardUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine.unavailable",
+        ),
+    ] {
+        let (addr, script) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+            code: engine_code,
+            category,
+            message: "private engine detail".into(),
+            details: None,
+            retry_after_ms: Some(1500),
+        }))
+        .await;
+        let state = mock_state_for(addr);
+        for (payload, expected) in [
+            (r#"{"query":"q","entity":"bad"}"#, "entity"),
+            (r#"{"query":"q","state":"active"}"#, "state"),
+            (r#"{"query":"q","kinds":["unknown"]}"#, "kinds"),
+        ] {
+            let (status, headers, body) =
+                send_with_headers(state.clone(), "POST", "/v1/recall", Some(payload)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "request.invalid");
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .expect("detail")
+                    .starts_with(expected)
+            );
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(
+                body["trace_id"],
+                headers["x-request-id"].to_str().expect("request ID")
+            );
+            assert!(headers.get("retry-after").is_none());
+        }
+        for payload in [
+            r#"{"query":"q","scope":"namespace"}"#,
+            r#"{"query":"q","space":"other"}"#,
+        ] {
+            let (status, headers, body) =
+                send_with_headers(state.clone(), "POST", "/v1/recall", Some(payload)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["code"], "validation.failed");
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(
+                body["trace_id"],
+                headers["x-request-id"].to_str().expect("request ID")
+            );
+        }
+        assert!(script.frames.lock().expect("frame log").is_empty());
+
+        let (status, headers, body) =
+            send_with_headers(state, "POST", "/v1/recall", Some(RECALL_BODY)).await;
+        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(headers["retry-after"], "2");
+        assert_eq!(body["status"], expected_status.as_u16());
+        assert_eq!(body["code"], expected_code);
+        assert_eq!(body["instance"], "/v1/recall");
+        let id = headers["x-request-id"].to_str().expect("request ID");
+        assert!(!id.is_empty());
+        assert_eq!(body["trace_id"], id);
+        assert!(body.get("retry_after").is_none(), "{body}");
+        assert_eq!(script.opcodes(), [Opcode::RecallReq.as_u16()]);
+    }
 }
 
 #[tokio::test]
@@ -2266,32 +3068,633 @@ async fn relation_list_to_side() {
 }
 
 #[tokio::test]
-async fn passthrough_list_keeps_every_field() {
-    // Two streamed frames; the client flattens both items and the tail cursor
-    // is surfaced as hex.
-    let state = mock_state().await;
-    let (status, body) = send(state, "GET", "/v1/memories?limit=2", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let items = body["items"].as_array().expect("items array");
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["relation_count"], 3);
-    assert_eq!(body["next_cursor"], "2aff");
-    assert_eq!(body["cumulative_count"], 2);
-    assert_eq!(body["is_final"], true);
-    for (row, tag) in items.iter().zip([0xc1, 0xc2]) {
+async fn memories_history_projects_order_cursor_and_truncation() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let memory_id = u128::MAX & !u128::from(u16::MAX);
+    let path = format!("/v1/memories/{memory_id}/history");
+    let cutoff = u64::MAX - 3;
+    let (status, headers, first) = send_with_headers(state.clone(), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(headers["brain-server-request-id"].as_bytes().len(), 32);
+    assert_eq!(
+        first,
+        json!({
+            "data": [
+                {
+                    "at": cutoff + 1,
+                    "change": "fact_retracted",
+                    "object_id": "12121212-1212-1212-1212-121212121212",
+                    "by_memory": "131072",
+                    "actor": "34343434-3434-3434-3434-343434343434"
+                },
+                {"at": cutoff + 2, "change": "linked"}
+            ],
+            "meta": {
+                "next_cursor": "0aff",
+                "truncated_before": cutoff
+            }
+        })
+    );
+    let cursor = first["meta"]["next_cursor"]
+        .as_str()
+        .expect("history cursor");
+    let path = format!("{path}?limit=100&cursor={cursor}");
+    let (status, _, next) = send_with_headers(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(
+        next,
+        json!({
+            "data": [{
+                "at": cutoff + 3,
+                "change": "superseded",
+                "by_memory": "196608"
+            }],
+            "meta": { "truncated_before": cutoff }
+        })
+    );
+    assert_eq!(script.opcodes(), [Opcode::MemoryHistoryReq.as_u16(); 2]);
+    for (frame, (limit, cursor)) in script
+        .frames()
+        .iter()
+        .zip([(50, vec![]), (100, vec![10, 255])])
+    {
         assert_eq!(
-            *row,
+            from_cbor_bytes::<MemoryHistoryRequest>(request_body(frame)).expect("decode history"),
+            MemoryHistoryRequest {
+                memory_id,
+                limit,
+                cursor,
+                act_as: Some(ActAs {
+                    namespace: "acme".into(),
+                    space: "support-bot".into(),
+                    subject: String::new(),
+                    grant: 0,
+                }),
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn memories_history_refuses_limit_cursor_and_foreign_id() {
+    let refusal = ErrorResponse {
+        code: ErrorCodeWire::MemoryNotFound,
+        category: ErrorCategoryWire::NotFound,
+        message: "memory is unavailable".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+    let state = mock_state_for(addr);
+    for (suffix, field) in [
+        ("?limit=0", "limit"),
+        ("?limit=101", "limit"),
+        ("?limit=-1", "limit"),
+        ("?cursor=", "cursor"),
+        ("?cursor=f", "cursor"),
+        ("?cursor=zz", "cursor"),
+    ] {
+        let path = format!("/v1/memories/65536/history{suffix}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "request.invalid");
+        assert!(body.get("data").is_none());
+        assert!(body.get("meta").is_none());
+        let request_id = headers["x-request-id"].to_str().expect("request ID");
+        assert!(!request_id.is_empty());
+        assert_eq!(body["trace_id"], request_id);
+        assert!(
+            body["detail"].as_str().expect("detail").starts_with(field),
+            "{body}"
+        );
+    }
+    assert!(script.opcodes().is_empty());
+
+    for id in [65_536, 131_072] {
+        let path = format!("/v1/memories/{id}/history?limit=1");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "resource.not_found");
+        assert_eq!(body["instance"], "/v1/memories/{id}/history");
+        assert!(body.get("data").is_none());
+        assert!(body.get("meta").is_none());
+        let request_id = headers["x-request-id"].to_str().expect("request ID");
+        assert!(!request_id.is_empty());
+        assert_eq!(body["trace_id"], request_id);
+        assert_eq!(body["engine_code"], "memory_not_found");
+    }
+    assert_eq!(script.opcodes(), [Opcode::MemoryHistoryReq.as_u16(); 2]);
+
+    let invalid_cursor = ErrorResponse {
+        code: ErrorCodeWire::InvalidArgument,
+        category: ErrorCategoryWire::Validation,
+        message: "cursor is invalid for this memory and operation".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_cursor)).await;
+    let (status, headers, body) = send_with_headers(
+        mock_state_for(addr),
+        "GET",
+        "/v1/memories/65536/history?cursor=cafe",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(body["code"], "request.invalid");
+    let request_id = headers["x-request-id"].to_str().expect("request ID");
+    assert!(!request_id.is_empty());
+    assert_eq!(body["trace_id"], request_id);
+    assert_eq!(
+        sent::<MemoryHistoryRequest>(&script, Opcode::MemoryHistoryReq).cursor,
+        [0xca, 0xfe]
+    );
+}
+
+#[tokio::test]
+async fn memories_similar_forwards_rank_and_nullable_speaker_filter() {
+    for (query, limit, min_score, same_speaker) in [
+        (
+            "?limit=100&min_score=0.5&same_speaker=true",
+            100,
+            Some(0.5),
+            true,
+        ),
+        ("", 10, None, false),
+    ] {
+        let (addr, script) = spawn_scripted_mock(Script::default()).await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+        let path = format!("/v1/memories/{}/similar{query}", u128::MAX);
+        let (status, headers, body) = send_with_headers(state, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!headers["x-request-id"].is_empty());
+        assert_eq!(headers["brain-server-request-id"].as_bytes().len(), 32);
+        assert_eq!(script.opcodes(), [Opcode::MemorySimilarReq.as_u16()]);
+        assert_eq!(
+            sent::<MemorySimilarRequest>(&script, Opcode::MemorySimilarReq),
+            MemorySimilarRequest {
+                memory_id: u128::MAX,
+                limit: Some(limit),
+                min_score,
+                same_speaker,
+                act_as: Some(ActAs {
+                    namespace: "acme".into(),
+                    space: "support-bot".into(),
+                    subject: String::new(),
+                    grant: 0,
+                }),
+            }
+        );
+        assert_eq!(body.as_object().expect("similar page").len(), 2);
+        assert_eq!(body["meta"], json!({ "incomplete": true }));
+        let rows = body["data"].as_array().expect("similar rows");
+        assert_eq!(rows.len(), 2);
+        for (row, (id, score)) in rows
+            .iter()
+            .zip([(u128::MAX - 1, 0.875), (u128::MAX - 2, 0.625)])
+        {
+            assert_eq!(row["memory_id"], id.to_string());
+            assert_eq!(row["score"], score);
+            assert_eq!(row["space_id"], "support-bot");
+            assert_eq!(row.get("speaker"), Some(&serde_json::Value::Null));
+            assert_eq!(row["text"], "row");
+            assert_eq!(row["session_id"], WIDE_SESSION_DECIMAL);
+            assert_eq!(row["session_ordinal"], 4);
+            assert!(row.get("memory").is_none(), "{row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn memories_similar_refuses_invalid_score_limit_and_foreign_id() {
+    const SIMILAR_ROUTE: &str = "/v1/memories/{id}/similar";
+
+    let refusal = ErrorResponse {
+        code: ErrorCodeWire::MemoryNotFound,
+        category: ErrorCategoryWire::NotFound,
+        message: "memory is unavailable".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+    let state = mock_state_for(addr);
+    for (id, query, field) in [
+        ("1", "?limit=0", "limit"),
+        ("1", "?limit=101", "limit"),
+        ("1", "?limit=-1", "limit"),
+        ("1", "?min_score=-0.01", "min_score"),
+        ("1", "?min_score=1.00000001", "min_score"),
+        ("1", "?min_score=NaN", "min_score"),
+        ("1", "?min_score=inf", "min_score"),
+        ("+1", "", "id"),
+        ("340282366920938463463374607431768211456", "", "id"),
+    ] {
+        let path = format!("/v1/memories/{id}/similar{query}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "request.invalid");
+        assert!(
+            body["detail"].as_str().expect("detail").starts_with(field),
+            "{body}"
+        );
+    }
+    assert_eq!(script.opcodes().len(), 0);
+
+    for (id, case) in [(91, "missing"), (94, "foreign")] {
+        let path = format!("/v1/memories/{id}/similar?limit=1&min_score=1");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{case}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        let request_id = headers["x-request-id"].to_str().expect("request ID");
+        assert_ne!(request_id, "");
+        assert_eq!(
+            body["type"],
+            "https://errors.arc-labs.ai/resource/not-found"
+        );
+        assert_eq!(body["title"], "Not Found");
+        assert_eq!(body["status"], 404);
+        assert_eq!(body["code"], "resource.not_found");
+        assert_eq!(body["detail"], "memory is unavailable");
+        assert_eq!(body["instance"], SIMILAR_ROUTE);
+        assert_eq!(body["trace_id"], request_id);
+        assert_eq!(body["engine_code"], "memory_not_found");
+        assert!(body.get("errors").is_none(), "{body}");
+        assert_eq!(
+            body["receipt"]["outcome"],
+            json!({"kind": "refused", "code": "memory_not_found"})
+        );
+    }
+    assert_eq!(script.opcodes(), [Opcode::MemorySimilarReq.as_u16(); 2]);
+    let ids: Vec<_> = script
+        .frames()
+        .iter()
+        .map(|frame| {
+            from_cbor_bytes::<MemorySimilarRequest>(request_body(frame))
+                .expect("decode similar")
+                .memory_id
+        })
+        .collect();
+    assert_eq!(ids, [91, 94]);
+}
+
+#[tokio::test]
+async fn memories_related_projects_exact_counts_and_continuations() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let path = format!("/v1/memories/{MAX_LIFECYCLE_TEST_MEMORY_ID}/related");
+    let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(headers["brain-server-request-id"].as_bytes().len(), 32);
+    assert_eq!(body["meta"], json!({}));
+    let groups = body["data"].as_array().expect("related groups");
+    assert_eq!(groups.len(), 2);
+    let entity = &groups[0];
+    assert_eq!(entity["group"], "shared_entity");
+    assert_eq!(entity["count"], 3);
+    let items = entity["items"].as_array().expect("entity items");
+    assert_eq!(items.len(), 2);
+    for (item, via) in items.iter().zip([
+        "12121212-1212-1212-1212-121212121212",
+        "34343434-3434-3434-3434-343434343434",
+    ]) {
+        assert_eq!(
+            item["memory_id"],
+            (MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16)).to_string()
+        );
+        assert_eq!(item["space_id"], "support-bot");
+        assert_eq!(item["via"], via);
+        assert_eq!(item["session_id"], WIDE_SESSION_DECIMAL);
+        assert_eq!(item["session_ordinal"], 4);
+    }
+    assert_eq!(entity["next_cursor"], "cafe");
+    assert_eq!(groups[1]["group"], "same_exchange");
+    assert_eq!(groups[1]["count"], 2);
+    assert_eq!(groups[1]["next_cursor"], "01ff");
+    assert_eq!(
+        groups[1]["items"][0]["memory_id"],
+        (7_u128 << 16).to_string()
+    );
+    assert!(groups[1]["items"][0].get("via").is_none());
+
+    let cursor = entity["next_cursor"].as_str().expect("entity cursor");
+    let path = format!("{path}?group=shared_entity&limit=1&cursor={cursor}");
+    let (status, _, body) = send_with_headers(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"], json!({}));
+    let groups = body["data"].as_array().expect("continued groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["group"], "shared_entity");
+    assert_eq!(groups[0]["count"], 3);
+    assert_eq!(
+        groups[0]["items"][0]["memory_id"],
+        (8_u128 << 16).to_string()
+    );
+    assert!(groups[0].get("next_cursor").is_none());
+
+    assert_eq!(script.opcodes(), [Opcode::MemoryRelatedReq.as_u16(); 2]);
+    for (frame, (limit, group, cursor)) in script.frames().iter().zip([
+        (5, None, vec![]),
+        (
+            1,
+            Some(MemoryRelatedGroupKind::SharedEntity),
+            vec![0xca, 0xfe],
+        ),
+    ]) {
+        assert_eq!(
+            from_cbor_bytes::<MemoryRelatedRequest>(request_body(frame)).expect("decode related"),
+            MemoryRelatedRequest {
+                memory_id: MAX_LIFECYCLE_TEST_MEMORY_ID,
+                limit,
+                group,
+                cursor,
+                act_as: Some(ActAs {
+                    namespace: "acme".into(),
+                    space: "support-bot".into(),
+                    subject: String::new(),
+                    grant: 0,
+                }),
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn memories_related_refuses_ungrouped_cursor_and_foreign_id() {
+    let refusal = ErrorResponse {
+        code: ErrorCodeWire::MemoryNotFound,
+        category: ErrorCategoryWire::NotFound,
+        message: "memory is unavailable".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+    let state = mock_state_for(addr);
+    for suffix in [
+        "?cursor=cafe",
+        "?limit=0",
+        "?limit=101",
+        "?group=unknown",
+        "?group=shared_entity&cursor=zz",
+    ] {
+        let path = format!("/v1/memories/65536/related{suffix}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], "request.invalid");
+        if suffix == "?cursor=cafe" {
+            assert_eq!(body["detail"], "cursor: requires group");
+        }
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+
+    let (status, headers, body) =
+        send_with_headers(state, "GET", "/v1/memories/65536/related", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(body["code"], "resource.not_found");
+    assert_eq!(
+        body["trace_id"],
+        headers["x-request-id"].to_str().expect("request ID")
+    );
+    assert_eq!(script.opcodes(), [Opcode::MemoryRelatedReq.as_u16()]);
+}
+
+#[tokio::test]
+async fn memories_list_forwards_filters_and_projects_partial_page() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let uri = format!(
+        "/v1/memories?q=%20Grace%2B%20&kinds=semantic%2Cepisodic&state=superseded&pipeline=processing&speaker=Grace+Hopper&entity=12121212-1212-1212-1212-121212121212&session=7&ids=1,{}&created_from=3&created_to=10&sort=created&dir=asc&cursor=0102&limit=100",
+        u128::MAX,
+    );
+    let (status, headers, body) = send_with_headers(state, "GET", &uri, None).await;
+    assert_eq!(headers["brain-server-request-id"].as_bytes().len(), 32);
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(script.opcodes(), [Opcode::MemoryListReq.as_u16()]);
+    assert_eq!(
+        sent::<MemoryListRequest>(&script, Opcode::MemoryListReq),
+        MemoryListRequest {
+            sort: MemoryListSortWire::Created,
+            dir: MemoryListDirWire::Asc,
+            limit: 100,
+            cursor: vec![1, 2],
+            kinds: vec![MemoryKindWire::Semantic, MemoryKindWire::Episodic],
+            q: Some(" Grace+ ".into()),
+            state: MemoryListStateWire::Superseded,
+            pipeline: Some(MemoryListPipelineWire::Processing),
+            speaker: Some("Grace Hopper".into()),
+            entity: Some([0x12; 16]),
+            session: Some(7),
+            ids: vec![1, u128::MAX],
+            created_from: Some(3),
+            created_to: Some(10),
+            act_as: Some(ActAs {
+                namespace: "acme".into(),
+                space: "support-bot".into(),
+                subject: String::new(),
+                grant: 0,
+            }),
+        }
+    );
+    assert_eq!(
+        body,
+        json!({
+            "data": [],
+            "meta": {
+                "next_cursor": "2aff",
+                "scanned_through": 9,
+                "total": {"exactness": "unknown"}
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn memories_list_row_projects_source() {
+    let (status, body, script) =
+        scripted(Script::default(), "GET", "/v1/memories?ids=1,2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(script.opcodes(), [Opcode::MemoryListReq.as_u16()]);
+    let rows = body["data"].as_array().expect("memory rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["memory_id"], "1");
+    assert_eq!(rows[0]["session_id"], WIDE_SESSION_DECIMAL);
+    assert_eq!(rows[0]["session_ordinal"], 4);
+    assert_eq!(rows[0]["source"]["client_request_id"], "list-row-request");
+    assert_eq!(
+        rows[0]["source"]["key_id"],
+        "12121212-1212-1212-1212-121212121212"
+    );
+    assert_eq!(rows[1]["memory_id"], "2");
+    assert!(rows[1].get("source").is_none());
+}
+
+#[tokio::test]
+async fn memories_list_reports_total_exactness_and_failed_pipeline() {
+    for (query, state, pipeline_filter, total, lifecycle, pipeline) in [
+        (
+            "?state=superseded",
+            MemoryListStateWire::Superseded,
+            None,
+            json!({"value": 10, "exactness": "exact"}),
+            json!({"state": "superseded", "superseded_by": (u128::MAX - 1).to_string()}),
+            json!({"state": "settled"}),
+        ),
+        (
+            "?pipeline=failed",
+            MemoryListStateWire::Current,
+            Some(MemoryListPipelineWire::Failed),
+            json!({"value": 12, "exactness": "estimate"}),
+            json!({"state": "current"}),
             json!({
-                "memory_id": u128::from_be_bytes([tag; 16]).to_string(),
-                "space_id": "11000000-0000-0000-0000-00000000002a",
-                "session_id": 0, "text": "row", "kind": "semantic", "state": "active",
-                "created_at_unix_nanos": 10, "occurred_at_unix_nanos": 0,
-                "last_accessed_at_unix_nanos": 11, "salience": 0.5, "access_count": 2,
-                "source_request_id": "00000000000000000000000000000000",
-                "statement_count": 1, "entity_count": 2, "relation_count": 3
+                "state": "failed",
+                "stage": "statement_indexing",
+                "cause": "permanent_provider_failure"
+            }),
+        ),
+    ] {
+        let (status, body, script) = scripted(
+            Script::default(),
+            "GET",
+            &format!("/v1/memories{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(script.opcodes(), [Opcode::MemoryListReq.as_u16()]);
+        let req = sent::<MemoryListRequest>(&script, Opcode::MemoryListReq);
+        assert_eq!(req.limit, 50);
+        assert_eq!(req.dir, MemoryListDirWire::Desc);
+        assert_eq!(req.sort, MemoryListSortWire::Created);
+        assert_eq!(req.state, state);
+        assert_eq!(req.pipeline, pipeline_filter);
+        assert_eq!(
+            body,
+            json!({
+                "data": [{
+                    "memory_id": u128::MAX.to_string(),
+                    "space_id": "11000000-0000-0000-0000-00000000002a",
+                    "session_id": WIDE_SESSION_DECIMAL,
+                    "session_ordinal": 4,
+                    "speaker": "Grace Hopper",
+                    "text": "row",
+                    "kind": "semantic",
+                    "lifecycle": lifecycle,
+                    "created_at_unix_nanos": 10,
+                    "occurred_at_unix_nanos": 8,
+                    "salience_now": 0.5,
+                    "salience_initial": 0.75,
+                    "counts": {"state": "exact", "value": {
+                        "statements": 1, "entities": 2, "people": 1, "relations": 3, "links_in": 4, "links_out": 5
+                    }},
+                    "pipeline": pipeline
+                }],
+                "meta": {"total": total}
             })
         );
     }
+}
+
+#[tokio::test]
+async fn memories_list_refuses_invalid_inputs_and_mismatched_cursor() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_argument(
+        "cursor does not belong to the caller's tenant",
+    )))
+    .await;
+    let state = mock_state_for(addr);
+    let too_many = (1..=101)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_many = format!("ids={too_many}");
+    for (query, field) in [
+        ("ids=1,abc", "ids"),
+        ("ids=1,,2", "ids"),
+        ("ids=340282366920938463463374607431768211456", "ids"),
+        (too_many.as_str(), "ids"),
+        ("state=active", "state"),
+        ("pipeline=busy", "pipeline"),
+        ("sort=last_accessed", "sort"),
+        ("dir=sideways", "dir"),
+        ("kinds=semantic,unknown", "kinds"),
+        ("entity=bad", "entity"),
+        ("session=-1", "session"),
+        ("session=08", "session"),
+        ("session=+8", "session"),
+        ("session=%2B8", "session"),
+        ("created_from=2&created_to=1", "created_to"),
+        ("limit=0", "limit"),
+        ("limit=101", "limit"),
+        ("limit=wat", "limit"),
+        ("cursor=1%E2%82%AC", "cursor"),
+    ] {
+        let uri = format!("/v1/memories?{query}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &uri, None).await;
+        assert_list_invalid(status, &headers, &body);
+        assert!(
+            body["detail"]
+                .as_str()
+                .expect("detail")
+                .starts_with(&format!("{field}:")),
+            "{body}"
+        );
+    }
+    assert!(script.opcodes().is_empty());
+
+    let (status, headers, body) =
+        send_with_headers(state, "GET", "/v1/memories?cursor=2aff", None).await;
+    assert_list_invalid(status, &headers, &body);
+    assert_eq!(body["engine_code"], "invalid_argument");
+    assert_eq!(
+        body["detail"],
+        "cursor does not belong to the caller's tenant"
+    );
+    assert_eq!(script.opcodes(), [Opcode::MemoryListReq.as_u16()]);
+    assert_eq!(
+        sent::<MemoryListRequest>(&script, Opcode::MemoryListReq).cursor,
+        [0x2a, 0xff]
+    );
+
+    let mut stale = invalid_argument("stale_cursor: filters changed between pages");
+    stale.details = Some(ErrorDetails {
+        field: Some("cursor".into()),
+        expected: None,
+        actual: None,
+        lifecycle_reason: None,
+    });
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&stale)).await;
+    let (status, headers, body) = send_with_headers(
+        mock_state_for(addr),
+        "GET",
+        "/v1/memories?q=changed&cursor=2aff",
+        None,
+    )
+    .await;
+    assert_list_invalid(status, &headers, &body);
+    assert_eq!(body["detail"], stale.message);
+    assert_eq!(script.opcodes(), [Opcode::MemoryListReq.as_u16()]);
+}
+
+fn assert_list_invalid(status: StatusCode, headers: &HeaderMap, body: &serde_json::Value) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(body["type"], "https://errors.arc-labs.ai/request/invalid");
+    assert_eq!(body["code"], "request.invalid");
+    assert_eq!(body["status"], 400);
+    assert_eq!(body["title"], "Bad Request");
+    assert_eq!(body["instance"], "/v1/memories");
+    assert!(body.get("errors").is_none(), "{body}");
+    let id = headers["x-request-id"].to_str().expect("request ID");
+    assert!(!id.is_empty());
+    assert_eq!(body["trace_id"], id);
 }
 
 #[tokio::test]
@@ -2308,6 +3711,106 @@ async fn forget_reports_edges_removed() {
     assert_eq!(body["memory_id"], "12345");
     assert_eq!(body["was_already_forgotten"], false);
     assert_eq!(body["edges_removed"], 3);
+    assert_eq!(body["restore_until"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn memories_detail_projects_restore_window_and_pipeline() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let path = format!("/v1/memories/{}", u128::MAX);
+    let (status, headers, body) = send_with_headers(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!headers["x-request-id"].is_empty());
+    assert_eq!(script.opcodes(), [Opcode::MemoryGetReq.as_u16()]);
+    let request = sent::<MemoryGetRequest>(&script, Opcode::MemoryGetReq);
+    assert_eq!(request.memory_id, u128::MAX);
+    let actor = request.act_as.expect("delegated detail");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, "support-bot");
+    assert_eq!(body["memory_id"], u128::MAX.to_string());
+    assert_eq!(body["kind"], "semantic");
+    assert_eq!(body["speaker"], "Grace Hopper");
+    assert_eq!(body["session_id"], WIDE_SESSION_DECIMAL);
+    assert_eq!(body["session_ordinal"], 4);
+    assert_eq!(body["salience_now"], 0.5);
+    assert_eq!(body["salience_initial"], 0.75);
+    assert_eq!(body["counts"]["value"]["links_out"], 5);
+    assert_eq!(body["counts"]["value"]["people"], 1);
+    assert_eq!(body["text"], "row");
+    assert_eq!(body["text_len"], 3);
+    assert_eq!(body["lsn"], u64::MAX.to_string());
+    assert_eq!(body["occurred_at"], 8);
+    assert_eq!(body["stored_at"], 10);
+    assert_eq!(body["supersedes"], (u128::MAX - 1).to_string());
+    assert_eq!(body["restore_until"], 30);
+    assert_eq!(
+        body["lifecycle"],
+        serde_json::json!({"state":"forgotten","forgotten_at":20,"restore_until":30}),
+    );
+    assert_eq!(
+        body["pipeline"],
+        serde_json::json!({
+            "settled": true,
+            "stages": [
+                {"stage":"extraction","state":"failed","cause":"permanent_provider_failure","attempt":2,"at":12},
+                {"stage":"entity_resolution","state":"skipped","attempt":0,"at":null},
+            ],
+        }),
+    );
+    for key in ["data", "usage", "dedup", "superseded_by"] {
+        assert!(body.get(key).is_none(), "{key}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn memories_detail_masks_missing_expired_hard_and_foreign_ids() {
+    const DETAIL_ROUTE: &str = "/v1/memories/{id}";
+
+    let refusal = ErrorResponse {
+        code: ErrorCodeWire::MemoryNotFound,
+        category: ErrorCategoryWire::NotFound,
+        message: "memory not found".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+    let state = mock_state_for(addr);
+    for (id, case) in [
+        (91, "missing"),
+        (92, "expired"),
+        (93, "hard"),
+        (94, "foreign"),
+    ] {
+        let path = format!("/v1/memories/{id}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{case}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert!(!headers["x-request-id"].is_empty());
+        assert_eq!(body["code"], "resource.not_found");
+        assert_eq!(body["detail"], "memory not found");
+        assert_eq!(body["instance"], DETAIL_ROUTE, "{case}: {body}");
+        assert!(body.get("memory_id").is_none(), "{case}: {body}");
+        assert!(body.get("lifecycle").is_none(), "{case}: {body}");
+    }
+    for id in ["abc", "+42", "340282366920938463463374607431768211456"] {
+        let path = format!("/v1/memories/{id}");
+        let (status, body) = send(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "request.invalid");
+    }
+    assert_eq!(script.opcodes(), [Opcode::MemoryGetReq.as_u16(); 4]);
+    let ids: Vec<_> = script
+        .frames()
+        .iter()
+        .filter(|frame| frame.opcode == Opcode::MemoryGetReq.as_u16())
+        .map(|frame| {
+            from_cbor_bytes::<MemoryGetRequest>(request_body(frame))
+                .expect("decode detail")
+                .memory_id
+        })
+        .collect();
+    assert_eq!(ids, [91, 92, 93, 94]);
 }
 
 #[tokio::test]
@@ -2338,36 +3841,159 @@ async fn memory_inspect_404s_an_id_the_engine_does_not_have() {
 }
 
 #[tokio::test]
-async fn memory_inspect_returns_artifact_bundle() {
-    let state = mock_state().await;
-    let (status, body) = send(state, "GET", "/v1/memories/42/inspect", None).await;
-    assert_eq!(status, StatusCode::OK);
-    // No `found` in the body: a 200 IS the "found" answer, and an absent
-    // memory never reaches this shape — it is a 404 from the error frame.
-    assert!(body.get("found").is_none(), "{body}");
+async fn memories_inspect_projects_sections_vector_and_pending() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    let (status, body) = send(state.clone(), "GET", "/v1/memories/42/inspect", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["memory_id"], "42");
     assert_eq!(body["text"], "remembered text");
-    let vector = body["artifact"]["vector"].as_array().expect("vector array");
-    assert_eq!(vector.len(), 3);
+    for retired in [
+        "artifact",
+        "edges",
+        "edges_truncated",
+        "edge_total_count",
+        "vector",
+    ] {
+        assert!(body.get(retired).is_none(), "{retired}: {body}");
+    }
+    assert_eq!(body["pending"], serde_json::json!(["relations"]));
 
-    // `artifact.graph` is the extractor's write-time graph; `edges` is the
-    // memory-to-memory graph asserted through `/v1/links`. Different things,
-    // and this route is the only HTTP reader of the second one.
-    let edges = body["edges"].as_array().expect("edges array");
-    assert_eq!(edges.len(), 2);
-    assert_eq!(edges[0]["kind"], "caused");
-    assert_eq!(edges[0]["direction"], "outgoing");
-    assert_eq!(edges[0]["peer"], "77");
-    assert_eq!(edges[0]["annotation"], "manually asserted");
-    assert_eq!(edges[1]["kind"], "supports");
-    assert_eq!(edges[1]["direction"], "incoming");
-    assert_eq!(edges[1]["peer"], "78");
-    // Omitted, not null, when there is no annotation.
-    assert!(edges[1].get("annotation").is_none());
+    let sections = &body["sections"];
+    assert!(sections.get("relations").is_none());
+    for name in [
+        "statements",
+        "entities",
+        "questions",
+        "keywords",
+        "indexing",
+        "exchange",
+    ] {
+        assert_eq!(sections[name]["total"], 1, "{name}");
+        assert_eq!(sections[name]["truncated"], false, "{name}");
+        assert_eq!(sections[name]["items"].as_array().expect(name).len(), 1);
+    }
+    let statement = &sections["statements"]["items"][0];
+    assert_eq!(statement["id"], "01010101-0101-0101-0101-010101010101");
+    assert_eq!(statement["kind"], "event");
+    assert_eq!(statement["state"], "current");
+    assert_eq!(statement["templated_questions"][0], "Where did Ada go?");
+    assert_eq!(statement["occurrence"]["time"]["raw"], "Monday");
+    assert_eq!(
+        statement["occurrence"]["role_ranges"]["actor"][0]["end"],
+        10
+    );
+    assert_eq!(
+        sections["entities"]["items"][0]["aliases"][0],
+        "Ada Lovelace"
+    );
+    let question = &sections["questions"]["items"][0];
+    assert_eq!(question["source"], "turn");
+    assert_eq!(
+        question["answer_range"],
+        serde_json::json!({"start": 0, "end": 10})
+    );
+    assert_eq!(sections["keywords"]["items"][0]["ranges"][0]["end"], 10);
+    assert_eq!(sections["indexing"]["items"][0]["state"], "processing");
+    assert_eq!(sections["exchange"]["items"][0]["memory_id"], "42");
+    assert_eq!(sections["exchange"]["items"][0]["matched"], true);
 
-    // The route carries the engine's true edge total and says plainly whether
-    // the view was cut, so a caller never mistakes a capped list for the set.
-    assert_eq!(body["edge_total_count"], 2);
-    assert_eq!(body["edges_truncated"], false);
+    let links = &sections["links"];
+    assert_eq!(links["total"], 3);
+    assert_eq!(links["truncated"], true);
+    assert_eq!(links["items"].as_array().expect("links").len(), 2);
+    assert_eq!(links["items"][0]["kind"], "caused");
+    assert_eq!(links["items"][0]["direction"], "outgoing");
+    assert_eq!(links["items"][0]["peer"], "77");
+    assert_eq!(links["items"][0]["annotation"], "manually asserted");
+    assert_eq!(links["items"][1]["direction"], "incoming");
+    assert_eq!(links["items"][1]["peer"], "78");
+    assert!(links["items"][1].get("annotation").is_none());
+
+    let request = sent::<MemoryInspectRequest>(&script, Opcode::MemoryInspectReq);
+    assert_eq!(request.section_limit, Some(50));
+    assert_eq!(
+        request.include,
+        Vec::<brain_db_sdk::wire::types::MemoryInspectInclude>::new()
+    );
+
+    let (status, body) = send(state, "GET", "/v1/memories/42/inspect?include=vector", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["vector"], serde_json::json!([0.125, 0.25, 0.5]));
+}
+
+#[tokio::test]
+async fn memories_inspect_refuses_bounds_and_forwards_as_of() {
+    use brain_db_sdk::wire::types::MemoryInspectInclude;
+
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    for (query, code) in [
+        ("section_limit=-1", "request.invalid"),
+        ("section_limit=0", "request.invalid"),
+        ("section_limit=201", "request.invalid"),
+        ("include=graph", "request.invalid"),
+        ("as_of=tomorrow", "request.malformed"),
+    ] {
+        let path = format!("/v1/memories/42/inspect?{query}");
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body["code"], code, "{query}: {body}");
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+
+    let path = "/v1/memories/42/inspect?section_limit=1&as_of=125&include=vector";
+    let (status, body) = send(state.clone(), "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["sections"]["statements"]["items"][0]["state"],
+        "superseded"
+    );
+    assert_eq!(
+        body["sections"]["links"]["items"][0]["created_at_unix_nanos"],
+        100
+    );
+    assert_eq!(body["sections"]["relations"]["items"][0]["valid_to"], 150);
+    assert_eq!(script.opcodes(), [Opcode::MemoryInspectReq.as_u16()]);
+    let request = sent::<MemoryInspectRequest>(&script, Opcode::MemoryInspectReq);
+    assert_eq!(request.memory_id, 42);
+    assert_eq!(request.section_limit, Some(1));
+    assert_eq!(request.as_of, Some(125));
+    assert_eq!(request.include, [MemoryInspectInclude::Vector]);
+    let actor = request.act_as.expect("delegated inspect");
+    assert_eq!(actor.namespace, "acme");
+    assert_eq!(actor.space, "support-bot");
+
+    let (status, body) = send(state, "GET", "/v1/memories/99/inspect", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "resource.not_found");
+
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+        code: ErrorCodeWire::InvalidArgument,
+        category: ErrorCategoryWire::Validation,
+        message: "as_of precedes memory creation".into(),
+        details: Some(ErrorDetails {
+            field: Some("as_of".into()),
+            expected: None,
+            actual: None,
+            lifecycle_reason: None,
+        }),
+        retry_after_ms: None,
+    }))
+    .await;
+    let (status, body) = send(
+        mock_state_for(addr),
+        "GET",
+        "/v1/memories/42/inspect?section_limit=200&as_of=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "request.invalid");
+    let request = sent::<MemoryInspectRequest>(&script, Opcode::MemoryInspectReq);
+    assert_eq!(request.as_of, Some(1));
+    assert_eq!(request.section_limit, Some(200));
 }
 
 #[tokio::test]
@@ -2894,6 +4520,771 @@ fn sent<T: serde::de::DeserializeOwned>(handle: &Script, opcode: Opcode) -> T {
     from_cbor_bytes(request_body(frame)).expect("decode request")
 }
 
+#[tokio::test]
+async fn memories_source_forwards_opaque_id_and_projects_principal() {
+    let opaque_id = " request:é/42 ";
+    let headers = [
+        ("x-brain-subject", "end-user-42"),
+        ("idempotency-key", "caller-key"),
+    ];
+    let path = format!("/v1/memories/{}", u128::MAX);
+    for request_id in [Some(opaque_id), None] {
+        let mut body = json!({"text": "remember me"});
+        if let Some(id) = request_id {
+            body["client_request_id"] = json!(id);
+        }
+        let (status, response, handle) = delegated(
+            Script::default(),
+            "/v1/memories",
+            &body.to_string(),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let options = captured_options(&handle, Opcode::EncodeReq);
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options[0].idempotency_key,
+            Some(brain_db_sdk::idempotency::native_key(
+                "acme",
+                "support-bot",
+                "caller-key"
+            ))
+        );
+        assert_eq!(
+            options[0].client_request_id.as_ref().map(|id| id.as_str()),
+            request_id
+        );
+
+        let (addr, script) = spawn_scripted_mock(Script {
+            detail_source: request_id.map(|id| MemorySourceWire {
+                client_request_id: Some(id.to_owned().try_into().expect("valid request ID")),
+                key_id: Some([0x12; 16]),
+            }),
+            ..Script::default()
+        })
+        .await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+        let (status, _, detail) = send_with_headers(state, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(script.opcodes(), [Opcode::MemoryGetReq.as_u16()]);
+        assert_eq!(detail["session_id"], WIDE_SESSION_DECIMAL);
+        assert_eq!(detail["session_ordinal"], 4);
+        if let Some(id) = request_id {
+            assert_eq!(
+                detail["source"],
+                json!({
+                    "client_request_id": id,
+                    "key_id": "12121212-1212-1212-1212-121212121212",
+                })
+            );
+        } else {
+            assert!(detail.get("source").is_none(), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn memories_source_refuses_oversize_without_dispatch() {
+    let headers = [("x-brain-subject", "end-user-42")];
+    let limit = "é".repeat(64);
+    for invalid in [format!("{limit}a"), String::new()] {
+        let body = json!({"text": "remember me", "client_request_id": invalid});
+        let (status, problem, handle) = delegated(
+            Script::default(),
+            "/v1/memories",
+            &body.to_string(),
+            &headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], "request.invalid");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .expect("detail")
+                .starts_with("client_request_id:")
+        );
+        assert!(handle.opcodes().is_empty());
+    }
+
+    let body = json!({"text": "remember me", "client_request_id": limit});
+    let (status, response, handle) = delegated(
+        Script::default(),
+        "/v1/memories",
+        &body.to_string(),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let options = captured_options(&handle, Opcode::EncodeReq);
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0].client_request_id.as_ref().map(|id| id.as_str()),
+        Some(limit.as_str())
+    );
+}
+
+const LIFECYCLE_MEMORY_ID: u128 = !0xffff;
+
+const MEMORY_SUPERSEDE_PATH: &str =
+    "/v1/memories/340282366920938463463374607431768145920/supersede";
+
+const HOST_REQUEST_ID: &str = "host:request-42";
+
+struct RequestIdResolver;
+
+#[async_trait::async_trait]
+impl CredentialResolver for RequestIdResolver {
+    async fn resolve(&self, headers: &HeaderMap) -> Result<ResolvedCredential, ApiError> {
+        AcceptingResolver.resolve(headers).await
+    }
+
+    fn client_request_id(&self, _headers: &HeaderMap) -> Option<ClientRequestId> {
+        Some(
+            HOST_REQUEST_ID
+                .to_owned()
+                .try_into()
+                .expect("valid host ID"),
+        )
+    }
+}
+
+async fn assert_write_request_id(
+    resolver: Arc<dyn CredentialResolver>,
+    path: &str,
+    opcode: Opcode,
+    body: serde_json::Value,
+    expected: &str,
+) {
+    let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), resolver);
+    let (status, _, response) =
+        send_with_headers(state, "POST", path, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let options = captured_options(&handle, opcode);
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0]
+            .client_request_id
+            .as_ref()
+            .map(ClientRequestId::as_str),
+        Some(expected)
+    );
+}
+
+#[tokio::test]
+async fn memories_request_id_hook_default_preserves_body_value() {
+    let body_id = " request:é/42 ";
+    assert_write_request_id(
+        Arc::new(AcceptingResolver),
+        "/v1/memories",
+        Opcode::EncodeReq,
+        json!({"text": "remember me", "client_request_id": body_id}),
+        body_id,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn memories_request_id_hook_overrides_spoofed_body_on_both_writes() {
+    for (path, opcode) in [
+        ("/v1/memories", Opcode::EncodeReq),
+        (MEMORY_SUPERSEDE_PATH, Opcode::MemorySupersedeReq),
+    ] {
+        assert_write_request_id(
+            Arc::new(RequestIdResolver),
+            path,
+            opcode,
+            json!({"text": "remember me", "client_request_id": "spoofed"}),
+            HOST_REQUEST_ID,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn memories_request_id_hook_supplies_missing_body_value() {
+    assert_write_request_id(
+        Arc::new(RequestIdResolver),
+        "/v1/memories",
+        Opcode::EncodeReq,
+        json!({"text": "remember me"}),
+        HOST_REQUEST_ID,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn memories_supersede_forwards_subject_idempotency_and_source() {
+    let source = "é".repeat(64);
+    let explicit = json!({
+        "text": "replacement",
+        "speaker": "Grace",
+        "session": WIDE_SESSION_DECIMAL,
+        "occurred_at_unix_nanos": u64::MAX,
+        "client_request_id": source,
+    });
+    let minimal = json!({"text": "replacement"});
+    for (body, session, speaker, occurred, request_id) in [
+        (
+            explicit,
+            WIDE_SESSION_ID,
+            Some("Grace"),
+            Some(u64::MAX),
+            Some(source.as_str()),
+        ),
+        (minimal, 0, None, None, None),
+    ] {
+        let (status, response, handle) = delegated(
+            Script::default(),
+            MEMORY_SUPERSEDE_PATH,
+            &body.to_string(),
+            &[
+                ("x-brain-subject", "end-user-42"),
+                ("idempotency-key", "caller-key"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response,
+            json!({
+                "memory_id": u128::MAX.to_string(),
+                "superseded_id": LIFECYCLE_MEMORY_ID.to_string(),
+                "lsn": u64::MAX.to_string(),
+                "pending_stages": ["extractor"],
+            })
+        );
+        let op = Opcode::MemorySupersedeReq;
+        assert_eq!(handle.opcodes(), [op.as_u16()]);
+        let request = sent::<MemorySupersedeRequest>(&handle, op);
+        assert_eq!(request.memory_id, LIFECYCLE_MEMORY_ID);
+        assert_eq!(request.text, "replacement");
+        assert_eq!(request.speaker.as_deref(), speaker);
+        assert_eq!(request.session_id, session);
+        assert_eq!(request.occurred_at_unix_nanos, occurred);
+        let actor = request.act_as.expect("delegated identity");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, "support-bot");
+        assert_eq!(actor.subject, "end-user-42");
+        let options = captured_options(&handle, op);
+        assert_eq!(
+            options[0].idempotency_key,
+            Some(brain_db_sdk::idempotency::native_key(
+                "acme",
+                "support-bot",
+                "caller-key"
+            ))
+        );
+        assert_eq!(
+            options[0].client_request_id.as_ref().map(|id| id.as_str()),
+            request_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn memories_supersede_refuses_invalid_session_before_dispatch() {
+    for session in [
+        json!("08"),
+        json!("+1"),
+        json!("18446744073709551616"),
+        json!(7),
+    ] {
+        let expected_status = StatusCode::UNPROCESSABLE_ENTITY;
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(AcceptingResolver));
+        let request = json!({"text": "replacement", "session": session}).to_string();
+        let (status, headers, problem) =
+            send_with_headers(state, "POST", MEMORY_SUPERSEDE_PATH, Some(&request)).await;
+        assert_eq!(status, expected_status, "{problem}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(problem["status"], expected_status.as_u16());
+        assert_eq!(problem["code"], "validation.failed");
+        assert_eq!(problem["instance"], "/v1/memories/{id}/supersede");
+        let request_id = headers["x-request-id"].to_str().expect("request ID");
+        assert_ne!(request_id, "");
+        assert_eq!(problem["trace_id"], request_id);
+        assert!(problem.get("errors").is_none());
+        assert_eq!(handle.opcodes(), Vec::<u16>::new());
+    }
+}
+
+#[tokio::test]
+async fn memories_supersede_refuses_conflicts_and_missing_subject() {
+    let body = r#"{"text":"replacement"}"#;
+    let subject = [("x-brain-subject", "end-user-42")];
+    let (status, problem, handle) =
+        delegated(Script::default(), MEMORY_SUPERSEDE_PATH, body, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "scope.subject_required");
+    assert!(handle.opcodes().is_empty());
+
+    for id in [String::new(), "é".repeat(65)] {
+        let invalid = json!({"text": "replacement", "client_request_id": id});
+        let (status, problem, handle) = delegated(
+            Script::default(),
+            MEMORY_SUPERSEDE_PATH,
+            &invalid.to_string(),
+            &subject,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], "request.invalid");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .expect("detail")
+                .starts_with("client_request_id:")
+        );
+        assert!(handle.opcodes().is_empty());
+    }
+
+    for (code, category, reason, expected_status, expected_code) in [
+        (
+            ErrorCodeWire::PermissionDenied,
+            ErrorCategoryWire::Authorization,
+            None,
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+        ),
+        (
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            None,
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+        ),
+        (
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            Some(MemoryLifecycleReason::AlreadySuperseded),
+            StatusCode::CONFLICT,
+            "memory.already_superseded",
+        ),
+        (
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            Some(MemoryLifecycleReason::Forgotten),
+            StatusCode::CONFLICT,
+            "memory.forgotten",
+        ),
+    ] {
+        let refusal = ErrorResponse {
+            code,
+            category,
+            message: "replacement refused".into(),
+            details: reason.map(|lifecycle_reason| ErrorDetails {
+                field: None,
+                expected: None,
+                actual: None,
+                lifecycle_reason: Some(lifecycle_reason),
+            }),
+            retry_after_ms: None,
+        };
+        let (status, problem, handle) = delegated(
+            Script::refusing(&refusal),
+            MEMORY_SUPERSEDE_PATH,
+            body,
+            &subject,
+        )
+        .await;
+        assert_eq!(status, expected_status, "{problem}");
+        assert_eq!(problem["code"], expected_code);
+        assert_eq!(problem["status"], expected_status.as_u16());
+        assert_eq!(problem["receipt"]["op"], "memory_supersede");
+        assert_eq!(handle.opcodes(), [Opcode::MemorySupersedeReq.as_u16()]);
+    }
+}
+
+async fn restore_http(
+    state: EdgeState,
+    id: u128,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/memories/{id}/restore"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = brain_edge::app::router(state)
+        .oneshot(request.body(Body::empty()).expect("build restore request"))
+        .await
+        .expect("router response");
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .expect("read body");
+    (
+        parts.status,
+        parts.headers,
+        serde_json::from_slice(&bytes).expect("JSON body"),
+    )
+}
+
+#[tokio::test]
+async fn memories_restore_projects_forget_deadline_and_outcomes() {
+    let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let id = LIFECYCLE_MEMORY_ID;
+    for (memory_id, hard, deadline) in
+        [(id, false, json!(123)), (id - (1 << 16), true, json!(null))]
+    {
+        let (status, body) = send(
+            state.clone(),
+            "DELETE",
+            "/v1/memories",
+            Some(&json!({"memory_id": memory_id.to_string(), "hard": hard}).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "memory_id": memory_id.to_string(),
+                "was_already_forgotten": false,
+                "edges_removed": 3,
+                "restore_until": deadline,
+            })
+        );
+    }
+
+    for (key, outcome) in [("caller-key", "restored"), ("repeat-key", "already_active")] {
+        let (status, headers, body) = restore_http(
+            state.clone(),
+            id,
+            &[("x-brain-subject", "end-user-42"), ("idempotency-key", key)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(
+            body,
+            json!({"memory_id": id.to_string(), "outcome": outcome})
+        );
+    }
+
+    let op = Opcode::RestoreReq;
+    assert_eq!(
+        handle.opcodes(),
+        [
+            Opcode::ForgetReq.as_u16(),
+            Opcode::ForgetReq.as_u16(),
+            op.as_u16(),
+            op.as_u16(),
+        ]
+    );
+    for frame in handle
+        .frames()
+        .iter()
+        .filter(|frame| frame.opcode == op.as_u16())
+    {
+        let request: RestoreRequest =
+            from_cbor_bytes(request_body(frame)).expect("restore request");
+        assert_eq!(request.memory_id, id);
+        let actor = request.act_as.expect("delegated identity");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, "support-bot");
+        assert_eq!(actor.subject, "end-user-42");
+    }
+    let options = captured_options(&handle, op);
+    for (option, key) in options.iter().zip(["caller-key", "repeat-key"]) {
+        assert_eq!(
+            option.idempotency_key,
+            Some(brain_db_sdk::idempotency::native_key(
+                "acme",
+                "support-bot",
+                key,
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn memories_restore_refuses_hard_expired_foreign_and_missing_subject() {
+    const INSTANCE: &str = "/v1/memories/{id}/restore";
+    let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let (status, headers, problem) = restore_http(state, 1 << 16, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(problem["code"], "scope.subject_required");
+    assert!(handle.opcodes().is_empty());
+
+    let mut missing_problem = None;
+    for (id, code, category, reason, expected_status, expected_code) in [
+        (
+            1 << 16,
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            Some(MemoryLifecycleReason::HardForgotten),
+            StatusCode::CONFLICT,
+            "memory.hard_forgotten",
+        ),
+        (
+            2 << 16,
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            Some(MemoryLifecycleReason::RestoreWindowClosed),
+            StatusCode::CONFLICT,
+            "memory.restore_window_closed",
+        ),
+        (
+            3 << 16,
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            None,
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+        ),
+        (
+            4 << 16,
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            None,
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+        ),
+        (
+            5 << 16,
+            ErrorCodeWire::PermissionDenied,
+            ErrorCategoryWire::Authorization,
+            None,
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+        ),
+    ] {
+        let refusal = ErrorResponse {
+            code,
+            category,
+            message: if expected_status == StatusCode::NOT_FOUND {
+                "memory not found".into()
+            } else {
+                "restore refused".into()
+            },
+            details: reason.map(|lifecycle_reason| ErrorDetails {
+                field: None,
+                expected: None,
+                actual: None,
+                lifecycle_reason: Some(lifecycle_reason),
+            }),
+            retry_after_ms: None,
+        };
+        let (addr, handle) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+        let (status, headers, mut problem) =
+            restore_http(state, id, &[("x-brain-subject", "end-user-42")]).await;
+        assert_eq!(status, expected_status, "{problem}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(problem["code"], expected_code);
+        assert_eq!(problem["status"], expected_status.as_u16());
+        assert_eq!(problem["instance"], INSTANCE);
+        assert_eq!(problem["receipt"]["op"], "restore");
+        assert_eq!(
+            problem["trace_id"],
+            headers["x-request-id"].to_str().expect("request ID")
+        );
+        assert_eq!(handle.opcodes(), [Opcode::RestoreReq.as_u16()]);
+        let request: RestoreRequest = sent(&handle, Opcode::RestoreReq);
+        assert_eq!(request.memory_id, id);
+        if status == StatusCode::NOT_FOUND {
+            let fields = problem.as_object_mut().expect("Problem object");
+            fields.remove("trace_id").expect("trace ID");
+            // The engine responds identically for the missing and foreign IDs.
+            if let Some(missing) = &missing_problem {
+                assert_eq!(&problem, missing);
+            } else {
+                missing_problem = Some(problem);
+            }
+        }
+    }
+}
+
+async fn reextract_http(
+    state: EdgeState,
+    id: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/memories/{id}/reextract"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = brain_edge::app::router(state)
+        .oneshot(
+            request
+                .body(Body::empty())
+                .expect("build reextract request"),
+        )
+        .await
+        .expect("router response");
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .expect("read body");
+    (
+        parts.status,
+        parts.headers,
+        serde_json::from_slice(&bytes).expect("JSON body"),
+    )
+}
+
+#[tokio::test]
+async fn memories_reextract_projects_outcomes_and_lsn() {
+    let id = LIFECYCLE_MEMORY_ID;
+    let op = Opcode::ReextractReq;
+    for (outcome, label, write_lsn, key) in [
+        (ReextractOutcome::Queued, "queued", u64::MAX - 1, "retry"),
+        (
+            ReextractOutcome::AlreadyExtracted,
+            "already_extracted",
+            42,
+            "repeat",
+        ),
+    ] {
+        let (addr, handle) = spawn_scripted_mock(Script {
+            reextract: Some(ReextractResponse {
+                memory_id: id,
+                outcome,
+                write_lsn,
+            }),
+            ..Script::default()
+        })
+        .await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+        let (status, headers, body) = reextract_http(
+            state,
+            &id.to_string(),
+            &[("x-brain-subject", "end-user-42"), ("idempotency-key", key)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(
+            body,
+            json!({
+                "memory_id": id.to_string(),
+                "outcome": label,
+                "write_lsn": write_lsn.to_string(),
+            })
+        );
+        assert_eq!(handle.opcodes(), [op.as_u16()]);
+        let request: ReextractRequest = sent(&handle, op);
+        assert_eq!(request.memory_id, id);
+        let actor = request.act_as.expect("delegated identity");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, "support-bot");
+        assert_eq!(actor.subject, "end-user-42");
+        assert_eq!(
+            captured_options(&handle, op)[0].idempotency_key,
+            Some(brain_db_sdk::idempotency::native_key(
+                "acme",
+                "support-bot",
+                key
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn memories_reextract_refuses_forgotten_foreign_and_missing_subject() {
+    const INSTANCE: &str = "/v1/memories/{id}/reextract";
+    let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+    let subject = [("x-brain-subject", "end-user-42")];
+    for (id, request_headers, code) in [
+        ("65536", &[][..], "scope.subject_required"),
+        ("bad-id", &subject[..], "request.malformed"),
+    ] {
+        let (status, headers, problem) = reextract_http(state.clone(), id, request_headers).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(problem["code"], code);
+        assert!(handle.opcodes().is_empty());
+    }
+
+    let mut missing_problem = None;
+    for (id, code, category, message, reason, expected_status, expected_code) in [
+        (
+            "65536",
+            ErrorCodeWire::TransactionConflict,
+            ErrorCategoryWire::Conflict,
+            "memory is forgotten",
+            Some(MemoryLifecycleReason::Forgotten),
+            StatusCode::CONFLICT,
+            "memory.forgotten",
+        ),
+        (
+            "196608",
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            "memory not found",
+            None,
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+        ),
+        (
+            "262144",
+            ErrorCodeWire::MemoryNotFound,
+            ErrorCategoryWire::NotFound,
+            "memory not found",
+            None,
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+        ),
+        (
+            "327680",
+            ErrorCodeWire::PermissionDenied,
+            ErrorCategoryWire::Authorization,
+            "encode grant required",
+            None,
+            StatusCode::FORBIDDEN,
+            "auth.forbidden",
+        ),
+    ] {
+        let refusal = ErrorResponse {
+            code,
+            category,
+            message: message.into(),
+            details: reason.map(|lifecycle_reason| ErrorDetails {
+                field: None,
+                expected: None,
+                actual: None,
+                lifecycle_reason: Some(lifecycle_reason),
+            }),
+            retry_after_ms: None,
+        };
+        let (addr, handle) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
+        let (status, headers, mut problem) = reextract_http(state, id, &subject).await;
+        assert_eq!(status, expected_status, "{problem}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(problem["code"], expected_code);
+        assert_eq!(problem["status"], expected_status.as_u16());
+        assert_eq!(problem["instance"], INSTANCE);
+        assert_eq!(problem["receipt"]["op"], "reextract");
+        assert_eq!(
+            problem["trace_id"],
+            headers["x-request-id"].to_str().expect("request ID")
+        );
+        assert_eq!(handle.opcodes(), [Opcode::ReextractReq.as_u16()]);
+        let request: ReextractRequest = sent(&handle, Opcode::ReextractReq);
+        assert_eq!(request.memory_id.to_string(), id);
+        if status == StatusCode::NOT_FOUND {
+            let fields = problem.as_object_mut().expect("Problem object");
+            fields.remove("trace_id").expect("trace ID");
+            if let Some(missing) = &missing_problem {
+                assert_eq!(&problem, missing);
+            } else {
+                missing_problem = Some(problem);
+            }
+        }
+    }
+}
+
 /// An entity create naming no end user is a tenant-owned entity: the edge
 /// requires no subject, forwards the delegated identity with an empty subject,
 /// and passes the aliases to Brain unchanged for Brain to bound and normalise.
@@ -2933,6 +5324,7 @@ async fn an_entity_create_alias_refusal_is_a_400_naming_aliases() {
                 field: Some("aliases".into()),
                 expected: None,
                 actual: None,
+                lifecycle_reason: None,
             }),
             ..invalid_argument(message)
         }),
@@ -4052,14 +6444,30 @@ async fn passthrough_encode_preserves_optional_speaker() {
 
 #[tokio::test]
 async fn passthrough_encode_keeps_every_field() {
-    let (status, mut body) = send(
-        mock_state().await,
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    let (status, headers, problem) = send_with_headers(
+        state.clone(),
         "POST",
         "/v1/memories",
-        Some(r#"{"text":"remember this","wait":"derived"}"#),
+        Some(r#"{"text":"remember this","session":7}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(headers["content-type"], "application/problem+json");
+    assert_eq!(problem["code"], "validation.failed");
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+
+    let (status, mut body) = send(
+        state,
+        "POST",
+        "/v1/memories",
+        Some(r#"{"text":"remember this","wait":"derived","session":"9007199254740993"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request: EncodeRequest = sent(&script, Opcode::EncodeReq);
+    assert_eq!(request.session_id, WIDE_SESSION_ID);
     body.as_object_mut()
         .unwrap()
         .remove("receipt")
@@ -4069,7 +6477,7 @@ async fn passthrough_encode_keeps_every_field() {
         json!({
             "memory_id": "12345", "was_deduplicated": false, "salience": 0.42,
             "kind": "semantic", "created_at_unix_nanos": 1_700_000_000, "auto_edges_added": 2,
-            "lsn": 1, "space_id": "11000000-0000-0000-0000-00000000002a", "session_id": 17,
+            "lsn": "1", "space_id": "11000000-0000-0000-0000-00000000002a", "session_id": "17",
             "edges_out_count": 2, "embedding_model_fp": "42424242424242424242424242424242",
             "pending_stages": ["extractor"], "has_active_schema": true,
             "trace": {
@@ -4125,9 +6533,12 @@ async fn passthrough_recall_keeps_every_field() {
         body["memories"][0],
         json!({
             "memory_id": "170", "text": "first hit", "speaker": "Ada", "similarity_score": 0.0,
-            "confidence": 0.8, "salience": 0.5, "kind": "semantic",
-            "space_id": null, "session_id": 0,
-            "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
+            "confidence": 0.8, "salience_now": 0.5, "kind": "semantic", "score": 4.25,
+            "lifecycle": {"state": "current"}, "pipeline": {"state": "settled"},
+            "counts": {"state": "unknown", "reason": "unavailable"}, "session_ordinal": null,
+            "matched_question": {"ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?"},
+            "space_id": null, "session_id": WIDE_SESSION_DECIMAL,
+            "created_at_unix_nanos": 1,
             "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
             "matched_statements": [
                 {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64},
@@ -4137,8 +6548,8 @@ async fn passthrough_recall_keeps_every_field() {
                 "memory_id": "170", "text": "first hit", "occurred_at_unix_nanos": null,
                 "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
             }],
-            "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
-            "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
+            "rerank_score": 4.25, "salience_initial": 0.5,
+            "lsn": "1", "flags": 0, "consolidated_at_unix_nanos": null,
             "occurred_at_unix_nanos": null, "edges_out_count": 0, "edges_in_count": 0
         })
     );
@@ -4210,9 +6621,7 @@ fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
     }
 }
 
-const SETTLEMENT_FIELDS: [(&str, u64); 11] = [
-    ("accepted_write_lsn", u64::MAX),
-    ("settled_through_lsn", 9_007_199_254_740_993),
+const SPACE_STATUS_COUNTS: [(&str, u64); 9] = [
     ("extraction_pending", 1),
     ("entity_resolution_pending", 2),
     ("statement_indexing_pending", 3),
@@ -4244,7 +6653,7 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
 }
 
 #[tokio::test]
-async fn settlement_status_http_uses_the_addressed_actor() {
+async fn space_status_keeps_null_failures() {
     let (addr, script) = spawn_scripted_mock(Script::default()).await;
     let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
     let (status, _) = send(state.clone(), "GET", "/v1/spaces/other/status", None).await;
@@ -4271,8 +6680,10 @@ async fn settlement_status_http_uses_the_addressed_actor() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("status JSON");
     assert_eq!(parts.status, StatusCode::OK, "{json}");
     assert_eq!(json["settled"], false);
-    for (field, expected) in SETTLEMENT_FIELDS {
-        assert_eq!(json[field], expected.to_string(), "{field}");
+    assert_eq!(json["accepted_write_lsn"], u64::MAX.to_string());
+    assert_eq!(json["settled_through_lsn"], JOURNAL_START.to_string());
+    for (field, expected) in SPACE_STATUS_COUNTS {
+        assert_eq!(json[field].as_u64(), Some(expected), "{field}");
     }
     for field in ["first_failure", "latest_failure"] {
         assert_eq!(json.get(field), Some(&serde_json::Value::Null), "{field}");
@@ -4294,6 +6705,113 @@ async fn settlement_status_http_uses_the_addressed_actor() {
     assert_eq!(actor.space, NAMED_KEY_SPACE);
     assert_eq!(actor.subject, "");
     assert_eq!(actor.grant, 0);
+}
+
+#[tokio::test]
+async fn space_status_names_failure_enums() {
+    use LifecycleFailureCause::{
+        InvalidData, PermanentProviderFailure, PublicationFailed, RetryExhausted,
+    };
+    use LifecycleStage::{
+        AutoEdges, Extraction, LexicalPublication, StatementIndexing, StatementVectors,
+    };
+
+    let (addr, _) = spawn_scripted_mock(Script {
+        space_status: Some(SpaceStatusResponse {
+            failed_writes: 2,
+            first_failure: Some(SpaceStatusFailure {
+                write_lsn: JOURNAL_START,
+                member: 1,
+                stage: LifecycleStage::EntityResolution,
+                cause: LifecycleFailureCause::PermanentProviderFailure,
+            }),
+            latest_failure: Some(SpaceStatusFailure {
+                write_lsn: u64::MAX,
+                member: 2,
+                stage: LifecycleStage::TemporalEdges,
+                cause: LifecycleFailureCause::RetryExhausted,
+            }),
+            ..settlement_snapshot()
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, body) = send(state, "GET", "/v1/spaces/notes/status", None).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["failed_writes"].as_u64(), Some(2), "failed_writes");
+    assert_eq!(
+        body["first_failure"],
+        json!({
+            "write_lsn": JOURNAL_START.to_string(),
+            "member": 1,
+            "stage": "entity_resolution",
+            "cause": "permanent_provider_failure",
+        })
+    );
+    assert_eq!(
+        body["latest_failure"],
+        json!({
+            "write_lsn": u64::MAX.to_string(),
+            "member": 2,
+            "stage": "temporal_edges",
+            "cause": "retry_exhausted",
+        })
+    );
+
+    for (stage, cause, stage_name, cause_name) in [
+        (
+            Extraction,
+            PermanentProviderFailure,
+            "extraction",
+            "permanent_provider_failure",
+        ),
+        (
+            StatementIndexing,
+            PublicationFailed,
+            "statement_indexing",
+            "publication_failed",
+        ),
+        (
+            LexicalPublication,
+            InvalidData,
+            "lexical_publication",
+            "invalid_data",
+        ),
+        (
+            StatementVectors,
+            RetryExhausted,
+            "statement_vectors",
+            "retry_exhausted",
+        ),
+        (AutoEdges, InvalidData, "auto_edges", "invalid_data"),
+    ] {
+        let failure = || SpaceStatusFailure {
+            write_lsn: JOURNAL_START,
+            member: 1,
+            stage,
+            cause,
+        };
+        let (addr, _) = spawn_scripted_mock(Script {
+            space_status: Some(SpaceStatusResponse {
+                failed_writes: 1,
+                first_failure: Some(failure()),
+                latest_failure: Some(failure()),
+                ..settlement_snapshot()
+            }),
+            ..Script::default()
+        })
+        .await;
+        let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+        let (status, body) = send(state, "GET", "/v1/spaces/notes/status", None).await;
+
+        assert_eq!(status, StatusCode::OK, "{stage_name}/{cause_name}: {body}");
+        for field in ["first_failure", "latest_failure"] {
+            assert_eq!(body[field]["stage"], stage_name, "{field}");
+            assert_eq!(body[field]["cause"], cause_name, "{field} for {stage_name}");
+        }
+    }
 }
 
 fn recall_denied() -> ErrorResponse {
@@ -4334,44 +6852,65 @@ async fn settlement_status_http_maps_missing_space_and_recall_refusal() {
     }
 }
 
-#[tokio::test]
-async fn settlement_subscribe_http_refuses_invalid_resume_header_before_opening() {
-    let (addr, script) = spawn_scripted_mock(Script::refusing(&recall_denied())).await;
+async fn assert_subscribe_problem(
+    uri: &str,
+    header: Option<&str>,
+    refusal: &ErrorResponse,
+    expected_opcodes: &[u16],
+    expected_status: StatusCode,
+    expected_code: &str,
+) {
+    use http_body_util::BodyExt as _;
+
+    let (addr, script) = spawn_scripted_mock(Script::refusing(refusal)).await;
     let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
-    let request = Request::builder()
-        .uri(format!("/v1/subscribe?from_cursor={CURSOR_GENERATION}:1"))
-        .header("last-event-id", "invalid cursor")
-        .body(Body::empty())
-        .expect("subscribe request");
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        brain_edge::app::router(state).oneshot(request),
-    )
-    .await
-    .expect("subscribe refusal deadline")
-    .expect("router response");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut request = Request::builder().uri(uri);
+    if let Some(value) = header {
+        request = request.header("last-event-id", value);
+    }
+    let response = brain_edge::app::router(state)
+        .oneshot(request.body(Body::empty()).expect("subscribe request"))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), expected_status);
     assert_eq!(
         response.headers()["content-type"],
         "application/problem+json"
     );
-    assert!(script.opcodes().is_empty(), "invalid cursor reached Brain");
-}
-
-#[tokio::test]
-async fn settlement_subscribe_http_maps_recall_refusal_before_opening() {
-    let (addr, script) = spawn_scripted_mock(Script::refusing(&recall_denied())).await;
-    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
-    let (status, headers, json) = send_with_headers(state, "GET", "/v1/subscribe", None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-    assert_eq!(headers["content-type"], "application/problem+json");
-    assert_eq!(json["engine_code"], "permission_denied");
-    assert_eq!(script.opcodes(), [Opcode::SubscribeReq.as_u16()]);
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .expect("request ID")
+        .to_owned();
+    assert_ne!(request_id, "");
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("problem body")
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("problem JSON");
+    assert_eq!(body["code"], expected_code);
+    assert_eq!(body["status"], expected_status.as_u16());
+    assert_eq!(body["trace_id"], request_id);
+    assert!(body.get("errors").is_none(), "{body}");
+    if !expected_opcodes.is_empty() {
+        assert_eq!(
+            body["engine_code"],
+            if expected_status == StatusCode::FORBIDDEN {
+                "permission_denied"
+            } else {
+                "invalid_argument"
+            }
+        );
+    }
+    assert_eq!(script.opcodes(), expected_opcodes);
 }
 
 const JOURNAL_GENERATION: [u8; 16] = [0x11; 16];
 const CURSOR_GENERATION: &str = "11111111-1111-1111-1111-111111111111";
 const JOURNAL_START: u64 = 9_007_199_254_740_993;
+const JOURNAL_MEMORY: u128 = u128::MAX;
+const JOURNAL_REPLACEMENT: u128 = JOURNAL_MEMORY - 1;
 
 fn journal_cursor(position: u64) -> brain_db_sdk::wire::types::SubscriptionCursor {
     brain_db_sdk::wire::types::SubscriptionCursor {
@@ -4380,11 +6919,100 @@ fn journal_cursor(position: u64) -> brain_db_sdk::wire::types::SubscriptionCurso
     }
 }
 
-async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: SettlementFeed) {
+fn settlement_journal_frames() -> [(
+    brain_db_sdk::wire::types::EventType,
+    brain_db_sdk::wire::types::SubscriptionJournalEvent,
+    u8,
+); 8] {
     use brain_db_sdk::wire::types::{
-        EventType, LaggedEvent, LifecycleEvent, LifecycleState, SubscriptionEvent,
-        SubscriptionJournalEvent, UnsubscribeRequest, UnsubscribeResponse,
+        EventType, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation,
+        LifecycleStage, LifecycleState, RestoredEvent, SubscriptionJournalEvent, SupersededEvent,
     };
+
+    let lifecycle = |position, state| {
+        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+            cursor: journal_cursor(position),
+            write_lsn: u64::MAX,
+            memory_id: Some(JOURNAL_MEMORY),
+            member: 2,
+            attempt: JOURNAL_START,
+            state,
+        })
+    };
+    let obligation = LifecycleObligation {
+        stage: LifecycleStage::Extraction,
+        item: JOURNAL_GENERATION,
+        token: JOURNAL_START,
+    };
+    [
+        (
+            EventType::Lifecycle,
+            lifecycle(JOURNAL_START + 1, LifecycleState::Accepted),
+            0,
+        ),
+        (
+            EventType::Superseded,
+            SubscriptionJournalEvent::Superseded(SupersededEvent {
+                cursor: journal_cursor(JOURNAL_START + 2),
+                memory_id: JOURNAL_MEMORY,
+                superseded_by: JOURNAL_REPLACEMENT,
+            }),
+            0,
+        ),
+        (
+            EventType::Restored,
+            SubscriptionJournalEvent::Restored(RestoredEvent {
+                cursor: journal_cursor(JOURNAL_START + 3),
+                memory_id: JOURNAL_MEMORY,
+            }),
+            0,
+        ),
+        (
+            EventType::Lifecycle,
+            lifecycle(JOURNAL_START + 4, LifecycleState::Skipped { obligation }),
+            0,
+        ),
+        (
+            EventType::Lifecycle,
+            lifecycle(
+                JOURNAL_START + 5,
+                LifecycleState::Completed {
+                    obligation,
+                    count: 3,
+                },
+            ),
+            0,
+        ),
+        (
+            EventType::Lifecycle,
+            lifecycle(
+                JOURNAL_START + 6,
+                LifecycleState::Failed {
+                    stage: LifecycleStage::Extraction,
+                    cause: LifecycleFailureCause::InvalidData,
+                },
+            ),
+            0,
+        ),
+        (
+            EventType::Lagged,
+            SubscriptionJournalEvent::Lagged(LaggedEvent {
+                cursor: journal_cursor(JOURNAL_START + 8),
+                first_missed: JOURNAL_START + 7,
+                last_missed: JOURNAL_START + 8,
+            }),
+            0,
+        ),
+        (
+            EventType::Lifecycle,
+            lifecycle(JOURNAL_START + 9, LifecycleState::Settled),
+            FLAG_EOS,
+        ),
+    ]
+}
+
+async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: SettlementFeed) {
+    use brain_db_sdk::wire::types::{SubscriptionEvent, UnsubscribeRequest, UnsubscribeResponse};
 
     if request.opcode == Opcode::UnsubscribeReq.as_u16() {
         let unsubscribe: UnsubscribeRequest =
@@ -4420,39 +7048,10 @@ async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: S
         return;
     }
 
-    let lifecycle = |position, state| {
-        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
-            cursor: journal_cursor(position),
-            write_lsn: u64::MAX,
-            member: 2,
-            attempt: JOURNAL_START,
-            state,
-        })
-    };
-    for (event_type, journal, flags) in [
-        (
-            EventType::Lifecycle,
-            lifecycle(JOURNAL_START + 1, LifecycleState::Accepted),
-            0,
-        ),
-        (
-            EventType::Lagged,
-            SubscriptionJournalEvent::Lagged(LaggedEvent {
-                cursor: journal_cursor(JOURNAL_START + 3),
-                first_missed: JOURNAL_START + 2,
-                last_missed: JOURNAL_START + 3,
-            }),
-            0,
-        ),
-        (
-            EventType::Lifecycle,
-            lifecycle(JOURNAL_START + 4, LifecycleState::Settled),
-            FLAG_EOS,
-        ),
-    ] {
+    for (event_type, journal, flags) in settlement_journal_frames() {
         let event = SubscriptionEvent {
             event_type,
-            memory_id: 0,
+            memory_id: None,
             session_id: 0,
             text: String::new(),
             kind: MemoryKindWire::Episodic,
@@ -4528,6 +7127,7 @@ async fn open_settlement_feed(feed: SettlementFeed) -> (Body, Script) {
         from_cbor_bytes(request_body(&frames[0])).expect("native subscribe request");
     assert_eq!(subscribe.from_cursor, Some(journal_cursor(JOURNAL_START)));
     assert_eq!(subscribe.max_inflight, 1);
+    assert!(!subscribe.include_history);
     assert_eq!(
         subscribe.filter.spaces,
         Some(vec![brain_db_sdk::derive_space_id("acme", NAMED_KEY_SPACE)])
@@ -4556,42 +7156,87 @@ fn assert_managed_unsubscribe(script: &Script) {
 }
 
 #[tokio::test]
-async fn settlement_subscribe_http_projects_finite_lifecycle_lag_and_close() {
+async fn memories_subscribe_projects_and_resumes_lifecycle_events() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut body, script) = open_settlement_feed(SettlementFeed::Finite).await;
         let (name, id, data) = next_settlement_sse(&mut body)
             .await
             .expect("opening receipt");
-        assert_eq!(name, "receipt");
-        assert_eq!(id, None);
+        assert_eq!((name.as_str(), id), ("receipt", None));
         assert_eq!(data["receipt"]["op"], "subscribe");
 
+        let lifecycle = |position: u64, state: serde_json::Value| {
+            json!({
+                "memory_id": JOURNAL_MEMORY.to_string(),
+                "position": position.to_string(),
+                "write_lsn": u64::MAX.to_string(),
+                "member": 2,
+                "attempt": JOURNAL_START.to_string(),
+                "state": state
+            })
+        };
+        let obligation = json!({
+            "stage": "extraction",
+            "item": CURSOR_GENERATION,
+            "token": JOURNAL_START.to_string()
+        });
         for (position, name, data) in [
             (
                 JOURNAL_START + 1,
                 "lifecycle",
+                lifecycle(JOURNAL_START + 1, json!({"state": "accepted"})),
+            ),
+            (
+                JOURNAL_START + 2,
+                "superseded",
                 json!({
-                    "position": (JOURNAL_START + 1).to_string(),
-                    "write_lsn": u64::MAX.to_string(), "member": 2,
-                    "attempt": JOURNAL_START.to_string(), "state": {"state": "accepted"}
+                    "memory_id": JOURNAL_MEMORY.to_string(),
+                    "superseded_by": JOURNAL_REPLACEMENT.to_string()
                 }),
             ),
             (
                 JOURNAL_START + 3,
-                "lagged",
-                json!({
-                    "first_missed": (JOURNAL_START + 2).to_string(),
-                    "last_missed": (JOURNAL_START + 3).to_string()
-                }),
+                "restored",
+                json!({"memory_id": JOURNAL_MEMORY.to_string()}),
             ),
             (
                 JOURNAL_START + 4,
                 "lifecycle",
+                lifecycle(
+                    JOURNAL_START + 4,
+                    json!({"state": "skipped", "obligation": obligation}),
+                ),
+            ),
+            (
+                JOURNAL_START + 5,
+                "lifecycle",
+                lifecycle(
+                    JOURNAL_START + 5,
+                    json!({"state": "completed", "obligation": obligation, "count": 3}),
+                ),
+            ),
+            (
+                JOURNAL_START + 6,
+                "lifecycle",
+                lifecycle(
+                    JOURNAL_START + 6,
+                    json!({
+                        "state": "failed", "stage": "extraction", "cause": "invalid_data"
+                    }),
+                ),
+            ),
+            (
+                JOURNAL_START + 8,
+                "lagged",
                 json!({
-                    "position": (JOURNAL_START + 4).to_string(),
-                    "write_lsn": u64::MAX.to_string(), "member": 2,
-                    "attempt": JOURNAL_START.to_string(), "state": {"state": "settled"}
+                    "first_missed": (JOURNAL_START + 7).to_string(),
+                    "last_missed": (JOURNAL_START + 8).to_string()
                 }),
+            ),
+            (
+                JOURNAL_START + 9,
+                "lifecycle",
+                lifecycle(JOURNAL_START + 9, json!({"state": "settled"})),
             ),
         ] {
             let id = format!("{CURSOR_GENERATION}:{position}");
@@ -4600,15 +7245,13 @@ async fn settlement_subscribe_http_projects_finite_lifecycle_lag_and_close() {
                 Some((name.into(), Some(id), data))
             );
         }
-        let (name, id, data) = next_settlement_sse(&mut body).await.expect("close frame");
-        assert_eq!(name, "closed");
-        assert_eq!(id, None);
+        let expected_close = json!({
+            "final_cursor": format!("{CURSOR_GENERATION}:{}", JOURNAL_START + 9),
+            "reason": "ended"
+        });
         assert_eq!(
-            data,
-            json!({
-                "final_cursor": format!("{CURSOR_GENERATION}:{}", JOURNAL_START + 4),
-                "reason": "ended"
-            })
+            next_settlement_sse(&mut body).await,
+            Some(("closed".into(), None, expected_close))
         );
         assert_eq!(next_settlement_sse(&mut body).await, None);
         assert_managed_unsubscribe(&script);
@@ -4618,8 +7261,36 @@ async fn settlement_subscribe_http_projects_finite_lifecycle_lag_and_close() {
 }
 
 #[tokio::test]
-async fn settlement_subscribe_http_disconnect_cleans_up_idle_feed() {
+async fn memories_subscribe_refuses_bad_cursor_and_releases_stream() {
     tokio::time::timeout(Duration::from_secs(5), async {
+        let denied = recall_denied();
+        for (uri, header) in [
+            (format!("/v1/subscribe?from_cursor={CURSOR_GENERATION}:1"), Some("invalid cursor")),
+            ("/v1/subscribe?from_cursor=invalid".into(), None),
+        ] {
+            assert_subscribe_problem(
+                &uri, header, &denied, &[], StatusCode::BAD_REQUEST, "request.invalid",
+            ).await;
+        }
+
+        let foreign_cursor = invalid_argument(
+            "subscribe: cursor must belong to the current generation and be at or below the journal tail",
+        );
+        let foreign = "22222222-2222-2222-2222-222222222222:1";
+        let subscribe = [Opcode::SubscribeReq.as_u16()];
+        for (uri, header) in [
+            (format!("/v1/subscribe?from_cursor={foreign}"), None),
+            (format!("/v1/subscribe?from_cursor={CURSOR_GENERATION}:1"), Some(foreign)),
+        ] {
+            assert_subscribe_problem(
+                &uri, header, &foreign_cursor, &subscribe, StatusCode::BAD_REQUEST, "request.invalid",
+            ).await;
+        }
+
+        assert_subscribe_problem(
+            "/v1/subscribe", None, &denied, &subscribe, StatusCode::FORBIDDEN, "auth.forbidden",
+        ).await;
+
         let (mut body, script) = open_settlement_feed(SettlementFeed::Idle).await;
         assert_eq!(
             next_settlement_sse(&mut body).await.expect("receipt").0,
@@ -4633,7 +7304,7 @@ async fn settlement_subscribe_http_disconnect_cleans_up_idle_feed() {
         assert_managed_unsubscribe(&script);
     })
     .await
-    .expect("idle disconnect cleanup deadline");
+    .expect("subscription refusal and disconnect deadline");
 }
 
 #[tokio::test]
