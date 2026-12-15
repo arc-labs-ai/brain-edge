@@ -254,11 +254,40 @@ write-only: nothing here returns the key itself.
 
 | Method   | Path                          | Body / query                        | Returns |
 | -------- | ----------------------------- | ----------------------------------- | ------- |
-| `PUT` | `/v1/llm-credential` | `{ provider, api_key, model? }` | `{ provider, model, base_url, fingerprint, created_at }` — `created_at` is Unix seconds |
-| `GET` | `/v1/llm-credential` | — | `{ provider, model, fingerprint, created_at_unix_secs }` — or `404` when the namespace has none |
+| `PUT` | `/v1/llm-credential` | `{ provider, api_key?, model?, base_url? }` | `{ provider, model, base_url, fingerprint, created_at_unix_nanos }` |
+| `GET` | `/v1/llm-credential` | — | `{ provider, model, base_url, base_url_allowed, fingerprint, created_at_unix_nanos }` or `404` |
 | `GET` | `/v1/llm-credential/defaults` | — | `{ openai, anthropic }` — resolved deployment model names, available before registering a provider key |
 | `DELETE` | `/v1/llm-credential` | — | `{ deleted }` |
-| `POST` | `/v1/llm-credential/verify` | — | `{ status, valid, reason, provider }` — checks the key already stored |
+| `POST` | `/v1/llm-credential/verify` | — | `{ status, provider, valid?, reason? }` — checks the key already stored |
+
+With a new key, omit `base_url` or send `null` for the official endpoint
+(`https://api.openai.com/v1` or `https://api.anthropic.com/v1`). Supply the
+full API prefix for a compatible endpoint, for example
+`https://proxy.example.com/inference/v1`. Brain appends
+`/chat/completions` or `/messages`. The shared
+[provider URL policy](src/provider/base_url.rs) implements decisions-v2 §§1–2,
+6–7 and lists the exact destination classes and canonicalization. The
+startup flag `BRAIN_LLM_ALLOW_LOCAL_BASE_URL=true` enables the development mode.
+The hosted gateway uses the same policy and validates resolved addresses
+before opening a provider connection.
+
+First-time registration or any change of provider or canonical API prefix
+requires an explicit key. Omitting the key uses the installed prefix when
+checking an existing credential. A request matching the current provider,
+prefix and model can confirm the current registration without a key. The
+current native protocol requires a key to write a different model. GET reports
+`base_url_allowed: false` for a stored endpoint that the current URL policy
+refuses. It removes userinfo, query and fragment from the display of legacy URLs.
+
+URL refusals return RFC 9457 HTTP 422 problems with a
+`llm_credential.base_url_*` code and a matching `errors[]` entry. The field
+is `base_url` for policy refusals and `api_key` for `base_url_key_required`.
+The response includes the request ID. The code list is defined by
+[`BaseUrlError`](src/provider/base_url.rs).
+
+Saved verification returns `ok`, `unauthorized`, `not_found` for an
+unavailable model, or `unreachable`. It returns HTTP 404 when the namespace
+has no stored credential. A successful response can include Brain's receipt.
 
 Omitting `model` or sending `null` selects the configured default for the
 provider. The built-ins are `gpt-6.2-sol` for OpenAI and `claude-haiku-4-5` for
@@ -286,6 +315,7 @@ the provider-backed write stages are mandatory rather than optional enrichment.
 | `BRAIN_EDGE_MAX_CREDENTIALS`    | `256`            | Cap on distinct cached credential pools (LRU-evicted) |
 | `BRAIN_EDGE_OPENAI_DEFAULT_MODEL` | `gpt-6.2-sol` | Model for OpenAI registration when `model` is omitted |
 | `BRAIN_EDGE_ANTHROPIC_DEFAULT_MODEL` | `claude-haiku-4-5` | Model for Anthropic registration when `model` is omitted |
+| `BRAIN_LLM_ALLOW_LOCAL_BASE_URL` | `false` | Enables HTTP and local/private provider destinations for development |
 | `BRAIN_EDGE_IDLE_TTL_SECS`      | `900`            | Idle credential pools are swept after this many seconds |
 | `BRAIN_EDGE_REQUEST_TIMEOUT_SECS` | `30`           | Per-request timeout; a stalled request returns `408` |
 | `BRAIN_EDGE_MAX_BODY_BYTES`     | `1048576`        | Max request body size (1 MiB); larger returns `413` |

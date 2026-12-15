@@ -1,5 +1,9 @@
 //! Provider names and the base URLs registered with Brain.
 
+mod base_url;
+
+pub use base_url::{BaseUrl, BaseUrlError, BaseUrlPolicy};
+
 /// Where each provider lives, up to and including the version segment that
 /// every request path is appended to.
 const OPENAI_BASE: &str = "https://api.openai.com/v1";

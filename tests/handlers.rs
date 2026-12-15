@@ -608,6 +608,8 @@ struct Script {
     /// SPACE_CREATE creates it, every later one is an idempotent replay.
     provisioned: Arc<AtomicBool>,
     subscription: Option<SettlementFeed>,
+    credential: Option<brain_db_sdk::wire::types::LlmCredentialView>,
+    verification: Option<brain_db_sdk::wire::types::VerifyOutcome>,
 }
 
 #[derive(Clone, Copy)]
@@ -664,6 +666,32 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
             f.opcode == Opcode::SubscribeReq.as_u16() || f.opcode == Opcode::UnsubscribeReq.as_u16()
         }) {
             reply_to_settlement_feed(&mut sock, &f, feed).await;
+        } else if f.opcode == Opcode::LlmCredentialGetReq.as_u16() {
+            send_frame(
+                &mut sock,
+                Opcode::LlmCredentialGetResp,
+                f.stream_id,
+                &brain_db_sdk::wire::types::LlmCredentialGetResponse {
+                    credential: script.credential.clone(),
+                },
+            )
+            .await;
+        } else if let Some(outcome) = script
+            .verification
+            .filter(|_| f.opcode == Opcode::LlmCredentialVerifyReq.as_u16())
+        {
+            send_frame(
+                &mut sock,
+                Opcode::LlmCredentialVerifyResp,
+                f.stream_id,
+                &brain_db_sdk::wire::types::LlmCredentialVerifyResponse {
+                    outcome,
+                    provider: Some("openai".into()),
+                    model: Some("test-model".into()),
+                    detail: Some("upstream fixture detail".into()),
+                },
+            )
+            .await;
         } else if f.opcode == Opcode::SpaceStatusReq.as_u16() {
             let payload = answered_payload(
                 f.opcode,
@@ -2205,6 +2233,7 @@ fn config(brain_addr: std::net::SocketAddr) -> EdgeConfig {
         wire_rate_capacity: 0,
         wire_rate_refill_per_sec: 0,
         provider_default_models: brain_edge::config::ProviderDefaultModels::default(),
+        provider_base_url_policy: brain_edge::provider::BaseUrlPolicy::Hosted,
         // The mock Brain speaks the plain wire protocol.
         brain_tls: None,
     }
@@ -4641,6 +4670,151 @@ async fn assert_credential_registered(
             "created_at_unix_nanos": 7_999_999_999_u64,
         })
     );
+}
+
+fn stored_credential(base_url: &str) -> Script {
+    Script {
+        credential: Some(brain_db_sdk::wire::types::LlmCredentialView {
+            kind: "openai".into(),
+            provider: "openai".into(),
+            base_url: base_url.into(),
+            model: "test-model".into(),
+            fingerprint: "…test".into(),
+            created_at_unix_nanos: 7,
+            inherited: false,
+        }),
+        ..Script::default()
+    }
+}
+
+#[tokio::test]
+async fn put_credential_canonical_url_reaches_brain() {
+    assert_credential_registered(
+        r#"{"provider":"openai","api_key":"fixture-key","model":"test-model","base_url":"HTTPS://BÜCHER.example:443/inference/v1///"}"#,
+        brain_edge::config::ProviderDefaultModels::default(),
+        "openai",
+        "test-model",
+        "https://xn--bcher-kva.example/inference/v1",
+    ).await;
+}
+
+#[tokio::test]
+async fn put_credential_base_url_refusals_are_typed_and_precede_native_put() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    for (base_url, suffix) in [
+        (" ", "invalid"),
+        ("http://proxy.example/v1", "scheme"),
+        ("https://fixture-userinfo@proxy.example/v1", "userinfo"),
+        ("https://proxy.example/v1#x", "fragment"),
+        ("https://proxy.example/v1?x", "query"),
+        ("https://api.anthropic.com/", "path"),
+        ("https://127.0.0.1/v1", "loopback"),
+        ("https://[fc00::1]/v1", "private"),
+        ("https://[fe80::1]/v1", "link_local"),
+        ("https://100.64.0.1/v1", "cgnat"),
+        ("https://239.0.0.1/v1", "multicast"),
+        ("https://[::]/v1", "unspecified"),
+        ("https://[fd00:ec2::254]/v1", "metadata"),
+    ] {
+        let input = json!({"provider":"openai","api_key":"fixture-key","base_url":base_url});
+        let (status, headers, body) =
+            put_credential(mock_state_for(addr), &input.to_string()).await;
+        let code = format!("llm_credential.base_url_{suffix}");
+        assert_credential_put_problem(
+            status,
+            &headers,
+            &body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &code,
+        );
+        assert_eq!(body["errors"][0]["field"], "base_url");
+        assert_eq!(body["errors"][0]["code"], code);
+        assert!(!body.to_string().contains("fixture-userinfo"));
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn put_credential_url_change_requires_key_reentry() {
+    let (addr, script) = spawn_scripted_mock(stored_credential("https://proxy.example/v1")).await;
+    let state = mock_state_for(addr);
+    let (status, headers, body) = put_credential(
+        state.clone(),
+        r#"{"provider":"openai","base_url":"https://other.example/v1","api_key":null}"#,
+    )
+    .await;
+    assert_credential_put_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "llm_credential.base_url_key_required",
+    );
+    assert_eq!(body["errors"][0]["field"], "api_key");
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialGetReq.as_u16()]);
+    let (status, _, body) = put_credential(
+        state,
+        r#"{"provider":"openai","base_url":"HTTPS://proxy.example:443/v1/"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["base_url"], "https://proxy.example/v1");
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialGetReq.as_u16(); 2]);
+}
+
+#[tokio::test]
+async fn get_credential_projects_current_policy_and_redacts_legacy_url() {
+    for (stored, exposed, allowed) in [
+        (
+            "HTTPS://BÜCHER.example:443/v1/",
+            "https://xn--bcher-kva.example/v1",
+            true,
+        ),
+        (
+            "https://user:legacy-secret@proxy.example/v1?token=legacy-secret#legacy-secret",
+            "https://proxy.example/v1",
+            false,
+        ),
+    ] {
+        let (addr, _) = spawn_scripted_mock(stored_credential(stored)).await;
+        let (status, body) = send(mock_state_for(addr), "GET", "/v1/llm-credential", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["base_url"], exposed);
+        assert_eq!(body["base_url_allowed"], allowed);
+        assert!(body.get("api_key").is_none());
+        assert!(!body.to_string().contains("legacy-secret"));
+    }
+}
+
+#[tokio::test]
+async fn verify_credential_projects_native_outcomes() {
+    use brain_db_sdk::wire::types::VerifyOutcome;
+    for (outcome, expected, valid) in [
+        (VerifyOutcome::Ok, "ok", Some(true)),
+        (VerifyOutcome::Unauthorized, "unauthorized", Some(false)),
+        (VerifyOutcome::ModelUnavailable, "not_found", Some(false)),
+        (VerifyOutcome::Unreachable, "unreachable", None),
+    ] {
+        let (addr, _) = spawn_scripted_mock(Script {
+            verification: Some(outcome),
+            ..Script::default()
+        })
+        .await;
+        let (status, body) = send(
+            mock_state_for(addr),
+            "POST",
+            "/v1/llm-credential/verify",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], expected);
+        assert_eq!(
+            body.get("valid").and_then(serde_json::Value::as_bool),
+            valid
+        );
+        assert!(!body.to_string().contains("upstream fixture detail"));
+    }
 }
 
 #[tokio::test]

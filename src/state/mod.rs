@@ -10,6 +10,7 @@ use crate::config::{EdgeConfig, ProviderDefaultModels};
 use crate::error::ApiError;
 use crate::pool::{BrainPool, BrainPoolConfig};
 use crate::port::{BearerResolver, CredentialResolver, ResolvedCredential};
+use crate::provider::BaseUrlPolicy;
 
 /// Cheap-to-clone application state.
 #[derive(Clone)]
@@ -31,6 +32,7 @@ struct Inner {
     pool: BrainPool,
     resolver: Arc<dyn CredentialResolver>,
     provider_default_models: ProviderDefaultModels,
+    provider_base_url_policy: BaseUrlPolicy,
 }
 
 impl EdgeState {
@@ -55,6 +57,7 @@ impl EdgeState {
                 pool,
                 resolver,
                 provider_default_models: config.provider_default_models,
+                provider_base_url_policy: config.provider_base_url_policy,
             }),
         }
     }
@@ -63,6 +66,12 @@ impl EdgeState {
     #[must_use]
     pub fn provider_default_models(&self) -> &ProviderDefaultModels {
         &self.inner.provider_default_models
+    }
+
+    /// Deployment policy for provider API destinations.
+    #[must_use]
+    pub fn provider_base_url_policy(&self) -> BaseUrlPolicy {
+        self.inner.provider_base_url_policy
     }
 
     /// Resolve a request to a Brain credential via the injected resolver.

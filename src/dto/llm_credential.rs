@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use brain_db_sdk::wire::types::{LlmCredentialPutResponse, LlmCredentialView, VerifyOutcome};
 
 use crate::config::ProviderDefaultModels;
-use crate::provider::Upstream;
+use crate::provider::{BaseUrl, BaseUrlError, BaseUrlPolicy, Upstream};
 
 /// The providers a tenant may register a key for.
 ///
@@ -38,8 +38,10 @@ pub struct PutLlmCredentialRequest {
     pub provider: String,
     /// Model override. Omission or null selects the configured provider model.
     pub model: Option<String>,
-    /// The provider key. Sealed immediately and never stored or returned.
-    pub api_key: String,
+    /// Provider API prefix. A new key with no URL uses the official endpoint.
+    pub base_url: Option<String>,
+    /// A replacement provider key. Omit it to retain the installed key.
+    pub api_key: Option<String>,
 }
 
 impl fmt::Debug for PutLlmCredentialRequest {
@@ -47,6 +49,7 @@ impl fmt::Debug for PutLlmCredentialRequest {
         f.debug_struct("PutLlmCredentialRequest")
             .field("provider", &self.provider)
             .field("model", &self.model)
+            .field("base_url", &self.base_url.as_ref().map(|_| "[redacted]"))
             .field("api_key", &"[redacted]")
             .finish()
     }
@@ -72,6 +75,20 @@ impl PutLlmCredentialRequest {
         let provider = self.provider.trim().to_ascii_lowercase();
         crate::provider::Upstream::from_name(&provider).ok_or(UnsupportedProvider)
     }
+
+    /// Resolve the effective endpoint for a newly supplied key.
+    pub fn registration_base_url(
+        &self,
+        upstream: Upstream,
+        policy: BaseUrlPolicy,
+    ) -> Result<BaseUrl, BaseUrlError> {
+        policy.parse(self.base_url.as_deref().unwrap_or_else(|| upstream.base()))
+    }
+
+    /// Return a supplied key if the field contains one.
+    pub fn supplied_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|key| !key.trim().is_empty())
+    }
 }
 
 /// Resolved model names used when registration supplies no override.
@@ -95,15 +112,10 @@ impl From<&ProviderDefaultModels> for LlmProviderDefaultsDto {
 pub struct LlmCredentialDto {
     pub provider: String,
     pub model: String,
-    /// The endpoint this key is sent to, as registered. Carries the version
-    /// segment, because a provider client appends the bare request path —
-    /// `/chat/completions` for OpenAI, `/messages` for Anthropic.
-    ///
-    /// Reported because a credential names its host and this surface does
-    /// not let a caller choose one: registration uses the provider's public
-    /// endpoint, which is also the one the key was probed against. Reading it
-    /// back is how a caller confirms which host a write will bill.
+    /// Effective provider API prefix.
     pub base_url: String,
+    /// Policy refusal for a legacy endpoint that needs replacement.
+    pub base_url_allowed: bool,
     /// Display-safe tail (e.g. `…4f2a`) so an operator can tell which key is
     /// installed. Not reversible into the key.
     pub fingerprint: String,
@@ -132,16 +144,36 @@ impl From<LlmCredentialPutResponse> for PutLlmCredentialDto {
     }
 }
 
-impl From<LlmCredentialView> for LlmCredentialDto {
-    fn from(r: LlmCredentialView) -> Self {
+impl LlmCredentialDto {
+    /// Project a stored credential, omitting sensitive URL components from legacy rows.
+    pub fn from_view(r: LlmCredentialView, policy: BaseUrlPolicy) -> Self {
+        let (base_url, base_url_allowed) = match policy.parse(&r.base_url) {
+            Ok(url) => (url.into_string(), true),
+            Err(_) => (display_legacy_url(&r.base_url), false),
+        };
         Self {
             provider: r.provider,
             model: r.model,
-            base_url: r.base_url,
+            base_url,
+            base_url_allowed,
             fingerprint: r.fingerprint,
             created_at_unix_nanos: r.created_at_unix_nanos,
         }
     }
+}
+
+fn display_legacy_url(input: &str) -> String {
+    let Ok(mut url) = url::Url::parse(input) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str().trim_end_matches('/').to_owned()
 }
 
 /// `GET /llm/ns/{namespace}/resolve` response — what Brain needs to route.
@@ -171,7 +203,8 @@ mod tests {
         PutLlmCredentialRequest {
             provider: provider.into(),
             model: Some(model.into()),
-            api_key: key.into(),
+            api_key: Some(key.into()),
+            base_url: None,
         }
     }
 
@@ -217,7 +250,7 @@ mod tests {
             let request = req("openai", model, key);
             assert_eq!(request.validate().unwrap().provider(), "openai");
             assert_eq!(request.model.as_deref(), Some(model));
-            assert!(request.api_key == key, "provider key was changed");
+            assert_eq!(request.api_key.as_deref(), Some(key));
         }
     }
 
@@ -248,7 +281,8 @@ mod tests {
         let dto = LlmCredentialDto {
             provider: "openai".into(),
             model: "gpt-4o-mini".into(),
-            base_url: "https://api.openai.com".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            base_url_allowed: true,
             fingerprint: "…4f2a".into(),
             created_at_unix_nanos: 7_000_000_000,
         };
@@ -262,81 +296,76 @@ mod tests {
     }
 }
 
-/// `POST /v1/llm-credential/verify` response — what the provider said
-/// about a key.
-///
-/// Three outcomes, not two. "The provider says this key is bad" and "I could
-/// not reach the provider" demand opposite responses, and collapsing them
-/// would either accept dead keys during an outage or refuse good ones during
-/// someone else's incident.
+/// The result of an outbound provider check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmCredentialVerifyOutcome {
+    Ok,
+    Unauthorized,
+    NotFound,
+    Unreachable,
+    RefusedByPolicy,
+    TlsError,
+    Timeout,
+    RateLimited,
+}
+
+/// Provider check response.
 #[derive(Debug, Serialize)]
 pub struct LlmCredentialCheckDto {
-    /// `valid` | `rejected` | `unreachable`.
-    pub status: &'static str,
-    /// Whether the key is usable. `false` for `rejected`; for `unreachable`
-    /// this is `null`, because nothing was learned about the key.
+    pub status: LlmCredentialVerifyOutcome,
+    /// Whether the requested check definitively succeeded or failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid: Option<bool>,
-    /// What went wrong, when something did.
+    /// Safe public detail when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The provider that was probed.
     pub provider: String,
 }
 
 impl LlmCredentialCheckDto {
-    /// Project Brain's verification outcome.
-    ///
-    /// Brain resolves the credential through the same path derivation uses, so
-    /// this says more than a probe from here could: a pass means the stages
-    /// will actually work, where an independent probe can pass while
-    /// derivation still fails.
-    #[must_use]
-    pub fn from_verify(
-        outcome: VerifyOutcome,
-        provider: Option<String>,
-        detail: Option<String>,
+    /// Construct a check result with derived validity.
+    pub fn new(
+        status: LlmCredentialVerifyOutcome,
+        provider: String,
+        reason: Option<String>,
     ) -> Self {
-        let provider = provider.unwrap_or_default();
-        match outcome {
-            VerifyOutcome::Ok => Self {
-                status: "valid",
-                valid: Some(true),
-                reason: None,
-                provider,
-            },
-            VerifyOutcome::Unauthorized => Self {
-                status: "rejected",
-                valid: Some(false),
-                reason: detail,
-                provider,
-            },
-            // The key authenticated and the model did not answer. `valid` is
-            // false because this endpoint answers "will derivation work",
-            // not "is the secret well-formed" — a green tick beside writes
-            // that fail is the thing this surface exists to prevent. The
-            // status keeps the distinction a reader needs.
-            VerifyOutcome::ModelUnavailable => Self {
-                status: "model_unavailable",
-                valid: Some(false),
-                reason: detail,
-                provider,
-            },
-            // `valid` stays absent for both: neither learned anything about
-            // the key itself, and `false` would read as "the provider
-            // rejected it".
-            VerifyOutcome::Unreachable => Self {
-                status: "unreachable",
-                valid: None,
-                reason: detail,
-                provider,
-            },
-            VerifyOutcome::NoCredential => Self {
-                status: "missing",
-                valid: None,
-                reason: detail,
-                provider,
-            },
+        use LlmCredentialVerifyOutcome as Outcome;
+        let valid = match status {
+            Outcome::Ok => Some(true),
+            Outcome::Unauthorized | Outcome::NotFound => Some(false),
+            _ => None,
+        };
+        Self {
+            status,
+            valid,
+            reason,
+            provider,
         }
+    }
+
+    /// Project the result of Brain's saved-model check.
+    #[must_use]
+    pub fn from_verify(outcome: VerifyOutcome, provider: Option<String>) -> Self {
+        use LlmCredentialVerifyOutcome as Outcome;
+        let (status, reason) = match outcome {
+            VerifyOutcome::Ok => (Outcome::Ok, None),
+            VerifyOutcome::Unauthorized => (
+                Outcome::Unauthorized,
+                Some("the provider rejected the stored key"),
+            ),
+            VerifyOutcome::ModelUnavailable => {
+                (Outcome::NotFound, Some("the stored model is unavailable"))
+            }
+            VerifyOutcome::Unreachable | VerifyOutcome::NoCredential => (
+                Outcome::Unreachable,
+                Some("the stored provider could not be reached"),
+            ),
+        };
+        Self::new(
+            status,
+            provider.unwrap_or_default(),
+            reason.map(str::to_owned),
+        )
     }
 }

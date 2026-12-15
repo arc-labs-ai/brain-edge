@@ -732,6 +732,31 @@ impl ApiError {
         problem
     }
 
+    /// Refuse a provider endpoint under the deployment URL policy.
+    pub fn credential_base_url(error: crate::provider::BaseUrlError) -> Self {
+        Self::credential_url_problem(error.code(), "base_url", error.detail())
+    }
+
+    /// A changed provider or URL requires an explicitly supplied key.
+    pub fn credential_base_url_key_required() -> Self {
+        Self::credential_url_problem(
+            "llm_credential.base_url_key_required",
+            "api_key",
+            "re-enter the provider key to register or change the provider API URL",
+        )
+    }
+
+    fn credential_url_problem(code: &'static str, field: &str, detail: &'static str) -> Self {
+        let mut problem = Self::invalid_input(StatusCode::UNPROCESSABLE_ENTITY, detail);
+        problem.code = code;
+        problem.field = Some(Box::new(FieldIssue {
+            field: field.to_owned(),
+            code,
+            message: detail.to_owned(),
+        }));
+        problem
+    }
+
     /// Translate the native reply to a credential PUT.
     ///
     /// A namespace with no created space cannot hold a credential yet: that
@@ -962,7 +987,7 @@ impl ApiError {
             };
             return (self.status, self.code, detail);
         }
-        if !credential_put {
+        if !credential_put || self.code.starts_with("llm_credential.base_url_") {
             return (self.status, self.code, self.message.as_str());
         }
         match (self.status, self.code) {

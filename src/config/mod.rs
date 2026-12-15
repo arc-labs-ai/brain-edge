@@ -2,6 +2,8 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 
+use crate::provider::BaseUrlPolicy;
+
 /// brain-edge configuration.
 #[derive(Clone, Debug)]
 pub struct EdgeConfig {
@@ -40,6 +42,8 @@ pub struct EdgeConfig {
     pub wire_rate_refill_per_sec: u32,
     /// Models selected when a credential registration omits its model.
     pub provider_default_models: ProviderDefaultModels,
+    /// Destination policy for provider credential registration and reads.
+    pub provider_base_url_policy: BaseUrlPolicy,
 }
 
 const OPENAI_DEFAULT_MODEL: &str = "BRAIN_EDGE_OPENAI_DEFAULT_MODEL";
@@ -235,6 +239,7 @@ impl EdgeConfig {
             wire_rate_capacity,
             wire_rate_refill_per_sec,
             provider_default_models: ProviderDefaultModels::from_env()?,
+            provider_base_url_policy: BaseUrlPolicy::from_env()?,
         })
     }
 }
