@@ -452,6 +452,14 @@ def parse_declarations(text: str) -> tuple[dict, dict, dict, list[str]]:
         try:
             serde = serde_attrs(attrs)
             header = text[end:].lstrip()
+            params = []
+            if kind == "struct" and header.startswith("<"):
+                raw, header = group(header)
+                params = parts(raw)
+                if not params or len(params) != len(set(params)) or any(
+                    re.fullmatch(IDENT, param) is None for param in params
+                ):
+                    raise ValueError("expected plain type parameters")
             if not header.startswith(("{", "(")):
                 raise ValueError("expected named fields or a transparent newtype")
             body, tail = group(header)
@@ -464,6 +472,8 @@ def parse_declarations(text: str) -> tuple[dict, dict, dict, list[str]]:
                 dtos[name] = fields(body)
                 if serde:
                     dtos[name]["serde"] = serde
+                if params:
+                    dtos[name]["parameters"] = params
             elif kind == "struct" and header.startswith("(") and serde.get("transparent"):
                 [(shape, _)] = payloads(body)
                 aliases[name] = shape
@@ -546,6 +556,8 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
     borrowed = borrowed_dtos | borrowed_enums
     for name in sorted(set(borrowed) & (local.keys() | aliases.keys())):
         unparsed.append(f"borrowed declaration `{name}` conflicts with a local declaration")
+    templates = {name: dtos.pop(name) for name, entry in local.items() if entry.get("parameters")}
+    definitions = borrowed | templates
     seen = set()
 
     def resolve(shape: str, bindings: dict, expanding: frozenset) -> str:
@@ -574,24 +586,24 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
             if name in expanding:
                 raise ValueError(f"cyclic transparent declaration `{name}`")
             return resolve(aliases[name], {}, expanding | {name})
-        if name in local and not args:
+        if name in local and name not in templates and not args:
             return name
-        if name not in borrowed:
+        if name not in definitions:
             raise ValueError(f"references `{name}`, which has no definition in this manifest")
-        entry = borrowed[name]
+        entry = definitions[name]
         params = entry.get("parameters", [])
         if (not isinstance(params, list) or len(params) != len(args)
                 or any(not isinstance(param, str) or not re.fullmatch(IDENT, param) for param in params)
                 or len(params) != len(set(params))):
-            raise ValueError(f"inconsistent type parameters for borrowed declaration `{name}`")
+            raise ValueError(f"inconsistent type parameters for declaration `{name}`")
         concrete = f"{name}<{', '.join(args)}>" if args else name
         if concrete not in seen:
             if name in expanding:
-                raise ValueError(f"cyclic specializations of borrowed declaration `{name}`")
+                raise ValueError(f"cyclic specializations of declaration `{name}`")
             seen.add(concrete)
             result = deepcopy(entry)
             result.pop("parameters", None)
-            target = dtos if name in borrowed_dtos else enums
+            target = dtos if name in borrowed_dtos or name in templates else enums
             target[concrete] = result
             walk(concrete, result, dict(zip(params, args)), expanding | {name})
         return concrete
@@ -612,7 +624,8 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
             walk(variant_name, variant, bindings, expanding)
 
     for name, entry in local.items():
-        walk(name, entry, {}, frozenset())
+        if name not in templates:
+            walk(name, entry, {}, frozenset())
     for route in routes:
         for key in ("request_body", "query", "response"):
             if route.get(key):

@@ -950,27 +950,50 @@ fn asserted_event_row(
     from_cbor_bytes(&to_cbor_bytes(&row)).expect("valid assertion wire row")
 }
 
+use brain_db_sdk::wire::types::{InspectCollectionKey, InspectCursor};
+const ASSERTIONS_CURSOR: InspectCursor = InspectCursor::new([1; 52]);
+
+fn capped_assertions(
+    request: &MemoryInspectRequest,
+) -> brain_db_sdk::wire::types::AssertionInspectView {
+    use brain_db_sdk::wire::types::{AssertionInspectView, InspectPage};
+
+    let memory_id = request.memory_id;
+    let prototype = asserted_event_row(asserted_event(memory_id, 0));
+    let after = request
+        .cursors
+        .as_ref()
+        .and_then(|cursors| cursors.get(&InspectCollectionKey::Assertions))
+        .is_some();
+    let start = u32::from(after) * 64;
+    let end = start.saturating_add(request.limit.unwrap_or(64)).min(65);
+    let rows = (start..end)
+        .map(|ordinal| {
+            let mut row = prototype.clone();
+            row.assertion_id.ordinal = ordinal;
+            row
+        })
+        .collect();
+    AssertionInspectView {
+        assertions: InspectPage::new(rows, 65, (end < 65).then_some(ASSERTIONS_CURSOR)).unwrap(),
+        receipt: None,
+    }
+}
+
 fn traced_assertions(
     memory_id: u128,
     empty: bool,
+    request: &MemoryInspectRequest,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
     use brain_db_sdk::wire::types::{
         AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
         AdmitReceiptRowView, AdmitReceiptView, AssertionInspectView, ComposeDisposition,
-        ComposeReason, ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal,
-        DerivationReceiptView, DetectFailure, DetectReceiptView, ReceiptRows,
+        ComposeReason, ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal, DetectFailure,
+        DetectReceiptView, InspectPage, InspectReceiptView,
     };
 
     if memory_id == CAPPED_INSPECT_MEMORY_ID {
-        let prototype = asserted_event_row(asserted_event(memory_id, 0));
-        let rows = (0..64)
-            .map(|ordinal| {
-                let mut row = prototype.clone();
-                row.assertion_id.ordinal = ordinal;
-                row
-            })
-            .collect();
-        return AssertionInspectView::new(rows, None, 65).expect("bounded assertion page");
+        return capped_assertions(request);
     }
 
     let assertions = if empty {
@@ -983,13 +1006,13 @@ fn traced_assertions(
     };
     let total_assertions = u32::try_from(assertions.len()).expect("bounded fixture");
     let (total, returned) = if empty { (0, 0) } else { (65, 64) };
-    let receipt = DerivationReceiptView {
+    let receipt = InspectReceiptView {
         schema_generation_id: SCHEMA_GENERATION,
         detect: DetectReceiptView::Failed(DetectFailure::Deferred),
         compose: ComposeReceiptView::Completed {
-            used: empty_receipt_rows(),
-            unused: empty_receipt_rows(),
-            outcomes: ReceiptRows::new(
+            used: empty_inspect_page(),
+            unused: empty_inspect_page(),
+            outcomes: InspectPage::new(
                 (0..returned)
                     .map(|ordinal| ComposeReceiptRowView {
                         ordinal,
@@ -1004,11 +1027,12 @@ fn traced_assertions(
                     })
                     .collect(),
                 total,
+                (!empty).then_some(InspectCursor::new([2; 52])),
             )
             .expect("valid compose outcomes"),
         },
         admit: AdmitReceiptView::Completed {
-            outcomes: ReceiptRows::new(
+            outcomes: InspectPage::new(
                 (0..returned)
                     .map(|ordinal| AdmitReceiptRowView {
                         ordinal,
@@ -1025,10 +1049,11 @@ fn traced_assertions(
                     })
                     .collect(),
                 total,
+                (!empty).then_some(InspectCursor::new([5; 52])),
             )
             .expect("valid admit outcomes"),
-            downgrades: empty_receipt_rows(),
-            diagnostics: ReceiptRows::new(
+            downgrades: empty_inspect_page(),
+            diagnostics: InspectPage::new(
                 (0..returned)
                     .map(|ordinal| {
                         if ordinal < 2 {
@@ -1048,16 +1073,19 @@ fn traced_assertions(
                     })
                     .collect(),
                 total,
+                (!empty).then_some(InspectCursor::new([7; 52])),
             )
             .expect("bounded admission diagnostics"),
         },
     };
-    AssertionInspectView::new(assertions, Some(receipt), total_assertions)
-        .expect("valid assertion inspect view")
+    AssertionInspectView {
+        assertions: InspectPage::new(assertions, total_assertions, None).unwrap(),
+        receipt: Some(receipt),
+    }
 }
 
-fn empty_receipt_rows<T>() -> brain_db_sdk::wire::types::ReceiptRows<T> {
-    brain_db_sdk::wire::types::ReceiptRows::new(Vec::new(), 0).expect("valid empty receipt")
+fn empty_inspect_page<T>() -> brain_db_sdk::wire::types::InspectPage<T> {
+    brain_db_sdk::wire::types::InspectPage::new(Vec::new(), 0, None).unwrap()
 }
 
 fn assertion_recall_hit(include_text: bool) -> MemoryResult {
@@ -1442,9 +1470,45 @@ fn memory_inspect_refusal(memory_id: u128) -> Option<ErrorResponse> {
     })
 }
 
+fn memory_inspect_cursor_refusal(request: &MemoryInspectRequest) -> Option<ErrorResponse> {
+    let assertions_cursor = request
+        .cursors
+        .as_ref()
+        .and_then(|cursors| cursors.get(&InspectCollectionKey::Assertions));
+    assertions_cursor
+        .filter(|cursor| **cursor != ASSERTIONS_CURSOR)
+        .map(|cursor| {
+            let malformed = cursor.as_bytes() == &[0; 52];
+            ErrorResponse {
+                code: if malformed {
+                    ErrorCodeWire::MalformedPayload
+                } else {
+                    ErrorCodeWire::InvalidInspectCursor
+                },
+                category: if malformed {
+                    ErrorCategoryWire::Protocol
+                } else {
+                    ErrorCategoryWire::Validation
+                },
+                message: "cursor does not match assertions".into(),
+                details: (!malformed).then_some(brain_db_sdk::wire::types::ErrorDetails {
+                    field: Some("cursors.assertions".into()),
+                    expected: None,
+                    actual: None,
+                }),
+                retry_after_ms: None,
+            }
+        })
+}
+
 async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
     let request: MemoryInspectRequest = from_cbor_bytes(request_body(f)).expect("decode inspect");
     if let Some(error) = memory_inspect_refusal(request.memory_id) {
+        send_refusal(sock, f, &to_cbor_bytes(&error)).await;
+        return;
+    }
+
+    if let Some(error) = memory_inspect_cursor_refusal(&request) {
         send_refusal(sock, f, &to_cbor_bytes(&error)).await;
         return;
     }
@@ -1458,6 +1522,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
         traced_assertions(
             request.memory_id,
             request.memory_id == EMPTY_INSPECT_MEMORY_ID,
+            &request,
         )
     });
     send_frame(
@@ -3015,7 +3080,7 @@ async fn memory_http_contract_inspect_and_recall_preserve_linked_assertions() {
     assert_eq!(*schema_generation, "ab".repeat(32));
     let view = &inspected["assertion_inspect"];
     assert_inspected_assertions(view, schema_generation, &memory_id);
-    assert_recalled_assertions(&state, &mock, &memory_id, &view["assertions"][1]).await;
+    assert_recalled_assertions(&state, &mock, &memory_id, &view["assertions"]["rows"][1]).await;
 }
 
 fn assert_inspected_assertions(
@@ -3023,9 +3088,9 @@ fn assert_inspected_assertions(
     schema_generation: &serde_json::Value,
     memory_id: &str,
 ) {
-    assert_eq!(view["total_assertions"], 2);
-    assert_eq!(view["truncated"], false);
-    let assertions = view["assertions"].as_array().expect("assertions");
+    assert_eq!(view["assertions"]["total"], 2);
+    assert!(view["assertions"].get("next").is_none());
+    let assertions = view["assertions"]["rows"].as_array().expect("assertions");
     assert_eq!(assertions.len(), 2);
     let receipt = &view["receipt"];
     assert_eq!(&receipt["schema_generation_id"], schema_generation);
@@ -3034,7 +3099,7 @@ fn assert_inspected_assertions(
     let admit = &receipt["admit"]["completed"]["outcomes"];
     for stage in [compose, admit] {
         assert_eq!(stage["total"], 65);
-        assert_eq!(stage["returned"], 64);
+        assert!(stage["next"].is_string());
         assert_eq!(stage["rows"].as_array().expect("receipt rows").len(), 64);
     }
     assert_eq!(
@@ -3203,7 +3268,7 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     assert_eq!(diagnostics["rows"][0], repaired);
     assert_eq!(diagnostics["rows"][1], repaired);
     assert_eq!(diagnostics["total"], 65);
-    assert_eq!(diagnostics["returned"], 64);
+    assert!(diagnostics["next"].is_string());
     assert_eq!(
         diagnostics["rows"]
             .as_array()
@@ -3237,21 +3302,21 @@ async fn memory_http_contract_inspect_distinguishes_omitted_empty_and_capped_set
     let (status, body) = send(state.clone(), "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let view = &body["assertion_inspect"];
-    assert_eq!(view["assertions"], json!([]));
-    assert_eq!(view["total_assertions"], 0);
-    assert_eq!(view["truncated"], false);
+    assert_eq!(view["assertions"], json!({"rows": [], "total": 0}));
     assert_eq!(view["receipt"]["schema_generation_id"], "ab".repeat(32));
     assert_eq!(
         view["receipt"]["admit"]["completed"]["outcomes"],
-        json!({"rows": [], "total": 0, "returned": 0})
+        json!({"rows": [], "total": 0})
     );
     let path = format!("/v1/memories/{CAPPED_INSPECT_MEMORY_ID}/inspect?trace=true");
     let (status, body) = send(state, "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let view = &body["assertion_inspect"];
-    assert_eq!(view["total_assertions"], 65);
-    assert_eq!(view["truncated"], true);
-    let assertions = view["assertions"].as_array().expect("bounded assertions");
+    assert_eq!(view["assertions"]["total"], 65);
+    assert!(view["assertions"]["next"].is_string());
+    let assertions = view["assertions"]["rows"]
+        .as_array()
+        .expect("bounded assertions");
     assert_eq!(assertions.len(), 64);
     assert_eq!(
         assertions[63]["assertion_id"],
@@ -3261,6 +3326,91 @@ async fn memory_http_contract_inspect_distinguishes_omitted_empty_and_capped_set
             "ordinal": 63
         })
     );
+}
+
+#[tokio::test]
+async fn memory_inspect_passes_limits_and_cursors_and_maps_invalid_cursor_problems() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let (addr, mock) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    let path = format!("/v1/memories/{CAPPED_INSPECT_MEMORY_ID}/inspect?trace=true&limit=64");
+    let (status, first) = send(state.clone(), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let page = &first["assertion_inspect"]["assertions"];
+    assert_eq!(page["rows"].as_array().unwrap().len(), 64);
+    let cursor = page["next"].as_str().unwrap();
+    assert_eq!(cursor, URL_SAFE_NO_PAD.encode(ASSERTIONS_CURSOR.as_bytes()));
+    let receipt_cursor = URL_SAFE_NO_PAD.encode([7; 52]);
+    let resumed = format!("{path}&assertions={cursor}&admit_diagnostics={receipt_cursor}");
+    let (status, second) = send(state.clone(), "GET", &resumed, None).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(
+        second["assertion_inspect"]["assertions"]["rows"][0]["assertion_id"]["ordinal"],
+        64
+    );
+    assert!(
+        second["assertion_inspect"]["assertions"]
+            .get("next")
+            .is_none()
+    );
+    let frame = mock
+        .frames()
+        .into_iter()
+        .rfind(|f| f.opcode == Opcode::MemoryInspectReq.as_u16())
+        .unwrap();
+    let request: MemoryInspectRequest = from_cbor_bytes(request_body(&frame)).unwrap();
+    assert_eq!(request.limit, Some(64));
+    let cursors = request.cursors.unwrap();
+    assert_eq!(
+        cursors[&InspectCollectionKey::Assertions],
+        ASSERTIONS_CURSOR
+    );
+    assert_eq!(
+        cursors[&InspectCollectionKey::AdmitDiagnostics],
+        InspectCursor::new([7; 52])
+    );
+
+    let wrong = URL_SAFE_NO_PAD.encode([9; 52]);
+    let (status, problem) = send(
+        state.clone(),
+        "GET",
+        &format!("{path}&assertions={wrong}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["code"], "request.invalid_inspect_cursor");
+    assert_eq!(problem["engine_code"], "invalid_inspect_cursor");
+    assert_eq!(problem["errors"][0]["field"], "cursors.assertions");
+
+    let (status, problem) = send(
+        state.clone(),
+        "GET",
+        &format!("{path}&assertions=short"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["code"], "request.invalid_inspect_cursor");
+
+    let malformed = URL_SAFE_NO_PAD.encode([0; 52]);
+    let (status, problem) = send(
+        state.clone(),
+        "GET",
+        &format!("{path}&assertions={malformed}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["code"], "request.invalid_inspect_cursor");
+    assert_eq!(problem["engine_code"], "malformed_payload");
+
+    for query in ["limit=1", "trace=true&limit=0"] {
+        let path = format!("/v1/memories/{CAPPED_INSPECT_MEMORY_ID}/inspect?{query}");
+        let (status, _) = send(state.clone(), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]

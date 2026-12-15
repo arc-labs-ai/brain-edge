@@ -616,41 +616,6 @@
         }
       ]
     },
-    "ComposeReceiptView": {
-      "serde": {
-        "rename_all": "snake_case"
-      },
-      "source": "assertion",
-      "variants": [
-        {
-          "name": "NotRun"
-        },
-        {
-          "name": "Failed",
-          "payload": "ComposeFailure"
-        },
-        {
-          "fields": [
-            {
-              "name": "used",
-              "serde": {},
-              "shape": "ReceiptRows<int>"
-            },
-            {
-              "name": "unused",
-              "serde": {},
-              "shape": "ReceiptRows<int>"
-            },
-            {
-              "name": "outcomes",
-              "serde": {},
-              "shape": "ReceiptRows<ComposeReceiptRowView>"
-            }
-          ],
-          "name": "Completed"
-        }
-      ]
-    },
     "DetectFailure": {
       "serde": {
         "rename_all": "snake_case"
@@ -671,31 +636,6 @@
         },
         {
           "name": "LimitExceeded"
-        }
-      ]
-    },
-    "DetectReceiptView": {
-      "serde": {
-        "rename_all": "snake_case"
-      },
-      "source": "assertion",
-      "variants": [
-        {
-          "name": "NotRun"
-        },
-        {
-          "name": "Failed",
-          "payload": "DetectFailure"
-        },
-        {
-          "fields": [
-            {
-              "name": "findings",
-              "serde": {},
-              "shape": "ReceiptRows<DetectedSpanView>"
-            }
-          ],
-          "name": "Completed"
         }
       ]
     },
@@ -1041,8 +981,8 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
-      "sha256": "08498c61c2bdcce105ee8f261d19f7ed6ac5dccb75dcc15e6970d54cf287b1f8"
+      "revision": "9dc8a17aede887398482fe77cecb34ec080a2710",
+      "sha256": "97173ebf430eb17fe436d6036d2be69560317b991dc71d82b24a6edcb54e12b9"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",

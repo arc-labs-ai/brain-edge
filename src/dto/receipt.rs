@@ -10,12 +10,15 @@
 
 use std::collections::BTreeMap;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
 use brain_db_sdk::wire::envelope::{ProviderUsage, ReceiptOutcome, SchemaDecl};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
     AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRowView,
-    AdmitReceiptView, AssertionId, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
-    ErrorCodeWire, ReceiptRows, SlotDowngradeView,
+    AdmitReceiptView, AssertionId, ComposeFailure, ComposeReceiptRowView, ComposeReceiptView,
+    DerivationReceiptView, DetectFailure, DetectReceiptView, DetectedSpanView, ErrorCodeWire,
+    InspectPage, InspectReceiptView, ReceiptRows, SlotDowngradeView,
 };
 use brain_db_sdk::{BrainError, Receipt};
 use serde::de::value::{Error as DecodeError, U16Deserializer};
@@ -290,9 +293,9 @@ impl TryFrom<&Receipt> for ReceiptDto {
 #[derive(Debug, Serialize)]
 pub struct DerivationReceiptDto {
     pub schema_generation_id: String,
-    pub detect: DetectReceiptView,
+    pub detect: DetectReceiptDto,
     /// Compose outcomes retain their response-local refusal paths.
-    pub compose: ComposeReceiptView,
+    pub compose: ComposeReceiptDto,
     pub admit: AdmitReceiptDto,
 }
 
@@ -300,9 +303,59 @@ impl From<DerivationReceiptView> for DerivationReceiptDto {
     fn from(receipt: DerivationReceiptView) -> Self {
         Self {
             schema_generation_id: hex_encode(&receipt.schema_generation_id),
-            detect: receipt.detect,
-            compose: receipt.compose,
+            detect: receipt.detect.into(),
+            compose: receipt.compose.into(),
             admit: receipt.admit.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectReceiptDto {
+    NotRun,
+    Failed(DetectFailure),
+    Completed {
+        findings: ReceiptRows<DetectedSpanView>,
+    },
+}
+
+impl From<DetectReceiptView> for DetectReceiptDto {
+    fn from(receipt: DetectReceiptView) -> Self {
+        match receipt {
+            DetectReceiptView::NotRun => Self::NotRun,
+            DetectReceiptView::Failed(reason) => Self::Failed(reason),
+            DetectReceiptView::Completed { findings } => Self::Completed { findings },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeReceiptDto {
+    NotRun,
+    Failed(ComposeFailure),
+    Completed {
+        used: ReceiptRows<u32>,
+        unused: ReceiptRows<u32>,
+        outcomes: ReceiptRows<ComposeReceiptRowView>,
+    },
+}
+
+impl From<ComposeReceiptView> for ComposeReceiptDto {
+    fn from(receipt: ComposeReceiptView) -> Self {
+        match receipt {
+            ComposeReceiptView::NotRun => Self::NotRun,
+            ComposeReceiptView::Failed(reason) => Self::Failed(reason),
+            ComposeReceiptView::Completed {
+                used,
+                unused,
+                outcomes,
+            } => Self::Completed {
+                used,
+                unused,
+                outcomes,
+            },
         }
     }
 }
@@ -341,6 +394,110 @@ impl From<AdmitReceiptView> for AdmitReceiptDto {
                 .expect("projecting each outcome preserves the validated receipt counts"),
                 downgrades,
                 diagnostics,
+            },
+        }
+    }
+}
+
+/// Rows from one inspection collection, with its HTTP continuation.
+#[derive(Debug, Serialize)]
+pub struct InspectPageDto<T> {
+    pub rows: Vec<T>,
+    pub total: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl<T> InspectPageDto<T> {
+    pub fn from_page<U>(page: InspectPage<U>, convert: impl FnMut(U) -> T) -> Self {
+        Self {
+            total: page.total(),
+            next: page
+                .next()
+                .map(|cursor| URL_SAFE_NO_PAD.encode(cursor.as_bytes())),
+            rows: page.into_rows().into_iter().map(convert).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InspectReceiptDto {
+    pub schema_generation_id: String,
+    pub detect: InspectDetectReceiptDto,
+    pub compose: InspectComposeReceiptDto,
+    pub admit: InspectAdmitReceiptDto,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectDetectReceiptDto {
+    NotRun,
+    Failed(DetectFailure),
+    Completed {
+        findings: InspectPageDto<DetectedSpanView>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectComposeReceiptDto {
+    NotRun,
+    Failed(ComposeFailure),
+    Completed {
+        used: InspectPageDto<u32>,
+        unused: InspectPageDto<u32>,
+        outcomes: InspectPageDto<ComposeReceiptRowView>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectAdmitReceiptDto {
+    NotRun,
+    Failed(AdmitFailure),
+    Completed {
+        outcomes: InspectPageDto<AdmitReceiptRowDto>,
+        downgrades: InspectPageDto<SlotDowngradeView>,
+        diagnostics: InspectPageDto<AdmissionDiagnostic>,
+    },
+}
+
+impl From<InspectReceiptView> for InspectReceiptDto {
+    fn from(receipt: InspectReceiptView) -> Self {
+        Self {
+            schema_generation_id: hex_encode(&receipt.schema_generation_id),
+            detect: match receipt.detect {
+                DetectReceiptView::NotRun => InspectDetectReceiptDto::NotRun,
+                DetectReceiptView::Failed(reason) => InspectDetectReceiptDto::Failed(reason),
+                DetectReceiptView::Completed { findings } => InspectDetectReceiptDto::Completed {
+                    findings: InspectPageDto::from_page(findings, std::convert::identity),
+                },
+            },
+            compose: match receipt.compose {
+                ComposeReceiptView::NotRun => InspectComposeReceiptDto::NotRun,
+                ComposeReceiptView::Failed(reason) => InspectComposeReceiptDto::Failed(reason),
+                ComposeReceiptView::Completed {
+                    used,
+                    unused,
+                    outcomes,
+                } => InspectComposeReceiptDto::Completed {
+                    used: InspectPageDto::from_page(used, std::convert::identity),
+                    unused: InspectPageDto::from_page(unused, std::convert::identity),
+                    outcomes: InspectPageDto::from_page(outcomes, std::convert::identity),
+                },
+            },
+            admit: match receipt.admit {
+                AdmitReceiptView::NotRun => InspectAdmitReceiptDto::NotRun,
+                AdmitReceiptView::Failed(reason) => InspectAdmitReceiptDto::Failed(reason),
+                AdmitReceiptView::Completed {
+                    outcomes,
+                    downgrades,
+                    diagnostics,
+                } => InspectAdmitReceiptDto::Completed {
+                    outcomes: InspectPageDto::from_page(outcomes, Into::into),
+                    downgrades: InspectPageDto::from_page(downgrades, std::convert::identity),
+                    diagnostics: InspectPageDto::from_page(diagnostics, std::convert::identity),
+                },
             },
         }
     }

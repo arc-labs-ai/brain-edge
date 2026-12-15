@@ -206,6 +206,9 @@ fn retry_after_secs(ms: u32) -> u32 {
 pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
     match code {
         ErrorCodeWire::InvalidArgument => "invalid_argument",
+        ErrorCodeWire::InvalidInspectCursor => "invalid_inspect_cursor",
+        ErrorCodeWire::StaleInspectCursor => "stale_inspect_cursor",
+        ErrorCodeWire::InspectRowTooLarge => "inspect_row_too_large",
         ErrorCodeWire::SpaceRequired => "space_required",
         ErrorCodeWire::ExactSpaceUnsupported => "exact_space_unsupported",
         ErrorCodeWire::BadSessionId => "bad_session_id",
@@ -300,6 +303,9 @@ fn status_and_code(
         ErrorCategoryWire::Validation if wire_code == ErrorCodeWire::SpaceRequired => {
             (StatusCode::BAD_REQUEST, "scope.space_required")
         }
+        ErrorCategoryWire::Validation if wire_code == ErrorCodeWire::InvalidInspectCursor => {
+            (StatusCode::BAD_REQUEST, "request.invalid_inspect_cursor")
+        }
         // The engine parsed the request and refused its arguments.
         ErrorCategoryWire::Validation => (StatusCode::BAD_REQUEST, "request.invalid"),
         ErrorCategoryWire::NotFound => (StatusCode::NOT_FOUND, "resource.not_found"),
@@ -333,6 +339,19 @@ fn from_brain_server(
     } else {
         None
     };
+    let field = if wire_code == ErrorCodeWire::InvalidInspectCursor {
+        details
+            .and_then(|details| details.field.clone())
+            .map(|field| {
+                Box::new(FieldIssue {
+                    field,
+                    code: "invalid_inspect_cursor",
+                    message: "does not match this inspect collection".into(),
+                })
+            })
+    } else {
+        None
+    };
     ApiError {
         status,
         code,
@@ -347,11 +366,35 @@ fn from_brain_server(
         receipt: None,
         quota_reset_at: None,
         engine_code: Some(engine_code_slug(wire_code)),
-        field: None,
+        field,
     }
 }
 
 impl ApiError {
+    /// The query parameter does not contain an encoded inspect cursor.
+    pub fn invalid_inspect_cursor(field: &str) -> Self {
+        let mut error = Self::bad_request(format!("invalid inspect cursor for {field}"));
+        error.code = "request.invalid_inspect_cursor";
+        error.field = Some(Box::new(FieldIssue {
+            field: format!("cursors.{field}"),
+            code: "invalid_inspect_cursor",
+            message: "must contain an unpadded base64url inspect cursor".into(),
+        }));
+        error
+    }
+
+    /// A malformed native cursor is an input error on the inspect route.
+    #[must_use]
+    pub fn with_inspect_cursors(mut self) -> Self {
+        if self.engine_code == Some("malformed_payload") {
+            self.status = StatusCode::BAD_REQUEST;
+            self.code = "request.invalid_inspect_cursor";
+            self.message = "invalid inspect cursor encoding".into();
+            self.internal = None;
+        }
+        self
+    }
+
     /// A `401` for a credential that was presented and refused.
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self {
@@ -1002,7 +1045,8 @@ impl IntoResponse for ApiError {
         self.log_internal(request_id.as_deref());
         let details = self.details.as_deref();
         let (status, code, detail) = self.public_view(credential_put);
-        let errors = (status == StatusCode::UNPROCESSABLE_ENTITY)
+        let errors = (status == StatusCode::UNPROCESSABLE_ENTITY
+            || code == "request.invalid_inspect_cursor")
             .then_some(self.field.as_deref())
             .flatten()
             .map(|issue| {

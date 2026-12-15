@@ -186,13 +186,31 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             "memory_id": "string", "generation": "string", "ordinal": "int",
         })
 
+    def test_inspect_uses_typed_pages_for_assertions_and_each_receipt_collection(self):
+        view = named(self.dtos["AssertionInspectDto"]["fields"])
+        self.assertEqual(set(view), {"assertions", "receipt"})
+        pages = {"InspectPageDto<AssertionInspectRowDto>": "AssertionInspectRowDto"}
+        self.assertEqual(view["assertions"]["shape"], next(iter(pages)))
+        for stage in ("Detect", "Compose", "Admit"):
+            completed = named(self.enums[f"Inspect{stage}ReceiptDto"]["variants"])["Completed"]
+            for field in completed["fields"]:
+                page = field["shape"]
+                self.assertTrue(page.startswith("InspectPageDto<"))
+                pages[page] = page.removeprefix("InspectPageDto<").removesuffix(">")
+        for page, row in pages.items():
+            fields = named(self.dtos[page]["fields"])
+            self.assertEqual({name: field["shape"] for name, field in fields.items()}, {
+                "rows": f"list({row})", "total": "int", "next": "opt(string)",
+            })
+            self.assertEqual(fields["next"]["serde"], {"skip_serializing_if": "Option::is_none"})
+
     def test_superseding_relation_preserves_flattened_body_shape(self):
         relation = named(self.dtos["SupersedeRelationBody"]["fields"])["relation"]
         self.assertEqual(relation["shape"], "CreateRelationBody")
         self.assertEqual(relation["serde"], {"flatten": True})
 
     def test_borrowed_receipt_and_integer_enum_have_concrete_shapes(self):
-        completed = named(self.enums["DetectReceiptView"]["variants"])["Completed"]
+        completed = named(self.enums["DetectReceiptDto"]["variants"])["Completed"]
         findings = named(completed["fields"])["findings"]["shape"]
         self.assertEqual(findings, "ReceiptRows<DetectedSpanView>")
         rows = named(self.dtos[findings]["fields"])["rows"]

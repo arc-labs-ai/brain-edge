@@ -8,6 +8,7 @@
 // one written below.
 #![allow(missing_docs)]
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use brain_db_sdk::wire::types::{
     AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
@@ -37,11 +38,13 @@ use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
     EnrichedStatement as WireEnrichedStatement, GraphEnrichment as WireGraphEnrichment,
 };
+use brain_db_sdk::wire::types::{InspectCollectionKey, InspectCursor, MemoryInspectRequest};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 
-use super::receipt::{AssertionIdDto, DerivationReceiptDto};
+use super::receipt::{AssertionIdDto, DerivationReceiptDto, InspectPageDto, InspectReceiptDto};
 use super::{hex_decode, hex_encode, parse_memory_id, uuid_string};
 
 // ---- names ----------------------------------------------------------------
@@ -1605,11 +1608,97 @@ impl MemoryListPageDto {
 
 // ---- memory inspect (GET /v1/memories/{id}/inspect) ----------------------
 
-/// Selects the traced view on `GET /v1/memories/{id}/inspect`.
+/// Selects the traced view and resumes pages by collection.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryInspectQuery {
     #[serde(default)]
     pub trace: bool,
+    pub limit: Option<u32>,
+    pub assertions: Option<String>,
+    pub detect_findings: Option<String>,
+    pub compose_used: Option<String>,
+    pub compose_unused: Option<String>,
+    pub compose_outcomes: Option<String>,
+    pub admit_outcomes: Option<String>,
+    pub admit_downgrades: Option<String>,
+    pub admit_diagnostics: Option<String>,
+}
+
+impl MemoryInspectQuery {
+    pub fn into_request(self, memory_id: WireMemoryId) -> Result<MemoryInspectRequest, ApiError> {
+        let cursors = [
+            (
+                "assertions",
+                InspectCollectionKey::Assertions,
+                self.assertions,
+            ),
+            (
+                "detect_findings",
+                InspectCollectionKey::DetectFindings,
+                self.detect_findings,
+            ),
+            (
+                "compose_used",
+                InspectCollectionKey::ComposeUsed,
+                self.compose_used,
+            ),
+            (
+                "compose_unused",
+                InspectCollectionKey::ComposeUnused,
+                self.compose_unused,
+            ),
+            (
+                "compose_outcomes",
+                InspectCollectionKey::ComposeOutcomes,
+                self.compose_outcomes,
+            ),
+            (
+                "admit_outcomes",
+                InspectCollectionKey::AdmitOutcomes,
+                self.admit_outcomes,
+            ),
+            (
+                "admit_downgrades",
+                InspectCollectionKey::AdmitDowngrades,
+                self.admit_downgrades,
+            ),
+            (
+                "admit_diagnostics",
+                InspectCollectionKey::AdmitDiagnostics,
+                self.admit_diagnostics,
+            ),
+        ];
+        if !self.trace
+            && (self.limit.is_some() || cursors.iter().any(|(_, _, cursor)| cursor.is_some()))
+        {
+            return Err(ApiError::bad_request("inspect paging requires trace=true"));
+        }
+        if self.limit == Some(0) {
+            return Err(ApiError::bad_request("inspect limit must be positive"));
+        }
+        let cursors = cursors
+            .into_iter()
+            .filter_map(|(field, key, token)| token.map(|token| (field, key, token)))
+            .map(|(field, key, token)| {
+                let invalid = || ApiError::invalid_inspect_cursor(field);
+                let mut bytes = [0; 54];
+                let len = URL_SAFE_NO_PAD
+                    .decode_slice(token, &mut bytes)
+                    .map_err(|_| invalid())?;
+                let cursor = bytes[..len].try_into().map_err(|_| invalid())?;
+                Ok((key, InspectCursor::new(cursor)))
+            })
+            .collect::<Result<_, ApiError>>()?;
+        let cursors: brain_db_sdk::wire::types::InspectCursors = cursors;
+        Ok(MemoryInspectRequest {
+            memory_id,
+            act_as: None,
+            trace: self.trace,
+            limit: self.limit,
+            cursors: (!cursors.is_empty()).then_some(cursors),
+        })
+    }
 }
 
 /// `GET /v1/memories/{id}/inspect` response — one memory's durable
@@ -1770,21 +1859,17 @@ enum AssertionTimeBoundDto {
     Unresolved,
 }
 
-/// The bounded traced view of a memory's published assertions.
+/// The current assertion and receipt pages of a memory's published derivation.
 #[derive(Debug, Serialize)]
 pub struct AssertionInspectDto {
-    pub assertions: Vec<AssertionInspectRowDto>,
-    pub receipt: Option<DerivationReceiptDto>,
-    pub total_assertions: u32,
-    pub truncated: bool,
+    pub assertions: InspectPageDto<AssertionInspectRowDto>,
+    pub receipt: Option<InspectReceiptDto>,
 }
 
 impl From<AssertionInspectView> for AssertionInspectDto {
     fn from(view: AssertionInspectView) -> Self {
         Self {
-            assertions: view.assertions().iter().map(Into::into).collect(),
-            total_assertions: view.total_assertions(),
-            truncated: view.truncated(),
+            assertions: InspectPageDto::from_page(view.assertions, |row| (&row).into()),
             receipt: view.receipt.map(Into::into),
         }
     }

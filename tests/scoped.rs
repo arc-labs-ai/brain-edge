@@ -76,6 +76,8 @@ fn a_client_supplied_act_as_is_discarded() {
     let mut req = MemoryInspectRequest {
         memory_id: 7,
         trace: false,
+        limit: None,
+        cursors: None,
         act_as: Some(ActAs {
             namespace: "victim".into(),
             space: "victim-space".into(),
@@ -113,6 +115,8 @@ fn every_scoped_request_type_round_trips() {
     let mut inspect = MemoryInspectRequest {
         memory_id: 1,
         trace: false,
+        limit: None,
+        cursors: None,
         act_as: None,
     };
     ident.scope(&mut encode);

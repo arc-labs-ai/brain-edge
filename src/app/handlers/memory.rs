@@ -5,7 +5,7 @@ use axum::http::HeaderMap;
 use axum::response::Json;
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::{MemoryInspectRequest, SpaceListRequest};
+use brain_db_sdk::wire::types::SpaceListRequest;
 use brain_db_sdk::{BrainClient, CallOptions, EncodeBuilder, ForgetBuilder, RecallBuilder};
 use tracing::debug;
 
@@ -178,17 +178,19 @@ pub async fn inspect(
 ) -> Result<ReceiptJson<MemoryInspectDto>, ApiError> {
     let wire_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
+    let mut req = query.into_request(wire_id)?;
     let client = state.client_for(&ident.credential).await?;
 
-    let mut req = MemoryInspectRequest {
-        memory_id: wire_id,
-        act_as: None,
-        trace: query.trace,
-    };
     ident.scope(&mut req);
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.memory_inspect(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
+    let (resp, metadata) = split_answer(out).map_err(|error| {
+        if req.cursors.is_some() {
+            error.with_inspect_cursors()
+        } else {
+            error
+        }
+    })?;
     Ok(metadata.json(MemoryInspectDto::from(resp)))
 }
 
