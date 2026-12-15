@@ -105,17 +105,19 @@ impl OpeningReceipt {
 }
 
 fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
-    // The feed's timestamp records the notification. Source time belongs to the memory record.
-    match event.journal.as_deref() {
-        Some(SubscriptionJournalEvent::Lifecycle(body)) => Event::default()
+    // Journal positions belong to lifecycle and lag frames. The event timestamp records notification time.
+    let Some(journal) = event.journal else {
+        return Event::default().json_data(SubscriptionEventDto::from(event));
+    };
+    match *journal {
+        SubscriptionJournalEvent::Lifecycle(body) => Event::default()
             .event("lifecycle")
             .id(format_cursor(body.cursor))
-            .json_data(LifecycleEventDto::from(*body)),
-        Some(SubscriptionJournalEvent::Lagged(body)) => Event::default()
+            .json_data(LifecycleEventDto::from(body)),
+        SubscriptionJournalEvent::Lagged(body) => Event::default()
             .event("lagged")
             .id(format_cursor(body.cursor))
-            .json_data(LaggedEventDto::from(*body)),
-        None => Event::default().json_data(SubscriptionEventDto::from(event)),
+            .json_data(LaggedEventDto::from(body)),
     }
 }
 

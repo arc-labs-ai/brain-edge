@@ -2,9 +2,10 @@
 """Emit brain-edge's HTTP contract as a machine-readable manifest.
 
 The manifest records route bindings, JSON shapes, and Serde metadata for
-the SDK and Bruno contract checks. Borrowed JSON declarations come from the
-pinned SDK input beside this script. Unsupported and unresolved declarations
-appear in `unparsed`.
+the SDK and Bruno contract checks. The borrowed input pins shared declarations
+to their owning Rust sources and names them as they are used by Edge. Unsupported
+and unresolved declarations appear in `unparsed`. Optional `Option<Json<T>>`
+arguments and validation rules inside custom adapters require handler review.
 
 Usage:
     http_manifest.py <brain-edge-src-dir> > routes.json
@@ -310,7 +311,7 @@ def rust_shape(ty: str) -> str:
     path = RUST_PATH.fullmatch(ty)
     if path:
         ty = path[1]
-    if ty in ("String", "&str", "&'static str"):
+    if ty in ("String", "str", "&str", "&'static str"):
         return "string"
     if ty == "bool":
         return ty
@@ -337,9 +338,14 @@ def field_shape(ty: str, serde: dict) -> str:
         raise ValueError(f"unsupported Serde serializer `{serialize}` for `{ty}`")
     if (deserialize, shape) == ("deserialize_civil", "CivilDateTime"):
         return "CivilDateTimeDto"
-    if deserialize and (deserialize, shape) not in {
-        ("deserialize_locale", "opt(string)"), ("deserialize_zone", "opt(int)"),
-    }:
+    source_adapters = {
+        ("deserialize_created_at", "opt(CreatedAtDto)"),
+        ("deserialize_lang", "opt(string)"),
+        ("deserialize_source_rows::<_, _, 16>", "list(Attachment)"),
+        ("deserialize_source_rows::<_, _, 4096>", "list(Audience)"),
+        ("deserialize_source_rows::<_, _, 4096>", "list(SegmentSourceDto)"),
+    }
+    if deserialize and (deserialize, shape) not in source_adapters:
         raise ValueError(f"unsupported Serde deserializer `{deserialize}` for `{ty}`")
     return shape
 
@@ -483,19 +489,24 @@ def unique_keys(pairs: list[tuple[str, object]]) -> dict:
 def load_borrowed(path: Path) -> tuple[dict, dict]:
     data = json.loads(path.read_text(), object_pairs_hook=unique_keys)
     source = data["source"]
-    if (not re.fullmatch(r"[a-f0-9]{40}", source["revision"])
-            or not re.fullmatch(r"[a-f0-9]{64}", source["sha256"])
-            or not re.fullmatch(r"rust/src/[\w/]+\.rs", source["path"])):
-        raise ValueError("invalid pinned SDK source")
+    sources = data.get("sources", {})
+    for name, origin in [("sdk", source), *sources.items()]:
+        prefix = r"rust/src" if name == "sdk" else r"crates/brain-[a-z-]+/src"
+        if (not re.fullmatch(r"[a-f0-9]{40}", origin["revision"])
+                or not re.fullmatch(r"[a-f0-9]{64}", origin["sha256"])
+                or not re.fullmatch(rf"{prefix}/[\w/-]+\.rs", origin["path"])):
+            raise ValueError(f"invalid pinned source `{name}`")
     dtos, enums = data["dtos"], data["enums"]
     if set(dtos) & set(enums):
         raise ValueError("a borrowed declaration is both a DTO and an enum")
     for group, members_key, extra in ((dtos, "fields", {"parameters"}), (enums, "variants", {"shape"})):
         for name, entry in group.items():
             if (not re.fullmatch(IDENT, name) or name in SCALARS or not isinstance(entry, dict)
-                    or set(entry) - (extra | {members_key, "serde"})
+                    or set(entry) - (extra | {members_key, "serde", "source"})
                     or entry.get("shape") not in (None, "int")):
                 raise ValueError(f"invalid declaration for `{name}`")
+            if "source" in entry and entry.pop("source") not in sources:
+                raise ValueError(f"unknown pinned source for `{name}`")
             validate_members(name, entry, members_key)
     return dtos, enums
 

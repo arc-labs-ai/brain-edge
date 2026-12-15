@@ -10,12 +10,12 @@ use crate::dto::relation::{
     CreateRelationBody, CreateRelationResponseDto, GetRelationQuery, ListRelationsQuery,
     ListRelationsResponseDto, RelationDetailDto, RelationSide, SupersedeRelationBody,
     SupersedeRelationResponseDto, TombstoneRelationQuery, TombstoneRelationResponseDto,
-    get_request_from, split_from_frames, split_to_frames,
+    get_request_from,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// `GET /v1/relations/{id}` — fetch one relation with its polarity and modality.
+/// `GET /v1/relations/{id}` — fetch one relation with its identity and qualifiers.
 pub async fn get(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -36,7 +36,7 @@ pub async fn get(
 
 /// `GET /v1/entities/{id}/relations` — enumerate the relations touching an
 /// entity, in a chosen direction (`from`/outgoing or `to`/incoming).
-/// Each row carries the relation's polarity and modality.
+/// Each row carries the relation's identity and qualifiers.
 pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -47,17 +47,15 @@ pub async fn list(
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
 
-    // The streamed frames rather than the flattened views: the resume cursor
-    // only exists on a frame, and both directions need it — a cursor threaded
-    // into one verb leaves the other a dead end that still looks paginated.
-    let ((views, next_cursor), metadata) = match side {
+    // The final frame carries the resume cursor for either direction.
+    let (page, metadata) = match side {
         RelationSide::From => {
             let mut req = query.to_from_request(&id).map_err(ApiError::bad_request)?;
             ident.scope(&mut req);
             let options = call_options(&headers, &ident, client.connection())?;
             let out = client.list_relations_from_frames(&req, &options).await;
             let (frames, metadata) = split_answer(out)?;
-            (split_from_frames(frames), metadata)
+            (ListRelationsResponseDto::from(frames), metadata)
         }
         RelationSide::To => {
             let mut req = query.to_to_request(&id).map_err(ApiError::bad_request)?;
@@ -65,10 +63,10 @@ pub async fn list(
             let options = call_options(&headers, &ident, client.connection())?;
             let out = client.list_relations_to_frames(&req, &options).await;
             let (frames, metadata) = split_answer(out)?;
-            (split_to_frames(frames), metadata)
+            (ListRelationsResponseDto::from(frames), metadata)
         }
     };
-    Ok(metadata.json(ListRelationsResponseDto::from_views(views, next_cursor)))
+    Ok(metadata.json(page))
 }
 
 /// `POST /v1/relations` — assert a typed edge (`RELATION_CREATE`).

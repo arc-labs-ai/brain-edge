@@ -31,26 +31,29 @@ use brain_db_sdk::wire::envelope::{
 use brain_db_sdk::wire::frame::{FLAG_EOS, Frame};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
-    ActAs, AuthOkPayload, AuthPayload, Capabilities, EdgeDirectionWire, EdgeKindWire,
-    EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest, EntityCreateResponse,
-    EntityGetResponse, EntityListItem, EntityListResponseFrame, EntityResolveResponse, EntityView,
-    ErrorCategoryWire, ErrorCodeWire, ErrorDetails, ErrorResponse, EvidenceRefWire, ForgetResponse,
-    GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
-    GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, LinkResponse, MatchedStatement,
-    MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListItem,
-    MemoryListResponseFrame, MemoryResult, Modality, PingRequest, PlanResponseFrame, PlanStatus,
-    PlanStep, Polarity, PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest,
-    RecallResponseFrame, RelationCreateRequest, RelationGetResponse, RelationListFromResponseFrame,
-    RelationListToResponseFrame, RelationSupersedeRequest, RelationTraverseResponseFrame,
-    RelationView, ResolutionOutcomeWire, RetrieverNameWire, SchemaGetResponse,
-    SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest, SchemaReplaceResponse,
-    SchemaScope, SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest,
-    SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures, SessionCreateResponse,
-    SessionDeleteResponse, SessionListResponse, SessionView, SourceContext, SourceTime,
+    ActAs, AssertionId, AuthOkPayload, AuthPayload, Capabilities, CreatedAt, EdgeDirectionWire,
+    EdgeKindWire, EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest,
+    EntityCreateResponse, EntityGetResponse, EntityListItem, EntityListResponseFrame,
+    EntityResolveResponse, EntityView, ErrorCategoryWire, ErrorCodeWire, ErrorDetails,
+    ErrorResponse, EvidenceRefWire, ForgetResponse, GenericRelationIdentity, GenericRelationSlot,
+    GenericRelationView, GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire,
+    GraphFetchResponseFrame, GraphNode, GraphNodeKindWire, HelloPayload, InferenceKind,
+    InferenceStep, LinkResponse, MatchedStatement, MemoryEdgeWire, MemoryInspectRequest,
+    MemoryInspectResponse, MemoryKindWire, MemoryListItem, MemoryListResponseFrame, MemoryResult,
+    Modality, OpenRelationLabel, PingRequest, PlanResponseFrame, PlanStatus, PlanStep, Polarity,
+    PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest, RecallResponseFrame,
+    Recurrence, RelationCreateRequest, RelationGetResponse, RelationIdentity,
+    RelationListFromResponseFrame, RelationListToResponseFrame, RelationSupersedeRequest,
+    RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire, RetrieverNameWire,
+    SchemaGetResponse, SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest,
+    SchemaReplaceResponse, SchemaScope, SchemaUploadRequest, SchemaUploadResponse,
+    SchemaValidateRequest, SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures,
+    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView, SourceContext,
     SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
     StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView,
-    TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse, WelcomePayload,
+    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView, TimePoint,
+    TimePrecision, TransitionKind, TraversalPathWire, TraversalStepWire, TypedRelationIdentity,
+    TypedRelationView, UnlinkResponse, WelcomePayload, Zone,
 };
 use serde_json::json;
 
@@ -127,7 +130,7 @@ impl CredentialResolver for SluggedResolver {
 // --- the mock Brain server -------------------------------------------------
 
 /// A 16-byte id filled with `seed`, for readable assertions.
-fn id16(seed: u8) -> [u8; 16] {
+fn seeded_wire_id(seed: u8) -> [u8; 16] {
     [seed; 16]
 }
 
@@ -141,24 +144,66 @@ const SOURCE_CIVIL: brain_db_sdk::wire::types::CivilDateTime =
         second: 0,
         nanosecond: 0,
     };
-const SOURCE_MINUTE: SourceTime = SourceTime::Civil {
-    dt: SOURCE_CIVIL,
-    precision: brain_db_sdk::wire::types::TimePrecision::Minute,
+const SOURCE_MINUTE: CreatedAt = CreatedAt {
+    value: TimePoint::Civil(SOURCE_CIVIL),
+    precision: TimePrecision::Minute,
+    zone: Some(Zone::Floating),
 };
-const INSPECT_MEMORY_ID: u128 = u128::MAX;
-const EMPTY_INSPECT_MEMORY_ID: u128 = INSPECT_MEMORY_ID - 1;
+const INSPECT_MEMORY_ID: u128 = u128::MAX << 16;
+const EMPTY_INSPECT_MEMORY_ID: u128 = INSPECT_MEMORY_ID - (1 << 16);
+const UNRESOLVED_MEMORY_ID: u128 = EMPTY_INSPECT_MEMORY_ID - (1 << 16);
+const CAPPED_INSPECT_MEMORY_ID: u128 = UNRESOLVED_MEMORY_ID - (1 << 16);
 const DERIVATION_GENERATION: u64 = 9_007_199_254_740_993;
+const ASSERTION_INGESTED_AT: u64 = 9_007_199_254_740_995;
 const SCHEMA_GENERATION: [u8; 32] = [0xab; 32];
-const ASSERTION_UTTERANCE: &str = "Deployed Tuesday; rolled back Thursday.";
+const ASSERTION_UTTERANCE: &str = "Checked 5 racks Tuesday; rechecked 2 racks Thursday.";
 
 fn source_minute_json() -> serde_json::Value {
-    json!({"civil": {"dt": {"year": 2022, "month": 11, "day": 11, "hour": 0,
-        "minute": 6, "second": 0, "nanosecond": 0}, "precision": "minute"}})
+    json!({"value": {"civil": SOURCE_CIVIL}, "precision": "minute", "zone": "floating"})
+}
+
+fn inspection_source() -> SourceContext {
+    use brain_db_sdk::wire::types::{Attachment, Audience, Source};
+
+    SourceContext {
+        created_at: Some(SOURCE_MINUTE),
+        creator: Some("Ada".into()),
+        submitter: Some("Lin".into()),
+        audience: vec![Audience {
+            agent: "Sam".into(),
+            primary: true,
+        }],
+        source: Some(Source {
+            id: Some("shift-23".into()),
+            title: Some("Shift log".into()),
+            part_of: Some("operations".into()),
+        }),
+        attachments: vec![Attachment {
+            text: "Rack photo".into(),
+            media_type: "image/jpeg".into(),
+        }],
+        lang: Some("en".into()),
+        region: Some("US".into()),
+        segments: Vec::new(),
+    }
+}
+
+fn inspection_source_json() -> serde_json::Value {
+    json!({
+        "created_at": source_minute_json(),
+        "creator": "Ada",
+        "submitter": "Lin",
+        "audience": [{"agent": "Sam", "primary": true}],
+        "source": {"id": "shift-23", "title": "Shift log", "part_of": "operations"},
+        "attachments": [{"text": "Rack photo", "media_type": "image/jpeg"}],
+        "lang": "en",
+        "region": "US"
+    })
 }
 
 fn sample_entity_view() -> EntityView {
     EntityView {
-        entity_id: id16(0x07),
+        entity_id: seeded_wire_id(0x07),
         entity_type_id: 1,
         canonical_name: Some("Alice".into()),
         normalized_name: Some("alice".into()),
@@ -173,15 +218,51 @@ fn sample_entity_view() -> EntityView {
     }
 }
 
+fn declared_relation_identity() -> TypedRelationIdentity {
+    TypedRelationIdentity {
+        relation_id: seeded_wire_id(0x10),
+        relation_type: "tenant:knows".into(),
+        assertion_id: None,
+        open_label: None,
+    }
+}
+
+fn open_relation_identity() -> TypedRelationIdentity {
+    TypedRelationIdentity {
+        relation_id: seeded_wire_id(0x2f),
+        relation_type: "brain:related_to".into(),
+        assertion_id: None,
+        open_label: Some(OpenRelationLabel {
+            text: "worked alongside".into(),
+            definition: "collaborated with on assigned work".into(),
+        }),
+    }
+}
+
+fn generic_relation_identity() -> GenericRelationIdentity {
+    GenericRelationIdentity {
+        assertion_id: AssertionId {
+            memory_id: INSPECT_MEMORY_ID,
+            generation: DERIVATION_GENERATION,
+            ordinal: 1,
+        },
+        ordinal: 0,
+        slot: GenericRelationSlot::Participant,
+        base_form: "work alongside".into(),
+        definition: "collaborate with on assigned work".into(),
+        lang: "en".into(),
+    }
+}
+
 fn sample_relation_view() -> RelationView {
-    RelationView {
-        relation_id: id16(0x10),
-        chain_root: id16(0x10),
-        relation_type: "brain:knows".into(),
-        from_entity: id16(0x11),
-        to_entity: id16(0x12),
-        polarity: Polarity::Denied,
+    RelationView::Typed(TypedRelationView {
+        identity: declared_relation_identity(),
+        chain_root: seeded_wire_id(0x10),
+        from_entity: seeded_wire_id(0x11),
+        to_entity: seeded_wire_id(0x12),
+        polarity: Polarity::Negative,
         modality: Modality::Scheduled,
+        recurrence: Recurrence::Single,
         properties_blob: Vec::new(),
         evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 0,
@@ -195,7 +276,7 @@ fn sample_relation_view() -> RelationView {
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
         flags: 0,
-    }
+    })
 }
 
 fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
@@ -209,7 +290,7 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         kind: MemoryKindWire::Semantic,
         space_id: [tag; 16],
         session_id: 0,
-        created_at_unix_nanos: 1,
+        ingested_at: 1,
         last_accessed_at_unix_nanos: 1,
         edges: None,
         contributing_retrievers: vec![],
@@ -217,9 +298,9 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: u128::from(tag),
             text: text.into(),
-            said_at: None,
-            event_time: None,
-            created_at_unix_nanos: 1,
+            created_at: None,
+            promoted_assertion: None,
+            ingested_at: 1,
             speaker: None,
             matched: true,
         }],
@@ -230,8 +311,8 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         lsn: 1,
         flags: 0,
         consolidated_at_unix_nanos: None,
-        said_at: None,
-        event_time: None,
+        created_at: None,
+        promoted_assertion: None,
         edges_out_count: 0,
         edges_in_count: 0,
         graph: None,
@@ -240,9 +321,9 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
 
 fn sample_statement_view() -> StatementView {
     StatementView {
-        statement_id: id16(0x20),
+        statement_id: seeded_wire_id(0x20),
         kind: StatementKindWire::Fact,
-        subject: id16(0x21),
+        subject: seeded_wire_id(0x21),
         subject_pending_audit_id: [0; 16],
         predicate: "brain:works_at".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("Acme".into())),
@@ -257,7 +338,7 @@ fn sample_statement_view() -> StatementView {
         version: 1,
         superseded_by: [0; 16],
         supersedes: [0; 16],
-        chain_root: id16(0x20),
+        chain_root: seeded_wire_id(0x20),
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
         tombstone_reason: 0,
@@ -269,26 +350,26 @@ fn sample_statement_view() -> StatementView {
 
 fn sample_traversal_step() -> TraversalStepWire {
     TraversalStepWire {
-        relation_id: id16(0x30),
-        from: id16(0x31),
-        to: id16(0x32),
-        relation_type: "brain:knows".into(),
-        polarity: Polarity::Affirmed,
-        modality: Modality::Habitual,
+        identity: RelationIdentity::Typed(open_relation_identity()),
+        from: seeded_wire_id(0x31),
+        to: seeded_wire_id(0x32),
+        polarity: Polarity::Positive,
+        modality: Modality::Actual,
+        recurrence: Recurrence::Recurring,
         depth: 1,
     }
 }
 
 fn sample_memory_list_item(tag: u8) -> MemoryListItem {
     MemoryListItem {
-        memory_id: u128::from_be_bytes(id16(tag)),
+        memory_id: u128::from_be_bytes(seeded_wire_id(tag)),
         space_id: [0; 16],
         session_id: 0,
         text: "row".into(),
         kind: 1,
         state: 0,
-        created_at_unix_nanos: 10,
-        said_at: (tag == 0xc1).then_some(SOURCE_MINUTE),
+        ingested_at: 10,
+        created_at: (tag == 0xc1).then_some(SOURCE_MINUTE),
         last_accessed_at_unix_nanos: 11,
         salience: 0.5,
         access_count: 2,
@@ -657,9 +738,9 @@ fn statement_recall_hit() -> MemoryResult {
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: 170,
             text: "first hit".into(),
-            said_at: None,
-            event_time: None,
-            created_at_unix_nanos: 1,
+            created_at: None,
+            promoted_assertion: None,
+            ingested_at: 1,
             speaker: Some("Ada".into()),
             matched: true,
         }],
@@ -667,84 +748,199 @@ fn statement_recall_hit() -> MemoryResult {
     }
 }
 
-fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::PromotedEventTime {
+fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::PromotedAssertion {
     use brain_db_sdk::wire::types::{
-        AssertionId, Bound, PromotedEventTime, Span, TimeAnchor, TimeInterval, TimePoint,
-        TimePrecision,
+        AnchorOffsetView, AnchorRelation, AssertionId, AssertionTimeAnchorView, AssertionTimeBound,
+        PromotedAssertion, PromotedTime, Span,
     };
 
     let (day, start, end) = if ordinal == 0 {
-        (8, 9, 16)
+        (8, 16, 23)
     } else {
-        (10, 30, 38)
+        (10, 43, 51)
     };
     let midnight = |day| {
-        Bound::Closed(TimePoint::Civil(brain_db_sdk::wire::types::CivilDateTime {
+        AssertionTimeBound::Known(TimePoint::Civil(brain_db_sdk::wire::types::CivilDateTime {
             day,
             minute: 0,
             ..SOURCE_CIVIL
         }))
     };
-    PromotedEventTime {
+    PromotedAssertion {
         assertion_id: AssertionId {
             memory_id,
             generation: DERIVATION_GENERATION,
             ordinal,
         },
-        interval: TimeInterval {
+        time: Some(PromotedTime {
             start: midnight(day),
             end: midnight(day + 1),
-        },
-        precision: TimePrecision::Day,
-        approximate: false,
-        quote_span: Span { start, end },
-        anchor: TimeAnchor::SaidAt,
-        quote: Some(ASSERTION_UTTERANCE[start as usize..end as usize].into()),
+            precision: TimePrecision::Day,
+            approximate: false,
+            span: Some(Span { start, end }),
+            anchor: (ordinal == 1).then(|| AssertionTimeAnchorView {
+                target: AssertionId {
+                    memory_id,
+                    generation: DERIVATION_GENERATION,
+                    ordinal: 0,
+                },
+                relation: AnchorRelation::After,
+                offset: Some(AnchorOffsetView::Exact("P2D".into())),
+            }),
+            text: Some(ASSERTION_UTTERANCE[start as usize..end as usize].into()),
+        }),
+    }
+}
+
+fn cited_rack_quantity(
+    predicate_end: u32,
+    amount: &str,
+    target: Option<AssertionId>,
+) -> brain_db_sdk::wire::types::AssertionFillerView {
+    use brain_db_sdk::wire::types::{
+        AssertionFillerView, AssertionValueView, Citation, QuantityRefView, QuantitySpans,
+        QuantityUnit, QuantityValue, QuantityView, Span, StructuralSlot,
+    };
+
+    let amount_span = Span {
+        start: predicate_end + 1,
+        end: predicate_end + 2,
+    };
+    let unit_span = Span {
+        start: amount_span.end + 1,
+        end: amount_span.end + 6,
+    };
+    AssertionFillerView {
+        slot: StructuralSlot::Quantity,
+        value: AssertionValueView::Quantity(Box::new(QuantityView {
+            value: QuantityValue::Value(amount.into()),
+            unit: QuantityUnit {
+                text: "racks".into(),
+                code: None,
+            },
+            property: "count".into(),
+            of: None,
+            approximate: false,
+            subset_of: target.map(|assertion| QuantityRefView {
+                assertion,
+                ordinal: 0,
+            }),
+            inferred: false,
+            derived: false,
+            spans: QuantitySpans {
+                value: Some(amount_span),
+                unit: Some(unit_span),
+                of: None,
+            },
+        })),
+        citation: Citation::Span(Span {
+            start: amount_span.start,
+            end: unit_span.end,
+        }),
+        schema_role: None,
+        label: None,
+        question: None,
+        purpose: None,
     }
 }
 
 fn asserted_event_row(
-    event: brain_db_sdk::wire::types::PromotedEventTime,
+    event: brain_db_sdk::wire::types::PromotedAssertion,
 ) -> brain_db_sdk::wire::types::AssertionInspectRow {
     use brain_db_sdk::wire::types::{
-        AssertionId, AssertionTime, EventTime, FactType, Predicate, SlotValue, Slots, Span,
+        AssertionFallbackView, AssertionFillerView, AssertionId, AssertionKind, AssertionLinkView,
+        AssertionPredicateView, AssertionTimeBound, AssertionTimeView, AssertionValueView,
+        AttributionView, Citation, LinkKind, PredicateResolution, Recurrence, Span, StructuralSlot,
     };
 
     #[derive(serde::Serialize)]
-    struct WireRow {
+    struct WireRow<'a> {
         assertion_id: AssertionId,
         #[serde(with = "brain_db_sdk::wire::types::schema_generation_id")]
         schema_generation_id: [u8; 32],
-        fact_type: FactType,
-        predicate: Predicate,
-        reporter: Option<SlotValue>,
-        evidence: [Span; 1],
-        slots: Slots,
+        text: &'a str,
+        span: Span,
+        kind: AssertionKind,
+        predicate: AssertionPredicateView,
+        roles: [AssertionFillerView; 0],
+        circumstances: [AssertionFillerView; 2],
         polarity: Polarity,
         modality: Modality,
-        time: AssertionTime,
+        recurrence: Recurrence,
+        attribution: [AttributionView; 0],
+        links: Vec<AssertionLinkView>,
+        nested: bool,
+        fallback: AssertionFallbackView,
     }
 
+    let time = event.time.expect("dated event");
+    let AssertionTimeBound::Known(TimePoint::Civil(date)) = time.start else {
+        panic!("expected a civil event start");
+    };
+    let time_span = time.span.expect("source time span");
+    let (start, predicate_end, base_form, definition, amount) = if event.assertion_id.ordinal == 0 {
+        (0, 7, "check", "examine for faults", "5")
+    } else {
+        (25, 34, "recheck", "examine again for faults", "2")
+    };
+    let target = time.anchor.as_ref().map(|anchor| anchor.target);
+    let quantity = cited_rack_quantity(predicate_end, amount, target);
     let row = WireRow {
         assertion_id: event.assertion_id,
         schema_generation_id: SCHEMA_GENERATION,
-        fact_type: FactType::Event,
-        predicate: Predicate::Canonical(29),
-        reporter: None,
-        evidence: [event.quote_span],
-        slots: Slots::default(),
-        polarity: Polarity::Affirmed,
-        modality: Modality::Actual,
-        time: AssertionTime {
-            event_time: EventTime::Resolved {
-                interval: event.interval,
-                precision: event.precision,
-                approximate: event.approximate,
-                quote: event.quote_span,
-                anchor: event.anchor,
-            },
-            validity: None,
+        text: &ASSERTION_UTTERANCE[start as usize..time_span.end as usize],
+        span: Span {
+            start,
+            end: time_span.end,
         },
+        kind: AssertionKind::Event,
+        predicate: AssertionPredicateView {
+            base_form: base_form.into(),
+            definition: definition.into(),
+            text: Some(ASSERTION_UTTERANCE[start as usize..predicate_end as usize].into()),
+            span: Some(Span {
+                start,
+                end: predicate_end,
+            }),
+            lang: "en".into(),
+            resolution: PredicateResolution::Open,
+        },
+        roles: [],
+        circumstances: [
+            quantity,
+            AssertionFillerView {
+                slot: StructuralSlot::Time,
+                value: AssertionValueView::Time(Box::new(AssertionTimeView {
+                    text: time.text.map(Into::into),
+                    span: time.span,
+                    value: Some(
+                        format!("{:04}-{:02}-{:02}", date.year, date.month, date.day).into(),
+                    ),
+                    precision: time.precision,
+                    zone: Zone::Floating,
+                    approximate: time.approximate,
+                    anchor: time.anchor,
+                })),
+                citation: Citation::Span(time_span),
+                schema_role: None,
+                label: None,
+                question: None,
+                purpose: None,
+            },
+        ],
+        polarity: Polarity::Positive,
+        modality: Modality::Actual,
+        recurrence: Recurrence::Single,
+        attribution: [],
+        links: target
+            .map(|target| AssertionLinkView {
+                kind: LinkKind::PartOf,
+                target,
+            })
+            .into_iter()
+            .collect(),
+        nested: target.is_some(),
+        fallback: AssertionFallbackView::Open,
     };
     from_cbor_bytes(&to_cbor_bytes(&row)).expect("valid assertion wire row")
 }
@@ -758,6 +954,18 @@ fn traced_assertions(
         AssertionInspectView, ComposeDisposition, ComposeReceiptRowView, ComposeReceiptView,
         DerivationReceiptView, DetectReceiptView, ReceiptRows,
     };
+
+    if memory_id == CAPPED_INSPECT_MEMORY_ID {
+        let prototype = asserted_event_row(asserted_event(memory_id, 0));
+        let rows = (0..64)
+            .map(|ordinal| {
+                let mut row = prototype.clone();
+                row.assertion_id.ordinal = ordinal;
+                row
+            })
+            .collect();
+        return AssertionInspectView::new(rows, None, 65).expect("bounded assertion page");
+    }
 
     let assertions = if empty {
         Vec::new()
@@ -782,6 +990,7 @@ fn traced_assertions(
                     .map(|ordinal| ComposeReceiptRowView {
                         ordinal,
                         outcome: ComposeDisposition::Decoded,
+                        time_path: None,
                     })
                     .collect(),
                 total,
@@ -803,6 +1012,16 @@ fn traced_assertions(
             )
             .expect("valid admit outcomes"),
             downgrades: empty_receipt_rows(),
+            diagnostics: ReceiptRows::new(
+                (0..returned)
+                    .map(|ordinal| brain_db_sdk::wire::types::AdmissionDiagnostic {
+                        ordinal,
+                        kind: brain_db_sdk::wire::types::AdmissionDiagnosticKind::UnresolvedTimeAnchor,
+                    })
+                    .collect(),
+                total,
+            )
+            .expect("bounded admission diagnostics"),
         },
     };
     AssertionInspectView::new(assertions, Some(receipt), total_assertions)
@@ -816,36 +1035,75 @@ fn empty_receipt_rows<T>() -> brain_db_sdk::wire::types::ReceiptRows<T> {
 fn assertion_recall_hit(include_text: bool) -> MemoryResult {
     use brain_db_sdk::wire::types::ExchangeMember;
 
-    let mut event_time = asserted_event(INSPECT_MEMORY_ID, 1);
+    let mut assertion = asserted_event(INSPECT_MEMORY_ID, 1);
     if !include_text {
-        event_time.quote = None;
+        assertion.time.as_mut().expect("dated event").text = None;
     }
     MemoryResult {
         memory_id: INSPECT_MEMORY_ID,
         text: ASSERTION_UTTERANCE.into(),
-        said_at: Some(SOURCE_MINUTE),
-        event_time: Some(event_time.clone()),
+        created_at: Some(SOURCE_MINUTE),
+        ingested_at: ASSERTION_INGESTED_AT,
+        promoted_assertion: Some(assertion.clone()),
         exchange: vec![
             ExchangeMember {
                 memory_id: INSPECT_MEMORY_ID,
                 text: ASSERTION_UTTERANCE.into(),
-                said_at: Some(SOURCE_MINUTE),
-                event_time: Some(event_time),
-                created_at_unix_nanos: 1,
+                created_at: Some(SOURCE_MINUTE),
+                promoted_assertion: Some(assertion),
+                ingested_at: ASSERTION_INGESTED_AT,
                 speaker: None,
                 matched: true,
             },
             ExchangeMember {
                 memory_id: 171,
                 text: "A later observation.".into(),
-                said_at: None,
-                event_time: None,
-                created_at_unix_nanos: 2,
+                created_at: None,
+                promoted_assertion: None,
+                ingested_at: 2,
                 speaker: None,
                 matched: false,
             },
         ],
         ..sample_memory_result(0xAA, ASSERTION_UTTERANCE)
+    }
+}
+
+fn unresolved_assertion_hit() -> MemoryResult {
+    use brain_db_sdk::wire::types::{
+        AssertionId, AssertionTimeBound, PromotedAssertion, PromotedTime,
+    };
+
+    let assertion = PromotedAssertion {
+        assertion_id: AssertionId {
+            memory_id: UNRESOLVED_MEMORY_ID,
+            generation: DERIVATION_GENERATION,
+            ordinal: 0,
+        },
+        time: Some(PromotedTime {
+            start: AssertionTimeBound::Unresolved,
+            end: AssertionTimeBound::Unresolved,
+            precision: TimePrecision::Day,
+            approximate: false,
+            span: None,
+            anchor: None,
+            text: None,
+        }),
+    };
+    let text = "An earlier observation.";
+    MemoryResult {
+        memory_id: UNRESOLVED_MEMORY_ID,
+        promoted_assertion: Some(assertion.clone()),
+        exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            memory_id: UNRESOLVED_MEMORY_ID,
+            text: text.into(),
+            created_at: None,
+            promoted_assertion: Some(assertion),
+            ingested_at: 1,
+            speaker: None,
+            matched: true,
+        }],
+        ..sample_memory_result(0xBB, text)
     }
 }
 
@@ -867,11 +1125,19 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
             },
         )
         .await;
-    } else if op == Opcode::EncodeReq.as_u16() {
-        let request: EncodeRequest = from_cbor_bytes(request_body(f)).expect("decode encode");
+    } else if op == Opcode::EncodeReq.as_u16() || op == Opcode::EncodeVectorDirectReq.as_u16() {
+        let (response, trace) = if op == Opcode::EncodeReq.as_u16() {
+            let request: EncodeRequest = from_cbor_bytes(request_body(f)).expect("decode encode");
+            (
+                Opcode::EncodeResp,
+                (!request.wait.is_ack()).then(sample_encode_trace),
+            )
+        } else {
+            (Opcode::EncodeVectorDirectResp, None)
+        };
         send_frame(
             sock,
-            Opcode::EncodeResp,
+            response,
             sid,
             &EncodeResponse {
                 memory_id: 12345,
@@ -879,60 +1145,20 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 salience: 0.42,
                 auto_edges_added: 2,
                 lsn: 1,
-                space_id: id16(0x31),
+                space_id: seeded_wire_id(0x31),
                 session_id: 17,
                 kind: MemoryKindWire::Semantic,
-                created_at_unix_nanos: 1_700_000_000,
+                ingested_at: 1_700_000_000,
                 edges_out_count: 2,
-                embedding_model_fp: id16(0x42),
+                embedding_model_fp: seeded_wire_id(0x42),
                 pending_stages: vec![brain_db_sdk::wire::types::StageKind::Extractor],
                 has_active_schema: true,
-                trace: (!request.wait.is_ack()).then(sample_encode_trace),
+                trace,
             },
         )
         .await;
     } else if op == Opcode::RecallReq.as_u16() {
-        let request: RecallRequest = from_cbor_bytes(request_body(f)).expect("decode recall");
-        let first_hit = if request.cue_text == ASSERTION_UTTERANCE {
-            assertion_recall_hit(request.include_text)
-        } else {
-            statement_recall_hit()
-        };
-        // Streamed verb: a single EOS frame carrying two hits.
-        send_frame(
-            sock,
-            Opcode::RecallResp,
-            sid,
-            &RecallResponseFrame {
-                shape: brain_db_sdk::wire::types::AnswerShapeWire::Passages,
-                shape_disposition: brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared,
-                empty_reason: None,
-                emptied_by_state: None,
-                cell: None,
-                claims: Vec::new(),
-                claims_next_cursor: Vec::new(),
-                event_result: None,
-                evidence_complete: true,
-                // Brain's ranking order: the first hit was found by the
-                // statement lane only, so its semantic cosine is 0 while its
-                // fused score leads.
-                memories: vec![
-                    first_hit,
-                    MemoryResult {
-                        speaker: None,
-                        similarity_score: 0.977,
-                        fused_score: 0.0312,
-                        rerank_score: None,
-                        ..sample_memory_result(0xBB, "second hit")
-                    },
-                ],
-                is_final: true,
-                cumulative_count: 2,
-                estimated_remaining: Some(0),
-                trace: request.trace.then(|| Box::new(sample_recall_trace())),
-            },
-        )
-        .await;
+        respond_to_recall(sock, f, sid).await;
     } else if op == Opcode::GetCapabilitiesReq.as_u16() {
         send_frame(
             sock,
@@ -956,6 +1182,51 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
+async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
+    let request: RecallRequest = from_cbor_bytes(request_body(f)).expect("decode recall");
+    let (first_hit, second_hit) = if request.cue_text == ASSERTION_UTTERANCE {
+        (
+            assertion_recall_hit(request.include_text),
+            unresolved_assertion_hit(),
+        )
+    } else {
+        (
+            statement_recall_hit(),
+            MemoryResult {
+                similarity_score: 0.977,
+                fused_score: 0.0312,
+                ..sample_memory_result(0xBB, "second hit")
+            },
+        )
+    };
+    // Streamed verb: a single EOS frame carrying two hits.
+    send_frame(
+        sock,
+        Opcode::RecallResp,
+        sid,
+        &RecallResponseFrame {
+            shape: brain_db_sdk::wire::types::AnswerShapeWire::Passages,
+            shape_disposition: brain_db_sdk::wire::types::ShapeDispositionWire::NotDeclared,
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            event_result: None,
+            evidence_complete: true,
+            // Brain's ranking order: the first hit was found by the
+            // statement lane only, so its semantic cosine is 0 while its
+            // fused score leads.
+            memories: vec![first_hit, second_hit],
+            is_final: true,
+            cumulative_count: 2,
+            estimated_remaining: Some(0),
+            trace: request.trace.then(|| Box::new(sample_recall_trace())),
+        },
+    )
+    .await;
+}
+
 /// The typed-graph half of the dispatcher, split out only to keep each function
 /// under the line ceiling.
 async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
@@ -970,7 +1241,7 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
             &EntityGetResponse {
                 entity: sample_entity_view(),
                 resolved_from: Vec::new(),
-                duplicate_candidates: vec![id16(0x09)],
+                duplicate_candidates: vec![seeded_wire_id(0x09)],
             },
         )
         .await;
@@ -983,7 +1254,7 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
                 outcome: ResolutionOutcomeWire::Resolved,
                 tier: 1,
                 confidence: 1.0,
-                resolved_entity: id16(0x07),
+                resolved_entity: seeded_wire_id(0x07),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
             },
@@ -1024,9 +1295,19 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
             Opcode::RelationListFromResp,
             sid,
             &RelationListFromResponseFrame {
-                items: vec![sample_relation_view()],
+                items: vec![
+                    sample_relation_view(),
+                    RelationView::Generic(GenericRelationView {
+                        identity: generic_relation_identity(),
+                        from_entity: seeded_wire_id(0x11),
+                        to_entity: seeded_wire_id(0x12),
+                        polarity: Polarity::Positive,
+                        modality: Modality::Actual,
+                        recurrence: Recurrence::Recurring,
+                    }),
+                ],
                 next_cursor: Vec::new(),
-                cumulative_count: 1,
+                cumulative_count: 2,
                 is_final: true,
             },
         )
@@ -1142,13 +1423,9 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
 
     let has_assertions = matches!(
         request.memory_id,
-        INSPECT_MEMORY_ID | EMPTY_INSPECT_MEMORY_ID
+        INSPECT_MEMORY_ID | EMPTY_INSPECT_MEMORY_ID | CAPPED_INSPECT_MEMORY_ID
     );
-    let source_context = has_assertions.then(|| SourceContext {
-        said_at: Some(SOURCE_MINUTE),
-        locale: Some("en-US".into()),
-        ..SourceContext::default()
-    });
+    let source_context = has_assertions.then(inspection_source);
     let assertion_inspect = (request.trace && has_assertions).then(|| {
         traced_assertions(
             request.memory_id,
@@ -1163,7 +1440,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
             memory_id: if has_assertions {
                 request.memory_id
             } else {
-                u128::from_be_bytes(id16(0x2a))
+                u128::from_be_bytes(seeded_wire_id(0x2a))
             },
             text: if has_assertions {
                 ASSERTION_UTTERANCE
@@ -1177,8 +1454,8 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
                     memory_id: request.memory_id,
                     kind: 1,
                     salience: 0.5,
-                    created_at_unix_nanos: 1,
-                    said_at: Some(SOURCE_MINUTE),
+                    ingested_at: ASSERTION_INGESTED_AT,
+                    created_at: Some(SOURCE_MINUTE),
                     vector_dim: 3,
                     text_len: u32::try_from(ASSERTION_UTTERANCE.len()).expect("bounded fixture"),
                     lsn: 2,
@@ -1312,6 +1589,62 @@ async fn dispatch_reasoning_ops(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
+async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
+    // Two frames: node in the first, edge in the tail (EOS + cursor).
+    send_stream_frame(
+        sock,
+        Opcode::GraphFetchResp,
+        sid,
+        &GraphFetchResponseFrame {
+            nodes: vec![GraphNode {
+                id: seeded_wire_id(0x07),
+                kind: GraphNodeKindWire::Entity,
+                label: "Alice".into(),
+                type_qname: "brain:Person".into(),
+            }],
+            edges: Vec::new(),
+            next_cursor: Vec::new(),
+            is_final: false,
+        },
+        false,
+    )
+    .await;
+    send_stream_frame(
+        sock,
+        Opcode::GraphFetchResp,
+        sid,
+        &GraphFetchResponseFrame {
+            nodes: Vec::new(),
+            edges: vec![
+                GraphEdge {
+                    from_id: seeded_wire_id(0x07),
+                    to_id: seeded_wire_id(0x08),
+                    kind: GraphEdgeKindWire::Relation,
+                    label: "tenant:knows".into(),
+                    relation: Some(RelationIdentity::Typed(declared_relation_identity())),
+                    polarity: Some(Polarity::Positive),
+                    modality: Some(Modality::Permitted),
+                    recurrence: Some(Recurrence::Single),
+                },
+                GraphEdge {
+                    from_id: seeded_wire_id(0x07),
+                    to_id: seeded_wire_id(0x08),
+                    kind: GraphEdgeKindWire::Relation,
+                    label: "brain:related_to".into(),
+                    relation: Some(RelationIdentity::Typed(open_relation_identity())),
+                    polarity: Some(Polarity::Positive),
+                    modality: Some(Modality::Actual),
+                    recurrence: Some(Recurrence::Recurring),
+                },
+            ],
+            next_cursor: vec![0x2a, 0xff],
+            is_final: true,
+        },
+        true,
+    )
+    .await;
+}
+
 /// Typed-graph reads/writes: graph fetch (streamed), entity create, entity list
 /// (streamed), relation traverse (streamed).
 async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
@@ -1319,52 +1652,14 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
     let op = f.opcode;
 
     if op == Opcode::GraphFetchReq.as_u16() {
-        // Two frames: node in the first, edge in the tail (EOS + cursor).
-        send_stream_frame(
-            sock,
-            Opcode::GraphFetchResp,
-            sid,
-            &GraphFetchResponseFrame {
-                nodes: vec![GraphNode {
-                    id: id16(0x07),
-                    kind: GraphNodeKindWire::Entity,
-                    label: "Alice".into(),
-                    type_qname: "brain:Person".into(),
-                }],
-                edges: Vec::new(),
-                next_cursor: Vec::new(),
-                is_final: false,
-            },
-            false,
-        )
-        .await;
-        send_stream_frame(
-            sock,
-            Opcode::GraphFetchResp,
-            sid,
-            &GraphFetchResponseFrame {
-                nodes: Vec::new(),
-                edges: vec![GraphEdge {
-                    from_id: id16(0x07),
-                    to_id: id16(0x08),
-                    kind: GraphEdgeKindWire::Relation,
-                    label: "brain:knows".into(),
-                    polarity: Some(Polarity::Affirmed),
-                    modality: Some(Modality::Permitted),
-                }],
-                next_cursor: vec![0x2a, 0xff],
-                is_final: true,
-            },
-            true,
-        )
-        .await;
+        respond_to_graph_fetch(sock, sid).await;
     } else if op == Opcode::EntityCreateReq.as_u16() {
         send_frame(
             sock,
             Opcode::EntityCreateResp,
             sid,
             &EntityCreateResponse {
-                entity_id: id16(0x07),
+                entity_id: seeded_wire_id(0x07),
             },
         )
         .await;
@@ -1374,9 +1669,9 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
             Opcode::StatementCreateResp,
             sid,
             &StatementCreateResponse {
-                statement_id: id16(0x20),
+                statement_id: seeded_wire_id(0x20),
                 auto_superseded: [0; 16],
-                chain_root: id16(0x20),
+                chain_root: seeded_wire_id(0x20),
             },
         )
         .await;
@@ -2463,7 +2758,7 @@ async fn schema_replace_surfaces_dropped_count() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_relation_list_from_side() {
+async fn relation_list_from_preserves_declared_and_assertion_projected_edges() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2473,10 +2768,34 @@ async fn write_assertion_contract_relation_list_from_side() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["count"], 1);
+    assert_eq!(body["count"], 2);
     let rels = body["relations"].as_array().expect("relations array");
-    assert_eq!(rels[0]["relation_type"], "brain:knows");
-    assert_eq!(rels[0]["polarity"], "denied");
+    assert_eq!(
+        rels[0]["label"],
+        json!({"typed": {"relation_type": "tenant:knows"}})
+    );
+    assert_eq!(
+        rels[1]["label"],
+        json!({"generic": {
+            "slot": "participant",
+            "base_form": "work alongside",
+            "definition": "collaborate with on assigned work",
+            "lang": "en"
+        }})
+    );
+    assert_eq!(
+        rels[1]["assertion_id"],
+        json!({
+            "memory_id": INSPECT_MEMORY_ID.to_string(),
+            "generation": DERIVATION_GENERATION.to_string(),
+            "ordinal": 1
+        })
+    );
+    assert_eq!(rels[1]["ordinal"], 0);
+    assert_eq!(rels[1]["recurrence"], "recurring");
+    assert!(rels[1].get("relation_id").is_none());
+    assert!(rels[1].get("chain_root").is_none());
+    assert_eq!(rels[0]["polarity"], "negative");
     assert_eq!(rels[0]["modality"], "scheduled");
     assert_eq!(
         rels[0]["from_entity"],
@@ -2507,7 +2826,7 @@ async fn enumerated_request_values_accept_only_their_names() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_relation_list_to_side() {
+async fn relation_list_to_returns_incoming_edge_qualifiers() {
     // The `to`/incoming branch (RelationListToReq) — the one ports.rs never
     // reaches. Same shape as `from`, dispatched through the other wire op.
     let state = mock_state().await;
@@ -2522,12 +2841,12 @@ async fn write_assertion_contract_relation_list_to_side() {
     assert_eq!(body["count"], 1);
     let rels = body["relations"].as_array().expect("relations array");
     assert_eq!(rels[0]["to_entity"], "12121212-1212-1212-1212-121212121212");
-    assert_eq!(rels[0]["polarity"], "denied");
+    assert_eq!(rels[0]["polarity"], "negative");
     assert_eq!(rels[0]["modality"], "scheduled");
 }
 
 #[tokio::test]
-async fn write_assertion_contract_list_keeps_every_field() {
+async fn memory_http_contract_list_preserves_both_clocks_across_frames() {
     // Two streamed frames; the client flattens both items and the tail cursor
     // is surfaced as hex.
     let state = mock_state().await;
@@ -2544,13 +2863,13 @@ async fn write_assertion_contract_list_keeps_every_field() {
                 "memory_id": u128::from_be_bytes([tag; 16]).to_string(),
                 "space_id": "11000000-0000-0000-0000-00000000002a",
                 "session_id": 0, "text": "row", "kind": "semantic", "state": "active",
-                "created_at_unix_nanos": 10,
+                "ingested_at": "10",
                 "last_accessed_at_unix_nanos": 11, "salience": 0.5, "access_count": 2,
                 "source_request_id": "00000000000000000000000000000000",
                 "statement_count": 1, "entity_count": 2, "relation_count": 3
         });
         if tag == 0xc1 {
-            expected["said_at"] = source_minute_json();
+            expected["created_at"] = source_minute_json();
         }
         assert_eq!(*row, expected);
     }
@@ -2633,7 +2952,7 @@ async fn memory_inspect_returns_artifact_bundle() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_traced_inspect_matches_status_and_recall() {
+async fn memory_http_contract_inspect_and_recall_preserve_linked_assertions() {
     let (addr, mock) = spawn_scripted_mock(Script::default()).await;
     let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
     let memory_id = INSPECT_MEMORY_ID.to_string();
@@ -2642,11 +2961,16 @@ async fn write_assertion_contract_traced_inspect_matches_status_and_recall() {
     assert_eq!(status, StatusCode::OK, "{inspected}");
     assert_eq!(inspected["memory_id"], memory_id);
     assert_eq!(inspected["text"], ASSERTION_UTTERANCE);
-    assert_eq!(inspected["source_context"]["said_at"], source_minute_json());
-    assert_eq!(inspected["source_context"]["locale"], "en-US");
+    let mut source = inspection_source_json();
+    source["segments"] = json!([]);
+    assert_eq!(inspected["source_context"], source);
     assert_eq!(
-        inspected["artifact"]["record"]["said_at"],
+        inspected["artifact"]["record"]["created_at"],
         source_minute_json()
+    );
+    assert_eq!(
+        inspected["artifact"]["record"]["ingested_at"],
+        "9007199254740995"
     );
     assert_eq!(inspected["artifact"]["record"]["memory_id"], memory_id);
     let request: MemoryInspectRequest = sent(&mock, Opcode::MemoryInspectReq);
@@ -2662,6 +2986,15 @@ async fn write_assertion_contract_traced_inspect_matches_status_and_recall() {
     let schema_generation = &progress["schema_rederivation"]["schema_generation_id"];
     assert_eq!(*schema_generation, "ab".repeat(32));
     let view = &inspected["assertion_inspect"];
+    assert_inspected_assertions(view, schema_generation, &memory_id);
+    assert_recalled_assertions(&state, &mock, &memory_id, &view["assertions"][1]).await;
+}
+
+fn assert_inspected_assertions(
+    view: &serde_json::Value,
+    schema_generation: &serde_json::Value,
+    memory_id: &str,
+) {
     assert_eq!(view["total_assertions"], 2);
     assert_eq!(view["truncated"], false);
     let assertions = view["assertions"].as_array().expect("assertions");
@@ -2694,43 +3027,158 @@ async fn write_assertion_contract_traced_inspect_matches_status_and_recall() {
         assert_eq!(&row["schema_generation_id"], schema_generation);
         assert_eq!(admit["rows"][ordinal]["disposition"]["admitted"], id);
     }
-    let earlier = &assertions[0]["time"]["event_time"]["resolved"];
-    let promoted = &assertions[1]["time"]["event_time"]["resolved"];
-    assert_eq!(earlier["interval"]["start"]["closed"]["civil"]["day"], 8);
-    assert_eq!(promoted["interval"]["start"]["closed"]["civil"]["day"], 10);
-    assert_eq!(promoted["interval"]["end"]["closed"]["civil"]["day"], 11);
-    assert_eq!(promoted["quote"], json!({"start": 30, "end": 38}));
+    let earlier = &assertions[0];
+    let promoted = &assertions[1];
+    let target = &earlier["assertion_id"];
+    let anchor = json!({"target": target, "relation": "after", "offset": {"exact": "P2D"}});
+    let time = json!({
+        "text": "Thursday", "span": {"start": 43, "end": 51}, "value": "2022-11-10",
+        "precision": "day", "zone": "floating", "approximate": false, "anchor": anchor
+    });
+    let quantity = json!({
+        "value": {"value": "2"}, "unit": {"text": "racks", "code": null},
+        "property": "count", "of": null, "approximate": false,
+        "subset_of": {"assertion": target, "ordinal": 0}, "inferred": false, "derived": false,
+        "spans": {"value": {"start": 35, "end": 36}, "unit": {"start": 37, "end": 42}, "of": null}
+    });
+    assert_eq!(earlier["time"]["value"], "2022-11-08");
+    let total = &earlier["circumstances"][0]["value"]["quantity"];
+    assert_eq!(total["value"], json!({"value": "5"}));
+    assert!(total["subset_of"].is_null(), "{total}");
+    assert_eq!(
+        *promoted,
+        json!({
+            "assertion_id": {"memory_id": memory_id, "generation": "9007199254740993", "ordinal": 1},
+            "schema_generation_id": schema_generation,
+            "text": "rechecked 2 racks Thursday",
+            "span": {"start": 25, "end": 51},
+            "kind": "event",
+            "predicate": {
+                "base_form": "recheck", "definition": "examine again for faults", "text": "rechecked",
+                "span": {"start": 25, "end": 34}, "lang": "en", "resolution": "open"
+            },
+            "roles": [],
+            "circumstances": [
+                {"slot": "quantity", "value": {"quantity": quantity}, "citation": {"span": {"start": 35, "end": 42}}},
+                {"slot": "time", "value": {"time": time}, "citation": {"span": {"start": 43, "end": 51}}}
+            ],
+            "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "attribution": [], "links": [{"kind": "part_of", "target": target}],
+            "nested": true, "fallback": "open", "time": time
+        })
+    );
+}
 
-    for include_text in [true, false] {
-        let query = json!({"query": ASSERTION_UTTERANCE, "include_text": include_text}).to_string();
+async fn assert_recalled_assertions(
+    state: &EdgeState,
+    mock: &Script,
+    memory_id: &str,
+    promoted: &serde_json::Value,
+) {
+    let anchor = &promoted["time"]["anchor"];
+    for (include_trace, include_text) in [(false, true), (true, true), (true, false)] {
+        let mut query = json!({"query": ASSERTION_UTTERANCE, "include_text": include_text});
+        if include_trace {
+            query["include_trace"] = json!(true);
+        }
+        let query = query.to_string();
         let (status, recalled) = send(state.clone(), "POST", "/v1/recall", Some(&query)).await;
         assert_eq!(status, StatusCode::OK, "{recalled}");
+        assert_eq!(recalled.get("trace").is_some(), include_trace, "{recalled}");
+        let frames = mock.frames();
+        let last_recall = frames
+            .iter()
+            .rfind(|frame| frame.opcode == Opcode::RecallReq.as_u16())
+            .expect("recall reached Brain");
+        let request: RecallRequest =
+            from_cbor_bytes(request_body(last_recall)).expect("decode recall");
+        assert_eq!(request.trace, include_trace);
+        assert_eq!(request.include_text, include_text);
+        assert_eq!(
+            request.act_as.expect("scoped recall").space,
+            NAMED_KEY_SPACE
+        );
         let hit = &recalled["memories"][0];
         let member = &hit["exchange"][0];
         for row in [hit, member] {
             assert_eq!(row["memory_id"], memory_id);
-            assert_eq!(row["said_at"], source_minute_json());
-            let event = &row["event_time"];
-            assert_eq!(event["assertion_id"], assertions[1]["assertion_id"]);
-            assert_eq!(event["interval"], promoted["interval"]);
-            assert_eq!(event["quote_span"], promoted["quote"]);
+            assert_eq!(row["created_at"], source_minute_json());
+            assert_eq!(row["ingested_at"], "9007199254740995");
+            let assertion = &row["assertion"];
+            assert_eq!(assertion["id"], promoted["assertion_id"]);
+            let time = &assertion["time"];
+            for (bound, day) in [("start", 10), ("end", 11)] {
+                let civil = brain_db_sdk::wire::types::CivilDateTime {
+                    day,
+                    minute: 0,
+                    ..SOURCE_CIVIL
+                };
+                assert_eq!(time[bound], json!({"known": {"civil": civil}}));
+            }
+            assert_eq!(time["precision"], promoted["time"]["precision"]);
+            assert_eq!(time["span"], promoted["time"]["span"]);
+            assert_eq!(&time["anchor"], anchor);
             if include_text {
-                assert_eq!(event["quote"], "Thursday");
+                assert_eq!(time["text"], "Thursday");
             } else {
-                assert!(event.get("quote").is_none(), "{event}");
+                assert!(time.get("text").is_none(), "{time}");
             }
         }
         assert_eq!(member["matched"], true);
         let neighbour = &hit["exchange"][1];
         assert_eq!(neighbour["memory_id"], "171");
         assert_eq!(neighbour["matched"], false);
-        assert!(neighbour.get("said_at").is_none(), "{neighbour}");
-        assert!(neighbour.get("event_time").is_none(), "{neighbour}");
+        assert_eq!(neighbour["ingested_at"], "2");
+        assert!(neighbour.get("created_at").is_none(), "{neighbour}");
+        assert!(neighbour.get("assertion").is_none(), "{neighbour}");
+
+        let unresolved = &recalled["memories"][1];
+        for row in [unresolved, &unresolved["exchange"][0]] {
+            let id = UNRESOLVED_MEMORY_ID.to_string();
+            assert_eq!(row["memory_id"], id);
+            assert_eq!(
+                row["assertion"]["id"],
+                json!({
+                    "memory_id": id, "generation": "9007199254740993", "ordinal": 0
+                })
+            );
+            assert_eq!(row["assertion"]["time"]["start"], "unresolved");
+            assert_eq!(row["assertion"]["time"]["end"], "unresolved");
+            assert!(row.get("created_at").is_none(), "{row}");
+        }
     }
 }
 
 #[tokio::test]
-async fn write_assertion_contract_inspect_distinguishes_omitted_and_empty_sets() {
+async fn inspect_receipt_reports_sampled_admission_diagnostics_and_total() {
+    let (addr, _) = spawn_scripted_mock(Script::default()).await;
+    let (status, inspected) = send(
+        mock_state_for(addr),
+        "GET",
+        &format!("/v1/memories/{INSPECT_MEMORY_ID}/inspect?trace=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    let diagnostics =
+        &inspected["assertion_inspect"]["receipt"]["admit"]["completed"]["diagnostics"];
+    assert_eq!(diagnostics["total"], 65);
+    assert_eq!(diagnostics["returned"], 64);
+    assert_eq!(
+        diagnostics["rows"]
+            .as_array()
+            .expect("diagnostic rows")
+            .len(),
+        64
+    );
+    assert_eq!(
+        diagnostics["rows"][63],
+        json!({"ordinal": 63, "kind": "unresolved_time_anchor"})
+    );
+}
+
+#[tokio::test]
+async fn memory_http_contract_inspect_distinguishes_omitted_empty_and_capped_sets() {
     let (addr, mock) = spawn_scripted_mock(Script::default()).await;
     let state = mock_state_for(addr);
     for (path, trace) in [
@@ -2746,7 +3194,7 @@ async fn write_assertion_contract_inspect_distinguishes_omitted_and_empty_sets()
         assert_eq!(request.trace, trace);
     }
     let path = format!("/v1/memories/{EMPTY_INSPECT_MEMORY_ID}/inspect?trace=true");
-    let (status, body) = send(state, "GET", &path, None).await;
+    let (status, body) = send(state.clone(), "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let view = &body["assertion_inspect"];
     assert_eq!(view["assertions"], json!([]));
@@ -2756,6 +3204,22 @@ async fn write_assertion_contract_inspect_distinguishes_omitted_and_empty_sets()
     assert_eq!(
         view["receipt"]["admit"]["completed"]["outcomes"],
         json!({"rows": [], "total": 0, "returned": 0})
+    );
+    let path = format!("/v1/memories/{CAPPED_INSPECT_MEMORY_ID}/inspect?trace=true");
+    let (status, body) = send(state, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let view = &body["assertion_inspect"];
+    assert_eq!(view["total_assertions"], 65);
+    assert_eq!(view["truncated"], true);
+    let assertions = view["assertions"].as_array().expect("bounded assertions");
+    assert_eq!(assertions.len(), 64);
+    assert_eq!(
+        assertions[63]["assertion_id"],
+        json!({
+            "memory_id": CAPPED_INSPECT_MEMORY_ID.to_string(),
+            "generation": "9007199254740993",
+            "ordinal": 63
+        })
     );
 }
 
@@ -2849,7 +3313,7 @@ async fn unlink_removes_directed_edge() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_graph_fetch_flattens_nodes_and_edges() {
+async fn graph_fetch_preserves_declared_and_open_relation_labels_across_frames() {
     // Two frames: a node in the first, an edge in the tail (EOS + cursor).
     let state = mock_state().await;
     let (status, body) = send(state, "GET", "/v1/graph?limit=10", None).await;
@@ -2859,10 +3323,21 @@ async fn write_assertion_contract_graph_fetch_flattens_nodes_and_edges() {
     assert_eq!(nodes[0]["kind"], "entity");
     assert_eq!(nodes[0]["id"], "07070707-0707-0707-0707-070707070707");
     let edges = body["edges"].as_array().expect("edges array");
-    assert_eq!(edges.len(), 1);
+    assert_eq!(edges.len(), 2);
     assert_eq!(edges[0]["kind"], "relation");
-    assert_eq!(edges[0]["label"], "brain:knows");
-    assert_eq!(edges[0]["polarity"], "affirmed");
+    assert_eq!(
+        edges[0]["label"],
+        json!({"typed": {"relation_type": "tenant:knows"}})
+    );
+    assert_eq!(
+        edges[1]["label"],
+        json!({"typed": {
+            "relation_type": "brain:related_to",
+            "open_label": {"text": "worked alongside", "definition": "collaborated with on assigned work"}
+        }})
+    );
+    assert_eq!(edges[1]["recurrence"], "recurring");
+    assert_eq!(edges[0]["polarity"], "positive");
     assert_eq!(edges[0]["modality"], "permitted");
     assert_eq!(body["next_cursor"], "2aff");
 }
@@ -2896,7 +3371,7 @@ async fn entity_list_returns_page_with_count() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_entity_traverse_flattens_paths() {
+async fn relation_traversal_keeps_open_wording_and_qualifiers() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2911,9 +3386,16 @@ async fn write_assertion_contract_entity_traverse_flattens_paths() {
     let paths = body["paths"].as_array().expect("paths array");
     assert_eq!(paths.len(), 1);
     let steps = paths[0]["steps"].as_array().expect("steps array");
-    assert_eq!(steps[0]["relation_type"], "brain:knows");
-    assert_eq!(steps[0]["polarity"], "affirmed");
-    assert_eq!(steps[0]["modality"], "habitual");
+    assert_eq!(
+        steps[0]["label"],
+        json!({"typed": {
+            "relation_type": "brain:related_to",
+            "open_label": {"text": "worked alongside", "definition": "collaborated with on assigned work"}
+        }})
+    );
+    assert_eq!(steps[0]["recurrence"], "recurring");
+    assert_eq!(steps[0]["polarity"], "positive");
+    assert_eq!(steps[0]["modality"], "actual");
 }
 
 #[tokio::test]
@@ -2946,7 +3428,7 @@ async fn statement_get_returns_detail() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_relation_get_returns_detail() {
+async fn relation_get_preserves_declared_identity_and_qualifiers() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -2956,10 +3438,13 @@ async fn write_assertion_contract_relation_get_returns_detail() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["relation_type"], "brain:knows");
+    assert_eq!(
+        body["label"],
+        json!({"typed": {"relation_type": "tenant:knows"}})
+    );
     assert_eq!(body["from_entity"], "11111111-1111-1111-1111-111111111111");
     assert_eq!(body["to_entity"], "12121212-1212-1212-1212-121212121212");
-    assert_eq!(body["polarity"], "denied");
+    assert_eq!(body["polarity"], "negative");
     assert_eq!(body["modality"], "scheduled");
 }
 
@@ -3207,7 +3692,7 @@ async fn the_subject_header_reaches_brain() {
 }
 
 #[tokio::test]
-async fn delegated_encode_requires_subject_before_forwarding() {
+async fn memory_http_contract_delegated_encode_requires_subject_before_forwarding() {
     let (status, body, seen) = encode_with_headers(r#"{"text":"a memory"}"#, &[]).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -3495,7 +3980,7 @@ const SPACE_REFUSAL_ROUTES: [(&str, &str, Opcode); 2] = [
     ),
 ];
 
-const RELATION_PROPERTIES_BODY: &str = r#"{"relation_type":"brain:knows","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212","properties":"0a0b"}"#;
+const RELATION_PROPERTIES_BODY: &str = r#"{"relation_type":"worked alongside","definition":"collaborated on assigned work","from_entity":"11111111-1111-1111-1111-111111111111","to_entity":"12121212-1212-1212-1212-121212121212","properties":"0a0b"}"#;
 const RELATION_SUPERSEDE_PATH: &str =
     "/v1/relations/10101010-1010-1010-1010-101010101010/supersede";
 
@@ -3678,7 +4163,7 @@ async fn exact_space_refusals_reach_the_caller_as_400_with_the_message_intact() 
 }
 
 #[tokio::test]
-async fn relation_properties_space_refusal_uses_the_engine_code() {
+async fn relation_writes_forward_open_wording_and_preserve_engine_refusals() {
     for (path, opcode, message) in [
         (
             "/v1/relations",
@@ -3705,14 +4190,17 @@ async fn relation_properties_space_refusal_uses_the_engine_code() {
             let (status, json, handle) =
                 scripted(script, "POST", path, Some(RELATION_PROPERTIES_BODY)).await;
             assert_eq!(handle.opcodes(), vec![opcode.as_u16()], "{path}");
-            let properties = if opcode == Opcode::RelationCreateReq {
-                sent::<RelationCreateRequest>(&handle, opcode).properties_blob
+            let relation = if opcode == Opcode::RelationCreateReq {
+                sent::<RelationCreateRequest>(&handle, opcode)
             } else {
-                sent::<RelationSupersedeRequest>(&handle, opcode)
-                    .new_relation
-                    .properties_blob
+                sent::<RelationSupersedeRequest>(&handle, opcode).new_relation
             };
-            assert_eq!(properties, vec![0x0a, 0x0b], "{path}");
+            assert_eq!(relation.relation_type, "worked alongside");
+            assert_eq!(
+                relation.definition.as_deref(),
+                Some("collaborated on assigned work")
+            );
+            assert_eq!(relation.properties_blob, vec![0x0a, 0x0b], "{path}");
             assert_validation_refusal(path, status, &json, &message, engine_code);
         }
     }
@@ -4512,10 +5000,10 @@ async fn passthrough_malformed_traceparent() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_encode_preserves_optional_speaker() {
+async fn memory_http_contract_encode_preserves_optional_creator() {
     for (body, expected) in [
         (
-            r#"{"text":"remember this","source_context":{"speaker":"Ada"}}"#,
+            r#"{"text":"remember this","source_context":{"creator":"Ada"}}"#,
             Some("Ada"),
         ),
         (r#"{"text":"remember this"}"#, None),
@@ -4531,7 +5019,7 @@ async fn write_assertion_contract_encode_preserves_optional_speaker() {
             request
                 .source_context
                 .as_ref()
-                .and_then(|source| source.speaker.as_deref()),
+                .and_then(|source| source.creator.as_deref()),
             expected
         );
         assert_eq!(request.source_context.is_some(), expected.is_some());
@@ -4540,16 +5028,21 @@ async fn write_assertion_contract_encode_preserves_optional_speaker() {
 }
 
 #[tokio::test]
-async fn write_assertion_contract_encode_forwards_scoped_source_context() {
-    for locale in [None, Some("en-US")] {
+async fn memory_http_contract_encode_forwards_scoped_source_context() {
+    use brain_db_sdk::wire::types::{Attachment, Audience, Source};
+
+    for submitter in [None, Some("Lin")] {
         let mut source = json!({
-            "said_at": source_minute_json(),
-            "speaker": "Ada", "listener": "Sam",
-            "document": {"id": "shift-23", "title": "Shift log"},
-            "attachments": [{"kind": "image", "caption": "Rack photo"}]
+            "created_at": source_minute_json(),
+            "creator": "Ada",
+            "audience": [{"agent": "Sam", "primary": true}, {"agent": "Jo", "primary": false}],
+            "source": {"id": "shift-23", "title": "Shift log", "part_of": "operations"},
+            "attachments": [{"media_type": "image/jpeg", "text": "Rack photo"}]
         });
-        if let Some(locale) = locale {
-            source["locale"] = json!(locale);
+        if let Some(submitter) = submitter {
+            source["submitter"] = json!(submitter);
+            source["lang"] = json!("en");
+            source["region"] = json!("US");
         }
         let input = json!({"text": ASSERTION_UTTERANCE, "source_context": source}).to_string();
         let (status, body, requests) =
@@ -4564,33 +5057,57 @@ async fn write_assertion_contract_encode_forwards_scoped_source_context() {
         assert_eq!(actor.space, "support-bot");
         assert_eq!(actor.subject, "end-user-42");
         let source = request.source_context.as_ref().expect("source context");
-        assert_eq!(source.said_at, Some(SOURCE_MINUTE));
-        assert_eq!(source.locale.as_deref(), locale);
-        assert_eq!(source.speaker.as_deref(), Some("Ada"));
-        assert_eq!(source.listener.as_deref(), Some("Sam"));
-        let document = source.document.as_ref().expect("source document");
-        assert_eq!(document.id.as_deref(), Some("shift-23"));
-        assert_eq!(document.title.as_deref(), Some("Shift log"));
-        let [attachment] = source.attachments.as_slice() else {
-            panic!("expected one attachment");
-        };
-        assert_eq!(attachment.kind, "image");
-        assert_eq!(attachment.caption.as_deref(), Some("Rack photo"));
+        assert_eq!(source.created_at, Some(SOURCE_MINUTE));
+        assert_eq!(source.creator.as_deref(), Some("Ada"));
+        assert_eq!(source.submitter.as_deref(), submitter);
+        assert_eq!(source.lang.as_deref(), submitter.map(|_| "en"));
+        assert_eq!(source.region.as_deref(), submitter.map(|_| "US"));
+        assert_eq!(
+            source.audience,
+            [
+                Audience {
+                    agent: "Sam".into(),
+                    primary: true
+                },
+                Audience {
+                    agent: "Jo".into(),
+                    primary: false
+                },
+            ]
+        );
+        assert_eq!(
+            source.source,
+            Some(Source {
+                id: Some("shift-23".into()),
+                title: Some("Shift log".into()),
+                part_of: Some("operations".into()),
+            })
+        );
+        assert_eq!(
+            source.attachments,
+            [Attachment {
+                media_type: "image/jpeg".into(),
+                text: "Rack photo".into(),
+            }]
+        );
     }
 }
 
 #[tokio::test]
-async fn write_assertion_contract_encode_keeps_exact_signed_decimal_instants() {
-    use brain_db_sdk::wire::types::TimePrecision;
+async fn memory_http_contract_encode_keeps_exact_signed_decimal_instants() {
+    use brain_db_sdk::wire::types::ZoneOffset;
 
     for (nanos, zone) in [
         (-9_007_199_254_740_993_i128, None),
         (9_007_199_254_740_993, Some(86_399)),
     ] {
-        let input = json!({"text": ASSERTION_UTTERANCE, "source_context": {"said_at": {
-            "instant": {"nanos": nanos.to_string(), "precision": "nanos", "zone": zone}
-        }}})
-        .to_string();
+        let mut created_at = json!({"value": {"instant": nanos.to_string()}, "precision": "nanos"});
+        if let Some(offset) = zone {
+            created_at["zone"] = json!({"offset": offset});
+        }
+        let input =
+            json!({"text": ASSERTION_UTTERANCE, "source_context": {"created_at": created_at}})
+                .to_string();
         let (status, body, requests) =
             encode_with_headers(&input, &[("x-brain-subject", "end-user-42")]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -4602,40 +5119,43 @@ async fn write_assertion_contract_encode_keeps_exact_signed_decimal_instants() {
                 .source_context
                 .as_ref()
                 .expect("source context")
-                .said_at,
-            Some(SourceTime::Instant {
-                nanos,
+                .created_at,
+            Some(CreatedAt {
+                value: TimePoint::Instant(nanos),
                 precision: TimePrecision::Nanos,
-                zone
+                zone: zone.map(|offset| Zone::Offset(
+                    ZoneOffset::try_from(offset).expect("valid offset")
+                )),
             })
         );
     }
 }
 
 #[tokio::test]
-async fn write_assertion_contract_encode_refuses_invalid_source_before_forwarding() {
+async fn memory_http_contract_encode_refuses_invalid_source_time_before_forwarding() {
     let mut invalid_date = source_minute_json();
-    invalid_date["civil"]["dt"]["month"] = json!(2);
-    invalid_date["civil"]["dt"]["day"] = json!(29);
+    invalid_date["value"]["civil"]["month"] = json!(2);
+    invalid_date["value"]["civil"]["day"] = json!(29);
     let mut invalid_precision = source_minute_json();
-    invalid_precision["civil"]["precision"] = json!("invalid");
-    let invalid_zone = json!({"instant": {"nanos": "1", "precision": "nanos", "zone": 86_400}});
-    let mut civil_with_zone = source_minute_json();
-    civil_with_zone["civil"]["zone"] = json!(0);
+    invalid_precision["precision"] = json!("invalid");
+    let invalid_zone =
+        json!({"value": {"instant": "1"}, "precision": "nanos", "zone": {"offset": 86_400}});
+    let floating_instant =
+        json!({"value": {"instant": "1"}, "precision": "nanos", "zone": "floating"});
     for input in [
-        json!({"text": "a memory", "source_context": {"said_at": invalid_date}}),
-        json!({"text": "a memory", "source_context": {"said_at": invalid_precision}}),
-        json!({"text": "a memory", "source_context": {"said_at": invalid_zone}}),
-        json!({"text": "a memory", "source_context": {"said_at": civil_with_zone}}),
-        json!({"text": "a memory", "source_context": {"locale": "en_US"}}),
+        json!({"text": "a memory", "source_context": {"created_at": invalid_date}}),
+        json!({"text": "a memory", "source_context": {"created_at": invalid_precision}}),
+        json!({"text": "a memory", "source_context": {"created_at": invalid_zone}}),
+        json!({"text": "a memory", "source_context": {"created_at": floating_instant}}),
+        json!({"text": "a memory", "source_context": {"lang": "en_US"}}),
         json!({"text": "a memory", "occurred_at_unix_nanos": 1}),
         json!({"text": "a memory", "occurred_at_unix_nanos": null}),
-        json!({"text": "a memory", "source_context": {"said_at": {"instant": {
-            "nanos": "170141183460469231731687303715884105728", "precision": "nanos"
-        }}}}),
-        json!({"text": "a memory", "source_context": {"said_at": {"instant": {
-            "nanos": 1, "precision": "nanos"
-        }}}}),
+        json!({"text": "a memory", "source_context": {"created_at": {
+            "value": {"instant": "170141183460469231731687303715884105728"}, "precision": "nanos"
+        }}}),
+        json!({"text": "a memory", "source_context": {"created_at": {
+            "value": {"instant": 1}, "precision": "nanos"
+        }}}),
     ] {
         let (status, body, requests) =
             encode_with_headers(&input.to_string(), &[("x-brain-subject", "end-user-42")]).await;
@@ -4651,45 +5171,183 @@ async fn write_assertion_contract_encode_refuses_invalid_source_before_forwardin
 }
 
 #[tokio::test]
-async fn write_assertion_contract_direct_vector_forwards_source_and_vector() {
+async fn memory_http_contract_direct_vector_forwards_source_and_vector() {
     use brain_db_sdk::wire::cbor::le_bytes_to_f32_vec;
     use brain_db_sdk::wire::types::EncodeVectorDirectRequest;
 
-    let refusal = invalid_argument("direct vector fixture refusal");
     let input = json!({
         "text": ASSERTION_UTTERANCE,
-        "source_context": {"said_at": source_minute_json(), "locale": "en-US"},
+        "source_context": inspection_source_json(),
         "vector": [0.25, -0.5],
         "model_fingerprint": "0123456789abcdef0123456789abcdef"
     })
     .to_string();
     let (status, body, mock) = scripted(
-        Script::refusing(&refusal),
+        Script::default(),
         "POST",
         "/v1/memories/vector",
         Some(&input),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["engine_code"], "invalid_argument");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ingested_at"], "1700000000");
+    assert_eq!(body["memory_id"], "12345");
     assert_eq!(mock.opcodes(), [Opcode::EncodeVectorDirectReq.as_u16()]);
     let frames = mock.frames();
     let bytes = request_body(&frames[0]);
     let (request, consumed) =
         from_cbor_prefix::<EncodeVectorDirectRequest>(bytes).expect("decode direct vector request");
     assert_eq!(request.text, ASSERTION_UTTERANCE);
-    assert_eq!(
-        request.source_context,
-        Some(SourceContext {
-            said_at: Some(SOURCE_MINUTE),
-            locale: Some("en-US".into()),
-            ..SourceContext::default()
-        })
-    );
+    assert_eq!(request.source_context, Some(inspection_source()));
     assert_eq!(
         le_bytes_to_f32_vec(&bytes[consumed..]).expect("trailing embedding"),
         [0.25, -0.5]
     );
+}
+
+#[tokio::test]
+async fn memory_http_contract_writes_enforce_source_keys_and_attachment_cap() {
+    use brain_db_sdk::wire::types::EncodeVectorDirectRequest;
+
+    let (addr, mock) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    let attachment = json!({"media_type": "text/plain", "text": "Shift note"});
+    let attachments = vec![attachment.clone(); 16];
+    let mut oversize = attachments.clone();
+    oversize.push(attachment);
+    for (path, opcode) in [
+        ("/v1/memories", Opcode::EncodeReq),
+        ("/v1/memories/vector", Opcode::EncodeVectorDirectReq),
+    ] {
+        let mut input = json!({"text": ASSERTION_UTTERANCE});
+        if opcode == Opcode::EncodeVectorDirectReq {
+            input["vector"] = json!([0.25, -0.5]);
+            input["model_fingerprint"] = json!("0123456789abcdef0123456789abcdef");
+        }
+
+        let mut valid = input.clone();
+        valid["source_context"] = json!({"attachments": attachments});
+        let (status, body) = send(state.clone(), "POST", path, Some(&valid.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["ingested_at"], "1700000000");
+        let source = if opcode == Opcode::EncodeReq {
+            sent::<EncodeRequest>(&mock, opcode).source_context
+        } else {
+            let frames = mock.frames();
+            let frame = frames
+                .iter()
+                .find(|frame| frame.opcode == opcode.as_u16())
+                .expect("vector write reached Brain");
+            from_cbor_prefix::<EncodeVectorDirectRequest>(request_body(frame))
+                .expect("decode vector write")
+                .0
+                .source_context
+        }
+        .expect("source context");
+        assert_eq!(source.attachments.len(), 16);
+        assert!(source.created_at.is_none());
+
+        let before = mock.opcodes();
+        for (field, source) in [
+            ("unexpected_key", json!({"unexpected_key": true})),
+            ("ingested_at", json!({"ingested_at": null})),
+            ("attachments", json!({"attachments": oversize})),
+        ] {
+            let mut invalid = input.clone();
+            invalid["source_context"] = source;
+            let (status, body) =
+                send(state.clone(), "POST", path, Some(&invalid.to_string())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+            assert_eq!(body["code"], "validation.failed", "{path}: {body}");
+            assert!(
+                body["detail"].as_str().unwrap().contains(field),
+                "{path}: {body}"
+            );
+        }
+        let mut unknown = valid.clone();
+        unknown["unexpected_key"] = json!(true);
+        let (status, body) = send(state.clone(), "POST", path, Some(&unknown.to_string())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+        assert_eq!(body["code"], "validation.failed", "{path}: {body}");
+        assert!(body["detail"].as_str().unwrap().contains("unexpected_key"));
+        for clock in [json!("9007199254740995"), serde_json::Value::Null] {
+            let mut invalid = valid.clone();
+            invalid["ingested_at"] = clock;
+            let (status, body) =
+                send(state.clone(), "POST", path, Some(&invalid.to_string())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+            assert_eq!(body["code"], "validation.failed", "{path}: {body}");
+            assert!(
+                body["detail"].as_str().unwrap().contains("ingested_at"),
+                "{path}: {body}"
+            );
+        }
+        assert_eq!(
+            mock.opcodes(),
+            before,
+            "invalid writes must not reach Brain"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_http_contract_preserves_auth_and_native_scope_refusals() {
+    let refusal = ErrorResponse {
+        code: ErrorCodeWire::SpaceRequired,
+        category: ErrorCategoryWire::Validation,
+        message: "memory operation requires an exact space".into(),
+        details: None,
+        retry_after_ms: None,
+    };
+    let (addr, mock) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+    let standalone = EdgeState::new(config(addr));
+    let scoped = mock_state_for(addr);
+    for (method, path, input, opcode) in [
+        (
+            "POST",
+            "/v1/memories",
+            Some(r#"{"text":"Shift note"}"#),
+            Opcode::EncodeReq,
+        ),
+        (
+            "POST",
+            "/v1/memories/vector",
+            Some(SPACE_REFUSAL_ROUTES[1].1),
+            Opcode::EncodeVectorDirectReq,
+        ),
+        (
+            "GET",
+            "/v1/memories/99/inspect?trace=true",
+            None,
+            Opcode::MemoryInspectReq,
+        ),
+        (
+            "POST",
+            "/v1/recall",
+            Some(r#"{"query":"checks","include_trace":true}"#),
+            Opcode::RecallReq,
+        ),
+    ] {
+        let before = mock.opcodes();
+        let (status, body) = send(standalone.clone(), method, path, input).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+        assert_eq!(body["code"], "auth.missing_key", "{path}: {body}");
+        assert!(body.get("engine_code").is_none(), "{path}: {body}");
+        assert_eq!(
+            mock.opcodes(),
+            before,
+            "unauthenticated requests must not reach Brain"
+        );
+
+        let (status, body) = send(scoped.clone(), method, path, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], "scope.space_required", "{path}: {body}");
+        assert_eq!(body["engine_code"], "space_required", "{path}: {body}");
+        assert_eq!(
+            mock.opcodes().strip_prefix(before.as_slice()),
+            Some([opcode.as_u16()].as_slice())
+        );
+    }
 }
 
 #[tokio::test]
@@ -4710,7 +5368,7 @@ async fn passthrough_encode_keeps_every_field() {
         body,
         json!({
             "memory_id": "12345", "was_deduplicated": false, "salience": 0.42,
-            "kind": "semantic", "created_at_unix_nanos": 1_700_000_000, "auto_edges_added": 2,
+            "kind": "semantic", "ingested_at": "1700000000", "auto_edges_added": 2,
             "lsn": 1, "space_id": "11000000-0000-0000-0000-00000000002a", "session_id": 17,
             "edges_out_count": 2, "embedding_model_fp": "42424242424242424242424242424242",
             "pending_stages": ["extractor"], "has_active_schema": true,
@@ -4766,10 +5424,10 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(
         body["memories"][0],
         json!({
-            "memory_id": "170", "text": "first hit", "speaker": "Ada", "similarity_score": 0.0,
+            "memory_id": "170", "text": "first hit", "creator": "Ada", "similarity_score": 0.0,
             "confidence": 0.8, "salience": 0.5, "kind": "semantic",
             "space_id": null, "session_id": 0,
-            "created_at_unix_nanos": 1, "last_accessed_at_unix_nanos": 1,
+            "ingested_at": "1", "last_accessed_at_unix_nanos": 1,
             "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
             "matched_statements": [
                 {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64},
@@ -4777,7 +5435,7 @@ async fn passthrough_recall_keeps_every_field() {
             ],
             "exchange": [{
                 "memory_id": "170", "text": "first hit",
-                "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
+                "ingested_at": "1", "creator": "Ada", "matched": true
             }],
             "rerank_score": 4.25, "salience_initial": 0.5, "access_count": 0,
             "lsn": 1, "flags": 0, "consolidated_at_unix_nanos": null,
@@ -4785,7 +5443,7 @@ async fn passthrough_recall_keeps_every_field() {
         })
     );
     assert_eq!(body["memories"][1]["matched_statements"], json!([]));
-    assert_eq!(body["memories"][1]["speaker"], json!(null));
+    assert_eq!(body["memories"][1]["creator"], json!(null));
 }
 
 #[tokio::test]
@@ -4803,7 +5461,7 @@ async fn recall_text_opt_out_keeps_exchange_identity() {
         body["memories"][0]["exchange"],
         json!([{
             "memory_id": "170", "text": null,
-            "created_at_unix_nanos": 1, "speaker": "Ada", "matched": true
+            "ingested_at": "1", "creator": "Ada", "matched": true
         }])
     );
 }

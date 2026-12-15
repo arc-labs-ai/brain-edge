@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use brain_db_sdk::wire::envelope::{ProviderUsage, ReceiptOutcome, SchemaDecl};
 use brain_db_sdk::wire::opcode::Opcode;
 use brain_db_sdk::wire::types::{
-    AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRowView, AdmitReceiptView,
-    AssertionId, ComposeReceiptView, DerivationReceiptView, DetectReceiptView, ErrorCodeWire,
-    ReceiptRows, SlotDowngradeView,
+    AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRowView,
+    AdmitReceiptView, AssertionId, ComposeReceiptView, DerivationReceiptView, DetectReceiptView,
+    ErrorCodeWire, ReceiptRows, SlotDowngradeView,
 };
 use brain_db_sdk::{BrainError, Receipt};
 use serde::de::value::{Error as DecodeError, U16Deserializer};
@@ -314,6 +314,7 @@ pub enum AdmitReceiptDto {
     Completed {
         outcomes: ReceiptRows<AdmitReceiptRowDto>,
         downgrades: ReceiptRows<SlotDowngradeView>,
+        diagnostics: ReceiptRows<AdmissionDiagnostic>,
     },
 }
 
@@ -325,6 +326,7 @@ impl From<AdmitReceiptView> for AdmitReceiptDto {
             AdmitReceiptView::Completed {
                 outcomes,
                 downgrades,
+                diagnostics,
             } => Self::Completed {
                 outcomes: ReceiptRows::new(
                     outcomes
@@ -337,6 +339,7 @@ impl From<AdmitReceiptView> for AdmitReceiptDto {
                 )
                 .expect("projecting each outcome preserves the validated receipt counts"),
                 downgrades,
+                diagnostics,
             },
         }
     }

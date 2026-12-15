@@ -11,10 +11,12 @@
 
 use brain_db_sdk::wire::types::{
     EdgeKindWire, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
-    GraphNode, GraphNodeKindWire, LinkResponse, Modality, Polarity, UnlinkResponse, WireMemoryId,
+    GraphNode, GraphNodeKindWire, LinkResponse, Modality, Polarity, Recurrence, UnlinkResponse,
+    WireMemoryId,
 };
 use serde::{Deserialize, Serialize};
 
+use super::relation::RelationIdentityDto;
 use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, uuid_string};
 
 /// Parse an edge-kind name to its wire variant; only the exact snake_case
@@ -245,15 +247,23 @@ pub struct GraphEdgeDto {
     pub from_id: String,
     pub to_id: String,
     pub kind: &'static str,
-    /// Predicate / relation-type label; empty for `mentions`. For a
-    /// memory↔memory edge it repeats the kind name, so a renderer can label
-    /// every edge uniformly off `label`.
-    pub label: String,
-    /// Relation edges carry both qualifiers.
+    /// Relation projection identity or the display label of a non-relation edge.
+    #[serde(flatten)]
+    identity: GraphEdgeIdentityDto,
+    /// Relation edges carry polarity, modality and recurrence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polarity: Option<Polarity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modality: Option<Modality>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Recurrence>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum GraphEdgeIdentityDto {
+    Relation(RelationIdentityDto),
+    Display { label: String },
 }
 
 impl From<GraphEdge> for GraphEdgeDto {
@@ -279,9 +289,13 @@ impl From<GraphEdge> for GraphEdgeDto {
             from_id: node_id_str(&e.from_id, from_kind),
             to_id: node_id_str(&e.to_id, to_kind),
             kind,
-            label: e.label,
+            identity: match e.relation {
+                Some(identity) => GraphEdgeIdentityDto::Relation(identity.into()),
+                None => GraphEdgeIdentityDto::Display { label: e.label },
+            },
             polarity: e.polarity,
             modality: e.modality,
+            recurrence: e.recurrence,
         }
     }
 }
@@ -400,8 +414,10 @@ mod graph_tests {
                 to_id: b,
                 kind,
                 label: name.to_string(),
+                relation: None,
                 polarity: None,
                 modality: None,
+                recurrence: None,
             });
             assert_eq!(e.kind, name, "kind {kind:?}");
             // Both ends are memories → 128-bit decimals, never UUIDs.
@@ -452,8 +468,10 @@ mod graph_tests {
             to_id: ent,
             kind: GraphEdgeKindWire::Mentions,
             label: String::new(),
+            relation: None,
             polarity: None,
             modality: None,
+            recurrence: None,
         });
         assert_eq!(e.kind, "mentions");
         assert_eq!(e.from_id, "7"); // memory → decimal
@@ -462,15 +480,24 @@ mod graph_tests {
 
     #[test]
     fn relation_edge_both_ends_uuid() {
+        use brain_db_sdk::wire::types::{RelationIdentity, TypedRelationIdentity};
+
         let a = [0x01u8; 16];
         let b = [0x02u8; 16];
         let e = GraphEdgeDto::from(GraphEdge {
             from_id: a,
             to_id: b,
             kind: GraphEdgeKindWire::Relation,
-            label: "brain:works_at".into(),
-            polarity: Some(Polarity::Affirmed),
+            label: "test:assigned_to".into(),
+            relation: Some(RelationIdentity::Typed(TypedRelationIdentity {
+                relation_id: [0x03; 16],
+                relation_type: "test:assigned_to".into(),
+                assertion_id: None,
+                open_label: None,
+            })),
+            polarity: Some(Polarity::Positive),
             modality: Some(Modality::Actual),
+            recurrence: Some(Recurrence::Single),
         });
         assert_eq!(e.kind, "relation");
         assert!(e.from_id.contains('-') && e.to_id.contains('-'));

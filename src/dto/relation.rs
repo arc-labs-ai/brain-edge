@@ -2,17 +2,20 @@
 //! `/v1/relations/{id}` verb and `/v1/entities/{id}/relations` (list by
 //! direction).
 //!
-//! Deliberately identical to the Arc cloud gateway's contract. Ids are
-//! canonical UUID strings.
+//! Typed relation and entity IDs are canonical UUID strings. Open projections
+//! are identified by their source assertion and projection ordinal.
 
 use brain_db_sdk::wire::types::{
-    EvidenceRefWire, Modality, Polarity, RelationCreateRequest, RelationCreateResponse,
-    RelationGetRequest, RelationListFromRequest, RelationListFromResponseFrame,
+    EvidenceRefWire, GenericRelationIdentity, GenericRelationSlot, Modality, OpenRelationLabel,
+    Polarity, Recurrence, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
+    RelationIdentity, RelationListFromRequest, RelationListFromResponseFrame,
     RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
     RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
+    TypedRelationIdentity,
 };
 use serde::{Deserialize, Serialize};
 
+use super::receipt::AssertionIdDto;
 use super::statement::RetireReasonDto;
 use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
 
@@ -29,21 +32,94 @@ const fn default_follow_supersession() -> bool {
     true
 }
 
-/// A read-side relation view in the public JSON contract. Ids are UUID strings.
+/// The label and identity shared by relation reads and graph exports.
+#[derive(Debug, Serialize)]
+pub struct RelationIdentityDto {
+    label: RelationLabelDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assertion_id: Option<AssertionIdDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordinal: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RelationLabelDto {
+    Typed {
+        relation_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        open_label: Option<OpenRelationLabel>,
+    },
+    Generic {
+        slot: GenericRelationSlot,
+        base_form: String,
+        definition: String,
+        lang: String,
+    },
+}
+
+impl From<TypedRelationIdentity> for RelationIdentityDto {
+    fn from(identity: TypedRelationIdentity) -> Self {
+        Self {
+            label: RelationLabelDto::Typed {
+                relation_type: identity.relation_type,
+                open_label: identity.open_label,
+            },
+            relation_id: Some(uuid_string(&identity.relation_id)),
+            assertion_id: identity.assertion_id.map(AssertionIdDto::from),
+            ordinal: None,
+        }
+    }
+}
+
+impl From<GenericRelationIdentity> for RelationIdentityDto {
+    fn from(identity: GenericRelationIdentity) -> Self {
+        Self {
+            label: RelationLabelDto::Generic {
+                slot: identity.slot,
+                base_form: identity.base_form,
+                definition: identity.definition,
+                lang: identity.lang,
+            },
+            relation_id: None,
+            assertion_id: Some(AssertionIdDto::from(identity.assertion_id)),
+            ordinal: Some(identity.ordinal),
+        }
+    }
+}
+
+impl From<RelationIdentity> for RelationIdentityDto {
+    fn from(identity: RelationIdentity) -> Self {
+        match identity {
+            RelationIdentity::Typed(typed) => typed.into(),
+            RelationIdentity::Generic(generic) => generic.into(),
+        }
+    }
+}
+
+/// A read-side projection shared by relation detail and both list directions.
 #[derive(Debug, Serialize)]
 pub struct RelationDetailDto {
-    /// The relation id (UUID).
-    pub relation_id: String,
-    /// The relation type (`namespace:name`).
-    pub relation_type: String,
-    /// Whether the relation is affirmed or denied.
+    #[serde(flatten)]
+    identity: RelationIdentityDto,
+    /// Whether the assertion is positive or negative.
     pub polarity: Polarity,
     /// The modality of the relation assertion.
     pub modality: Modality,
+    /// Whether the assertion describes one instance or a recurring pattern.
+    pub recurrence: Recurrence,
     /// The `from` endpoint entity (UUID).
     pub from_entity: String,
     /// The `to` endpoint entity (UUID).
     pub to_entity: String,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    typed: Option<TypedRelationDetailsDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct TypedRelationDetailsDto {
     /// Confidence in `[0,1]`.
     pub confidence: f32,
     /// Bi-temporal validity start (unix nanos).
@@ -82,26 +158,40 @@ pub struct RelationDetailDto {
 
 impl From<RelationView> for RelationDetailDto {
     fn from(v: RelationView) -> Self {
-        Self {
-            relation_id: uuid_string(&v.relation_id),
-            relation_type: v.relation_type,
-            polarity: v.polarity,
-            modality: v.modality,
-            from_entity: uuid_string(&v.from_entity),
-            to_entity: uuid_string(&v.to_entity),
-            confidence: v.confidence,
-            valid_from_unix_nanos: v.valid_from_unix_nanos,
-            valid_to_unix_nanos: v.valid_to_unix_nanos,
-            is_symmetric: v.flags & RELATION_FLAG_SYMMETRIC != 0,
-            tombstoned: v.tombstoned,
-            properties: (!v.properties_blob.is_empty()).then(|| hex_encode(&v.properties_blob)),
-            version: v.version,
-            superseded_by: optional_uuid(&v.superseded_by),
-            supersedes: optional_uuid(&v.supersedes),
-            chain_root: uuid_string(&v.chain_root),
-            extractor_id: v.extractor_id,
-            extracted_at_unix_nanos: v.extracted_at_unix_nanos,
-            tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
+        match v {
+            RelationView::Typed(v) => Self {
+                identity: v.identity.into(),
+                polarity: v.polarity,
+                modality: v.modality,
+                recurrence: v.recurrence,
+                from_entity: uuid_string(&v.from_entity),
+                to_entity: uuid_string(&v.to_entity),
+                typed: Some(TypedRelationDetailsDto {
+                    confidence: v.confidence,
+                    valid_from_unix_nanos: v.valid_from_unix_nanos,
+                    valid_to_unix_nanos: v.valid_to_unix_nanos,
+                    is_symmetric: v.flags & RELATION_FLAG_SYMMETRIC != 0,
+                    tombstoned: v.tombstoned,
+                    properties: (!v.properties_blob.is_empty())
+                        .then(|| hex_encode(&v.properties_blob)),
+                    version: v.version,
+                    superseded_by: optional_uuid(&v.superseded_by),
+                    supersedes: optional_uuid(&v.supersedes),
+                    chain_root: uuid_string(&v.chain_root),
+                    extractor_id: v.extractor_id,
+                    extracted_at_unix_nanos: v.extracted_at_unix_nanos,
+                    tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
+                }),
+            },
+            RelationView::Generic(v) => Self {
+                identity: v.identity.into(),
+                polarity: v.polarity,
+                modality: v.modality,
+                recurrence: v.recurrence,
+                from_entity: uuid_string(&v.from_entity),
+                to_entity: uuid_string(&v.to_entity),
+                typed: None,
+            },
         }
     }
 }
@@ -234,34 +324,6 @@ fn tail_cursor(last: Option<&[u8]>) -> Option<String> {
     last.filter(|c| !c.is_empty()).map(hex_encode)
 }
 
-/// Split the streamed `RELATION_LIST_FROM` frames into the flattened views and
-/// the page's resume cursor.
-///
-/// Split rather than folded straight into the DTO because the handler resolves
-/// endpoint display names from the views before it can build one. Written once
-/// per direction because the two verbs stream structurally identical frames
-/// under distinct types.
-pub fn split_from_frames(
-    frames: Vec<RelationListFromResponseFrame>,
-) -> (Vec<RelationView>, Option<String>) {
-    let next_cursor = tail_cursor(frames.last().map(|f| f.next_cursor.as_slice()));
-    (
-        frames.into_iter().flat_map(|f| f.items).collect(),
-        next_cursor,
-    )
-}
-
-/// Split the streamed `RELATION_LIST_TO` frames. See [`split_from_frames`].
-pub fn split_to_frames(
-    frames: Vec<RelationListToResponseFrame>,
-) -> (Vec<RelationView>, Option<String>) {
-    let next_cursor = tail_cursor(frames.last().map(|f| f.next_cursor.as_slice()));
-    (
-        frames.into_iter().flat_map(|f| f.items).collect(),
-        next_cursor,
-    )
-}
-
 /// `GET /v1/entities/{id}/relations` response: a page of relations plus its
 /// count.
 #[derive(Debug, Serialize)]
@@ -276,10 +338,8 @@ pub struct ListRelationsResponseDto {
 }
 
 impl ListRelationsResponseDto {
-    /// Assemble from the flattened relation-list views.
-    pub fn from_views(views: Vec<RelationView>, next_cursor: Option<String>) -> Self {
-        let relations: Vec<RelationDetailDto> =
-            views.into_iter().map(RelationDetailDto::from).collect();
+    fn from_views(views: impl Iterator<Item = RelationView>, next_cursor: Option<String>) -> Self {
+        let relations: Vec<_> = views.map(RelationDetailDto::from).collect();
         let count = relations.len();
         Self {
             relations,
@@ -289,18 +349,37 @@ impl ListRelationsResponseDto {
     }
 }
 
+impl From<Vec<RelationListFromResponseFrame>> for ListRelationsResponseDto {
+    fn from(frames: Vec<RelationListFromResponseFrame>) -> Self {
+        let next_cursor = tail_cursor(frames.last().map(|f| f.next_cursor.as_slice()));
+        Self::from_views(frames.into_iter().flat_map(|f| f.items), next_cursor)
+    }
+}
+
+impl From<Vec<RelationListToResponseFrame>> for ListRelationsResponseDto {
+    fn from(frames: Vec<RelationListToResponseFrame>) -> Self {
+        let next_cursor = tail_cursor(frames.last().map(|f| f.next_cursor.as_slice()));
+        Self::from_views(frames.into_iter().flat_map(|f| f.items), next_cursor)
+    }
+}
+
 #[cfg(test)]
 mod relation_tests {
     use super::*;
-    use brain_db_sdk::wire::types::EvidenceRefWire;
+    use brain_db_sdk::wire::types::TypedRelationView;
 
     fn sample_view(flags: u32) -> RelationView {
-        RelationView {
-            relation_id: [0x01u8; 16],
+        RelationView::Typed(TypedRelationView {
+            identity: TypedRelationIdentity {
+                relation_id: [0x01u8; 16],
+                relation_type: "test:assigned_to".into(),
+                assertion_id: None,
+                open_label: None,
+            },
             chain_root: [0u8; 16],
-            relation_type: "brain:works_at".into(),
-            polarity: Polarity::Denied,
+            polarity: Polarity::Negative,
             modality: Modality::Scheduled,
+            recurrence: Recurrence::Single,
             from_entity: [0x02u8; 16],
             to_entity: [0x03u8; 16],
             properties_blob: Vec::new(),
@@ -316,18 +395,18 @@ mod relation_tests {
             tombstoned: false,
             tombstoned_at_unix_nanos: 0,
             flags,
-        }
+        })
     }
 
     #[test]
     fn detail_reads_symmetric_from_flags_and_uuidifies() {
         let dto = RelationDetailDto::from(sample_view(RELATION_FLAG_SYMMETRIC));
-        assert!(dto.is_symmetric);
-        assert!(dto.relation_id.contains('-'));
+        assert!(dto.typed.unwrap().is_symmetric);
+        assert!(dto.identity.relation_id.unwrap().contains('-'));
         assert!(dto.from_entity.contains('-') && dto.to_entity.contains('-'));
 
         let dto = RelationDetailDto::from(sample_view(0));
-        assert!(!dto.is_symmetric);
+        assert!(!dto.typed.unwrap().is_symmetric);
     }
 
     #[test]
@@ -411,7 +490,7 @@ mod relation_tests {
     #[test]
     fn list_frames_split_into_views_and_the_tail_cursor() {
         let view = sample_view(0);
-        let (views, next) = split_from_frames(vec![
+        let page = ListRelationsResponseDto::from(vec![
             RelationListFromResponseFrame {
                 items: vec![view.clone()],
                 next_cursor: vec![0x01],
@@ -425,16 +504,17 @@ mod relation_tests {
                 is_final: true,
             },
         ]);
-        assert_eq!(views.len(), 2);
-        assert_eq!(next.as_deref(), Some("02"));
+        assert_eq!(page.relations.len(), 2);
+        assert_eq!(page.count, 2);
+        assert_eq!(page.next_cursor.as_deref(), Some("02"));
 
-        let (_, exhausted) = split_to_frames(vec![RelationListToResponseFrame {
+        let page = ListRelationsResponseDto::from(vec![RelationListToResponseFrame {
             items: vec![view],
             next_cursor: Vec::new(),
             cumulative_count: 1,
             is_final: true,
         }]);
-        assert!(exhausted.is_none());
+        assert!(page.next_cursor.is_none());
     }
 
     #[test]
@@ -455,11 +535,13 @@ mod relation_tests {
 // here; without these the typed graph could only ever be what the extractor
 // inferred.
 
-/// `POST /v1/relations` body — assert a typed edge between two entities.
+/// `POST /v1/relations` body — assert an edge between two entities.
 #[derive(Debug, Deserialize)]
 pub struct CreateRelationBody {
-    /// The relation type, as declared in the schema.
+    /// A declared relation type or the wording of an open relation.
     pub relation_type: String,
+    /// Meaning of the wording when no active declaration matches it.
+    pub definition: Option<String>,
     /// The source entity (UUID).
     pub from_entity: String,
     /// The target entity (UUID).
@@ -527,6 +609,7 @@ impl CreateRelationBody {
 
         Ok(RelationCreateRequest {
             relation_type,
+            definition: self.definition.clone(),
             from_entity,
             to_entity,
             properties_blob: match self.properties.as_deref() {
@@ -651,6 +734,7 @@ impl From<RelationTombstoneResponse> for TombstoneRelationResponseDto {
 #[cfg(test)]
 mod relation_authoring_tests {
     use super::*;
+    use brain_db_sdk::wire::types::TypedRelationView;
 
     const FROM: &str = "019faf38-50c7-7820-9048-980d79a1aa27";
     const TO: &str = "019faf38-50c7-7820-9048-980d79a1aa28";
@@ -659,6 +743,7 @@ mod relation_authoring_tests {
     fn body() -> CreateRelationBody {
         CreateRelationBody {
             relation_type: "works_at".into(),
+            definition: None,
             from_entity: FROM.into(),
             to_entity: TO.into(),
             confidence: 1.0,
@@ -740,12 +825,17 @@ mod relation_authoring_tests {
 
     #[test]
     fn the_read_exposes_the_properties_a_supersede_replaces() {
-        let view = RelationView {
-            relation_id: [1u8; 16],
+        let view = RelationView::Typed(TypedRelationView {
+            identity: TypedRelationIdentity {
+                relation_id: [1u8; 16],
+                relation_type: "test:assigned_to".into(),
+                assertion_id: None,
+                open_label: None,
+            },
             chain_root: [9u8; 16],
-            relation_type: "works_at".into(),
-            polarity: Polarity::Affirmed,
+            polarity: Polarity::Positive,
             modality: Modality::Permitted,
+            recurrence: Recurrence::Single,
             from_entity: [2u8; 16],
             to_entity: [3u8; 16],
             properties_blob: vec![0xbe, 0xef],
@@ -761,8 +851,8 @@ mod relation_authoring_tests {
             tombstoned: false,
             tombstoned_at_unix_nanos: 0,
             flags: 0,
-        };
-        let dto = RelationDetailDto::from(view);
+        });
+        let dto = RelationDetailDto::from(view).typed.unwrap();
         // Without this, revising an edge's validity would silently drop its
         // properties, since a supersede replaces the whole edge.
         assert_eq!(dto.properties.as_deref(), Some("beef"));

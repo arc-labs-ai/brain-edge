@@ -9,11 +9,14 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    AnchorFailure, AssertionInspectRow, AssertionInspectView, AssertionLiteral, AssertionTime,
-    Bound, CivilDateTime, EntityProvenance, EventTime, FactType, Modality, Polarity, Predicate,
-    PromotedEventTime, Quantity, SlotCitation, SlotValue, SourceAttachment, SourceContext,
-    SourceDocument, SourceTime, Span, TimeAnchor, TimeInterval, TimePoint, TimePrecision,
-    UnknownTimeReason,
+    AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
+    AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
+    AssertionPredicateView, AssertionTimeAnchorView, AssertionTimeBound, AssertionTimeView,
+    AssertionValueView, Attachment, AttributionAgent, AttributionBasis, AttributionView, Audience,
+    Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity, PromotedAssertion,
+    PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit, QuantityValue,
+    QuantityView, QuestionView, Recurrence, SegmentSource, Source, SourceContext, Span,
+    StructuralSlot, TimePoint, TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -28,7 +31,7 @@ use brain_db_sdk::wire::types::{
     RecallTraceDropReason, RecallTraceDroppedId, RecallTraceFilterChain,
     RecallTraceProjectorDropCause, RecallTraceReadStrategy, RecallTraceResolutionOutcome,
     RecallTraceRetrieverStatus, ResolvedCell, RetrieverNameWire, ShapeDispositionWire, StageKind,
-    WaitMode, WantWire, WireMemoryId,
+    TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -345,37 +348,58 @@ impl From<MemoryListTimeAxisDto> for MemoryListTimeAxisWire {
     }
 }
 
-/// Provenance supplied separately from a memory's utterance.
+/// Provenance supplied separately from the memory text.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceContextDto {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTimeDto>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_locale"
+        deserialize_with = "deserialize_created_at"
     )]
-    pub locale: Option<String>,
+    pub created_at: Option<CreatedAtDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
+    pub creator: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub listener: Option<String>,
+    pub submitter: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_source_rows::<_, _, 4096>"
+    )]
+    pub audience: Vec<Audience>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub document: Option<SourceDocument>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<SourceAttachment>,
+    pub source: Option<Source>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_source_rows::<_, _, 16>"
+    )]
+    pub attachments: Vec<Attachment>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lang"
+    )]
+    pub lang: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<Box<str>>,
+    #[serde(default, deserialize_with = "deserialize_source_rows::<_, _, 4096>")]
+    pub segments: Vec<SegmentSourceDto>,
 }
 
 impl From<SourceContextDto> for SourceContext {
     fn from(source: SourceContextDto) -> Self {
         Self {
-            said_at: source.said_at.map(Into::into),
-            locale: source.locale,
-            speaker: source.speaker,
-            listener: source.listener,
-            document: source.document,
+            created_at: source.created_at.map(Into::into),
+            creator: source.creator,
+            submitter: source.submitter,
+            audience: source.audience,
+            source: source.source,
             attachments: source.attachments,
+            lang: source.lang,
+            region: source.region,
+            segments: source.segments.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -383,75 +407,159 @@ impl From<SourceContextDto> for SourceContext {
 impl From<SourceContext> for SourceContextDto {
     fn from(source: SourceContext) -> Self {
         Self {
-            said_at: source.said_at.map(Into::into),
-            locale: source.locale,
-            speaker: source.speaker,
-            listener: source.listener,
-            document: source.document,
+            created_at: source.created_at.map(Into::into),
+            creator: source.creator,
+            submitter: source.submitter,
+            audience: source.audience,
+            source: source.source,
             attachments: source.attachments,
+            lang: source.lang,
+            region: source.region,
+            segments: source.segments.into_iter().map(Into::into).collect(),
         }
     }
 }
 
-/// A civil clock has no known offset. An instant is on the UTC axis.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum SourceTimeDto {
-    Civil {
-        #[serde(deserialize_with = "deserialize_civil")]
-        dt: CivilDateTime,
-        #[serde(with = "TimePrecisionDto")]
-        precision: TimePrecision,
-    },
-    Instant {
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentSourceDto {
+    span: Span,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_created_at"
+    )]
+    created_at: Option<CreatedAtDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creator: Option<String>,
+}
+
+impl From<SegmentSourceDto> for SegmentSource {
+    fn from(segment: SegmentSourceDto) -> Self {
+        Self {
+            span: segment.span,
+            created_at: segment.created_at.map(Into::into),
+            creator: segment.creator,
+        }
+    }
+}
+
+impl From<SegmentSource> for SegmentSourceDto {
+    fn from(segment: SegmentSource) -> Self {
+        Self {
+            span: segment.span,
+            created_at: segment.created_at.map(Into::into),
+            creator: segment.creator,
+        }
+    }
+}
+
+/// The source's clock reading and supplied precision.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatedAtDto {
+    #[serde(with = "TimePointDto")]
+    value: TimePoint,
+    #[serde(with = "TimePrecisionDto")]
+    precision: TimePrecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone: Option<Zone>,
+}
+
+impl From<CreatedAtDto> for CreatedAt {
+    fn from(time: CreatedAtDto) -> Self {
+        Self {
+            value: time.value,
+            precision: time.precision,
+            zone: time.zone,
+        }
+    }
+}
+
+impl From<CreatedAt> for CreatedAtDto {
+    fn from(time: CreatedAt) -> Self {
+        Self {
+            value: time.value,
+            precision: time.precision,
+            zone: time.zone,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TimePoint", rename_all = "snake_case")]
+enum TimePointDto {
+    Instant(
         #[serde(
             serialize_with = "serialize_nanos",
             deserialize_with = "deserialize_nanos"
         )]
-        nanos: i128,
-        #[serde(with = "TimePrecisionDto")]
-        precision: TimePrecision,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_zone"
-        )]
-        zone: Option<i32>,
-    },
+        i128,
+    ),
+    Civil(#[serde(deserialize_with = "deserialize_civil")] CivilDateTime),
 }
 
-impl From<SourceTimeDto> for SourceTime {
-    fn from(time: SourceTimeDto) -> Self {
-        match time {
-            SourceTimeDto::Civil { dt, precision } => Self::Civil { dt, precision },
-            SourceTimeDto::Instant {
-                nanos,
-                precision,
-                zone,
-            } => Self::Instant {
-                nanos,
-                precision,
-                zone,
-            },
+fn deserialize_created_at<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<CreatedAtDto>, D::Error> {
+    let time = Option::<CreatedAtDto>::deserialize(decoder)?;
+    if let Some(CreatedAtDto { value, zone, .. }) = &time {
+        match (value, zone) {
+            (TimePoint::Instant(_), Some(Zone::Floating)) => {
+                return Err(de::Error::custom("an instant cannot have a floating zone"));
+            }
+            (_, Some(Zone::Iana(name))) if !is_zone_name(name) => {
+                return Err(de::Error::custom("invalid IANA zone identifier"));
+            }
+            _ => {}
         }
     }
+    Ok(time)
 }
 
-impl From<SourceTime> for SourceTimeDto {
-    fn from(time: SourceTime) -> Self {
-        match time {
-            SourceTime::Civil { dt, precision } => Self::Civil { dt, precision },
-            SourceTime::Instant {
-                nanos,
-                precision,
-                zone,
-            } => Self::Instant {
-                nanos,
-                precision,
-                zone,
-            },
+fn is_zone_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.split('/').all(|part| {
+            let mut bytes = part.bytes();
+            !matches!(part, "." | "..")
+                && bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'.' | b'_'))
+                && bytes.all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                })
+        })
+}
+
+fn deserialize_source_rows<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
+    decoder: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Rows<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const LIMIT: usize> de::Visitor<'de> for Rows<T, LIMIT> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "a list of at most {LIMIT} source entries")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::with_capacity(seq.size_hint().unwrap_or_default().min(LIMIT));
+            while rows.len() < LIMIT {
+                match seq.next_element()? {
+                    Some(row) => rows.push(row),
+                    None => return Ok(rows),
+                }
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(LIMIT + 1, &self));
+            }
+            Ok(rows)
         }
     }
+
+    decoder.deserialize_seq(Rows::<T, LIMIT>(std::marker::PhantomData))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -514,27 +622,17 @@ fn deserialize_nanos<'de, D: Deserializer<'de>>(decoder: D) -> Result<i128, D::E
     value.parse().map_err(de::Error::custom)
 }
 
-fn deserialize_zone<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<i32>, D::Error> {
-    let zone = Option::<i32>::deserialize(decoder)?;
-    if zone.is_some_and(|seconds| !(-86_399..=86_399).contains(&seconds)) {
+fn deserialize_lang<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Box<str>>, D::Error> {
+    let lang = Option::<Box<str>>::deserialize(decoder)?;
+    if lang.as_deref().is_some_and(|tag| !is_language_tag(tag)) {
         return Err(de::Error::custom(
-            "zone offset must be less than 24 hours in magnitude",
+            "lang must be a well-formed BCP-47 tag of at most 256 bytes",
         ));
     }
-    Ok(zone)
+    Ok(lang)
 }
 
-fn deserialize_locale<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
-    let locale = Option::<String>::deserialize(decoder)?;
-    if locale.as_deref().is_some_and(|tag| !is_locale(tag)) {
-        return Err(de::Error::custom(
-            "locale must be a well-formed BCP-47 tag of at most 256 bytes",
-        ));
-    }
-    Ok(locale)
-}
-
-fn is_locale(tag: &str) -> bool {
+fn is_language_tag(tag: &str) -> bool {
     fn alpha(part: &str, min: usize, max: usize) -> bool {
         (min..=max).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphabetic())
     }
@@ -646,9 +744,18 @@ fn reject_retired_source_fields<'de, D: Deserializer<'de>>(
         }
 
         fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            while let Some(field) = map.next_key::<String>()? {
+            if let Some(field) = map.next_key::<String>()? {
                 match field.as_str() {
-                    "speaker"
+                    "ingested_at" | "created_at_unix_nanos" => {
+                        return Err(de::Error::custom(format!(
+                            "unsupported memory write field `{field}`; Brain assigns ingested_at"
+                        )));
+                    }
+                    "said_at"
+                    | "speaker"
+                    | "listener"
+                    | "document"
+                    | "locale"
                     | "occurred_at"
                     | "occurred_at_unix_nanos"
                     | "occurredAtUnixNanos" => {
@@ -657,7 +764,9 @@ fn reject_retired_source_fields<'de, D: Deserializer<'de>>(
                         )));
                     }
                     _ => {
-                        map.next_value::<de::IgnoredAny>()?;
+                        return Err(de::Error::custom(format!(
+                            "unknown memory write field `{field}`"
+                        )));
                     }
                 }
             }
@@ -693,7 +802,7 @@ pub struct EncodeResponseDto {
     pub was_deduplicated: bool,
     pub salience: f32,
     pub kind: MemoryKindDto,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: String,
     pub auto_edges_added: u32,
     pub lsn: u64,
     /// The space the memory was written to, as the deployment names it.
@@ -725,7 +834,7 @@ impl EncodeResponseDto {
             was_deduplicated: r.was_deduplicated,
             salience: r.salience,
             kind: r.kind.into(),
-            created_at_unix_nanos: r.created_at_unix_nanos,
+            ingested_at: r.ingested_at.to_string(),
             auto_edges_added: r.auto_edges_added,
         }
     }
@@ -824,7 +933,7 @@ impl RecallBody {
 /// `similarity_score` never decides the order.
 #[derive(Debug, Serialize)]
 pub struct MemoryHit {
-    pub speaker: Option<String>,
+    pub creator: Option<String>,
     pub memory_id: String,
     pub text: String,
     /// Cosine similarity between the query and this memory from the semantic
@@ -843,7 +952,7 @@ pub struct MemoryHit {
     pub confidence: f32,
     pub salience: f32,
     pub kind: MemoryKindDto,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: String,
     /// What this memory is connected to, when the request set
     /// `include_graph`. Omitted entirely otherwise, so a caller that did not
     /// ask sees exactly the response it always saw.
@@ -866,9 +975,9 @@ pub struct MemoryHit {
     pub flags: u32,
     pub consolidated_at_unix_nanos: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTimeDto>,
+    pub created_at: Option<CreatedAtDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<PromotedEventTimeDto>,
+    pub assertion: Option<PromotedAssertionDto>,
     pub edges_out_count: u32,
     pub edges_in_count: u32,
 }
@@ -879,11 +988,11 @@ pub struct ExchangeMemberDto {
     pub memory_id: String,
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTimeDto>,
+    pub created_at: Option<CreatedAtDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<PromotedEventTimeDto>,
-    pub created_at_unix_nanos: u64,
-    pub speaker: Option<String>,
+    pub assertion: Option<PromotedAssertionDto>,
+    pub ingested_at: String,
+    pub creator: Option<String>,
     pub matched: bool,
 }
 
@@ -913,7 +1022,7 @@ impl MemoryHit {
     #[must_use]
     pub fn new(m: MemoryResult, spaces: &SpaceNames, include_text: bool) -> Self {
         Self {
-            speaker: m.speaker,
+            creator: m.speaker,
             space_id: spaces.name(&m.space_id),
             session_id: m.session_id,
             last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
@@ -936,12 +1045,12 @@ impl MemoryHit {
                 .map(|member| ExchangeMemberDto {
                     memory_id: member.memory_id.to_string(),
                     text: include_text.then_some(member.text),
-                    said_at: member.said_at.map(Into::into),
-                    event_time: member
-                        .event_time
-                        .map(|time| PromotedEventTimeDto::new(time, include_text)),
-                    created_at_unix_nanos: member.created_at_unix_nanos,
-                    speaker: member.speaker,
+                    created_at: member.created_at.map(Into::into),
+                    assertion: member
+                        .promoted_assertion
+                        .map(|assertion| PromotedAssertionDto::new(assertion, include_text)),
+                    ingested_at: member.ingested_at.to_string(),
+                    creator: member.speaker,
                     matched: member.matched,
                 })
                 .collect(),
@@ -950,10 +1059,10 @@ impl MemoryHit {
             lsn: m.lsn,
             flags: m.flags,
             consolidated_at_unix_nanos: m.consolidated_at_unix_nanos,
-            said_at: m.said_at.map(Into::into),
-            event_time: m
-                .event_time
-                .map(|time| PromotedEventTimeDto::new(time, include_text)),
+            created_at: m.created_at.map(Into::into),
+            assertion: m
+                .promoted_assertion
+                .map(|assertion| PromotedAssertionDto::new(assertion, include_text)),
             edges_out_count: m.edges_out_count,
             edges_in_count: m.edges_in_count,
             memory_id: m.memory_id.to_string(),
@@ -964,7 +1073,7 @@ impl MemoryHit {
             confidence: m.confidence,
             salience: m.salience,
             kind: m.kind.into(),
-            created_at_unix_nanos: m.created_at_unix_nanos,
+            ingested_at: m.ingested_at.to_string(),
             graph: m.graph.map(RecallGraphDto::from),
         }
     }
@@ -1157,16 +1266,19 @@ pub struct RecallRelationDto {
     pub to_name: Option<String>,
     pub polarity: Polarity,
     pub modality: Modality,
+    pub recurrence: Recurrence,
 }
 
 impl From<WireEnrichedRelation> for RecallRelationDto {
     fn from(r: WireEnrichedRelation) -> Self {
+        let (modality, recurrence) = r.modality.qualification();
         Self {
             from_name: r.from_name,
             predicate: r.predicate,
             to_name: r.to_name,
-            polarity: r.polarity,
-            modality: r.modality,
+            polarity: r.polarity.into(),
+            modality,
+            recurrence,
         }
     }
 }
@@ -1399,9 +1511,9 @@ pub struct MemoryListItemDto {
     pub text: String,
     pub kind: MemoryKindDto,
     pub state: MemoryStateDto,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTimeDto>,
+    pub created_at: Option<CreatedAtDto>,
     pub last_accessed_at_unix_nanos: u64,
     pub salience: f32,
     pub access_count: u32,
@@ -1426,8 +1538,8 @@ impl MemoryListItemDto {
             text: m.text,
             kind: MemoryKindDto::from_byte(m.kind),
             state: MemoryStateDto::from_byte(m.state),
-            created_at_unix_nanos: m.created_at_unix_nanos,
-            said_at: m.said_at.map(Into::into),
+            ingested_at: m.ingested_at.to_string(),
+            created_at: m.created_at.map(Into::into),
             last_accessed_at_unix_nanos: m.last_accessed_at_unix_nanos,
             salience: m.salience,
             access_count: m.access_count,
@@ -1588,100 +1700,62 @@ impl From<MemoryInspectResponse> for MemoryInspectDto {
     }
 }
 
-/// The resolved time and identity of the assertion that promoted this memory.
+/// The assertion that promoted a recalled memory or exchange member.
 #[derive(Debug, Serialize)]
-pub struct PromotedEventTimeDto {
-    pub assertion_id: AssertionIdDto,
-    #[serde(with = "TimeIntervalDto")]
-    pub interval: TimeInterval,
-    #[serde(with = "TimePrecisionDto")]
-    pub precision: TimePrecision,
-    pub approximate: bool,
-    pub quote_span: Span,
-    #[serde(with = "TimeAnchorDto")]
-    pub anchor: TimeAnchor,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
+pub struct PromotedAssertionDto {
+    pub id: AssertionIdDto,
+    pub time: Option<PromotedTimeDto>,
 }
 
-impl PromotedEventTimeDto {
-    fn new(time: PromotedEventTime, include_text: bool) -> Self {
+impl PromotedAssertionDto {
+    #[must_use]
+    pub fn new(assertion: PromotedAssertion, include_text: bool) -> Self {
         Self {
-            assertion_id: time.assertion_id.into(),
-            interval: time.interval,
+            id: assertion.assertion_id.into(),
+            time: assertion
+                .time
+                .map(|time| PromotedTimeDto::new(time, include_text)),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromotedTimeDto {
+    #[serde(with = "AssertionTimeBoundDto")]
+    start: AssertionTimeBound,
+    #[serde(with = "AssertionTimeBoundDto")]
+    end: AssertionTimeBound,
+    #[serde(with = "TimePrecisionDto")]
+    precision: TimePrecision,
+    approximate: bool,
+    span: Option<Span>,
+    anchor: Option<AssertionTimeAnchorDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+impl PromotedTimeDto {
+    fn new(time: PromotedTime, include_text: bool) -> Self {
+        Self {
+            start: time.start,
+            end: time.end,
             precision: time.precision,
             approximate: time.approximate,
-            quote_span: time.quote_span,
-            anchor: time.anchor,
-            quote: if include_text { time.quote } else { None },
+            span: time.span,
+            anchor: time.anchor.map(Into::into),
+            text: time.text.filter(|_| include_text),
         }
     }
 }
 
 #[derive(Serialize)]
-#[serde(remote = "TimePoint", rename_all = "snake_case")]
-enum TimePointDto {
-    Instant(#[serde(serialize_with = "serialize_nanos")] i128),
-    Civil(CivilDateTime),
-}
-
-#[derive(Serialize)]
-#[serde(remote = "Bound", rename_all = "snake_case")]
-enum TimeBoundDto {
-    Closed(#[serde(with = "TimePointDto")] TimePoint),
+#[serde(remote = "AssertionTimeBound", rename_all = "snake_case")]
+enum AssertionTimeBoundDto {
+    Known(#[serde(with = "TimePointDto")] TimePoint),
+    Uncertain(#[serde(with = "TimePointDto")] TimePoint),
     Open,
-}
-
-#[derive(Serialize)]
-#[serde(remote = "TimeInterval")]
-struct TimeIntervalDto {
-    #[serde(with = "TimeBoundDto")]
-    start: Bound,
-    #[serde(with = "TimeBoundDto")]
-    end: Bound,
-}
-
-#[derive(Serialize)]
-#[serde(remote = "TimeAnchor", rename_all = "snake_case")]
-enum TimeAnchorDto {
-    Absolute,
-    SaidAt,
-    RelativeTo(u32),
-    AfterAssertion(u32),
-    BetweenAssertions { start: u32, end: u32 },
-}
-
-#[derive(Serialize)]
-#[serde(remote = "AnchorFailure", rename_all = "snake_case")]
-enum AnchorFailureDto {
-    Absent,
-    AnchorTooCoarse,
-}
-
-#[derive(Serialize)]
-#[serde(remote = "UnknownTimeReason", rename_all = "snake_case")]
-enum UnknownTimeReasonDto {
-    NoExpression,
-    MissingAnchor(#[serde(with = "AnchorFailureDto")] AnchorFailure),
-    Ambiguous,
-    Unsupported,
-}
-
-#[derive(Serialize)]
-#[serde(remote = "EventTime", rename_all = "snake_case")]
-enum EventTimeDto {
-    Resolved {
-        #[serde(with = "TimeIntervalDto")]
-        interval: TimeInterval,
-        #[serde(with = "TimePrecisionDto")]
-        precision: TimePrecision,
-        approximate: bool,
-        quote: Span,
-        #[serde(with = "TimeAnchorDto")]
-        anchor: TimeAnchor,
-    },
-    ObservedAt,
-    Unknown(#[serde(with = "UnknownTimeReasonDto")] UnknownTimeReason),
+    Unknown,
+    Unresolved,
 }
 
 /// The bounded traced view of a memory's published assertions.
@@ -1708,14 +1782,20 @@ impl From<AssertionInspectView> for AssertionInspectDto {
 pub struct AssertionInspectRowDto {
     pub assertion_id: AssertionIdDto,
     pub schema_generation_id: String,
-    pub fact_type: FactType,
-    pub predicate: Predicate,
-    pub reporter: Option<SlotValueDto>,
-    pub evidence: Vec<Span>,
-    pub slots: SlotsDto,
+    pub text: Box<str>,
+    pub span: Span,
+    pub kind: AssertionKind,
+    pub predicate: Option<AssertionPredicateView>,
+    pub roles: Vec<AssertionFillerDto>,
+    pub circumstances: Vec<AssertionFillerDto>,
     pub polarity: Polarity,
     pub modality: Modality,
-    pub time: AssertionTimeDto,
+    pub recurrence: Recurrence,
+    pub attribution: Vec<AttributionDto>,
+    pub links: Vec<AssertionLinkDto>,
+    pub nested: bool,
+    pub fallback: AssertionFallbackDto,
+    pub time: Option<AssertionTimeDto>,
 }
 
 impl From<&AssertionInspectRow> for AssertionInspectRowDto {
@@ -1723,78 +1803,258 @@ impl From<&AssertionInspectRow> for AssertionInspectRowDto {
         Self {
             assertion_id: row.assertion_id.into(),
             schema_generation_id: hex_encode(&row.schema_generation_id),
-            fact_type: row.fact_type,
-            predicate: row.predicate,
-            reporter: row.reporter.map(Into::into),
-            evidence: row.evidence().to_vec(),
-            slots: SlotsDto {
-                values: row
-                    .slots
-                    .values
-                    .iter()
-                    .copied()
-                    .map(|(role, value)| (role, value.into()))
-                    .collect(),
-                quantities: row.slots.quantities.clone(),
-            },
+            text: row.text.clone(),
+            span: row.span,
+            kind: row.kind,
+            predicate: row.predicate.clone(),
+            roles: row.roles().iter().cloned().map(Into::into).collect(),
+            circumstances: row
+                .circumstances()
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
             polarity: row.polarity,
             modality: row.modality,
-            time: row.time.into(),
+            recurrence: row.recurrence,
+            attribution: row.attribution().iter().cloned().map(Into::into).collect(),
+            links: row.links().iter().copied().map(Into::into).collect(),
+            nested: row.nested,
+            fallback: row.fallback.clone().into(),
+            time: row.time().cloned().map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssertionFillerDto {
+    slot: StructuralSlot,
+    value: AssertionValueDto,
+    citation: Citation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_role: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question: Option<QuestionView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purpose: Option<bool>,
+}
+
+impl From<AssertionFillerView> for AssertionFillerDto {
+    fn from(filler: AssertionFillerView) -> Self {
+        Self {
+            slot: filler.slot,
+            value: filler.value.into(),
+            citation: filler.citation,
+            schema_role: filler.schema_role,
+            label: filler.label,
+            question: filler.question,
+            purpose: filler.purpose,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AssertionValueDto {
+    Entity { id: String, text: Option<Box<str>> },
+    Literal(Box<str>),
+    Quantity(Box<QuantityDto>),
+    Time(Box<AssertionTimeDto>),
+    Assertion(AssertionIdDto),
+}
+
+impl From<AssertionValueView> for AssertionValueDto {
+    fn from(value: AssertionValueView) -> Self {
+        match value {
+            AssertionValueView::Entity { id, text } => Self::Entity {
+                id: uuid_string(&id),
+                text,
+            },
+            AssertionValueView::Literal(text) => Self::Literal(text),
+            AssertionValueView::Quantity(quantity) => Self::Quantity(Box::new((*quantity).into())),
+            AssertionValueView::Time(time) => Self::Time(Box::new((*time).into())),
+            AssertionValueView::Assertion(id) => Self::Assertion(id.into()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct QuantityDto {
+    value: QuantityValue,
+    unit: QuantityUnit,
+    property: Box<str>,
+    of: Option<QuantityOfDto>,
+    approximate: bool,
+    subset_of: Option<QuantityReferenceDto>,
+    inferred: bool,
+    derived: bool,
+    spans: QuantitySpans,
+}
+
+impl From<QuantityView> for QuantityDto {
+    fn from(quantity: QuantityView) -> Self {
+        Self {
+            value: quantity.value,
+            unit: quantity.unit,
+            property: quantity.property,
+            of: quantity.of.map(Into::into),
+            approximate: quantity.approximate,
+            subset_of: quantity.subset_of.map(Into::into),
+            inferred: quantity.inferred,
+            derived: quantity.derived,
+            spans: quantity.spans,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum QuantityOfDto {
+    Entity(String),
+    Role(Box<str>),
+}
+
+impl From<QuantityOfView> for QuantityOfDto {
+    fn from(of: QuantityOfView) -> Self {
+        match of {
+            QuantityOfView::Entity(id) => Self::Entity(uuid_string(&id)),
+            QuantityOfView::Role(role) => Self::Role(role),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct QuantityReferenceDto {
+    assertion: AssertionIdDto,
+    ordinal: u16,
+}
+
+impl From<QuantityRefView> for QuantityReferenceDto {
+    fn from(reference: QuantityRefView) -> Self {
+        Self {
+            assertion: reference.assertion.into(),
+            ordinal: reference.ordinal,
         }
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct AssertionTimeDto {
-    #[serde(with = "EventTimeDto")]
-    pub event_time: EventTime,
-    validity: Option<AssertionValidityDto>,
+    text: Option<Box<str>>,
+    span: Option<Span>,
+    value: Option<Box<str>>,
+    #[serde(with = "TimePrecisionDto")]
+    precision: TimePrecision,
+    zone: Zone,
+    approximate: bool,
+    anchor: Option<AssertionTimeAnchorDto>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(transparent)]
-struct AssertionValidityDto(#[serde(with = "EventTimeDto")] EventTime);
-
-impl From<AssertionTime> for AssertionTimeDto {
-    fn from(time: AssertionTime) -> Self {
+impl From<AssertionTimeView> for AssertionTimeDto {
+    fn from(time: AssertionTimeView) -> Self {
         Self {
-            event_time: time.event_time,
-            validity: time.validity.map(AssertionValidityDto),
+            text: time.text,
+            span: time.span,
+            value: time.value,
+            precision: time.precision,
+            zone: time.zone,
+            approximate: time.approximate,
+            anchor: time.anchor.map(Into::into),
         }
     }
 }
 
 #[derive(Debug, Serialize)]
-pub struct SlotsDto {
-    pub values: Vec<(u16, SlotValueDto)>,
-    pub quantities: Vec<Quantity>,
+struct AssertionTimeAnchorDto {
+    target: AssertionIdDto,
+    relation: AnchorRelation,
+    offset: Option<AnchorOffsetView>,
+}
+
+impl From<AssertionTimeAnchorView> for AssertionTimeAnchorDto {
+    fn from(anchor: AssertionTimeAnchorView) -> Self {
+        Self {
+            target: anchor.target.into(),
+            relation: anchor.relation,
+            offset: anchor.offset,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SlotValueDto {
-    Entity {
-        id: String,
-        provenance: EntityProvenance,
-    },
-    Literal {
-        value: AssertionLiteral,
-        citation: SlotCitation,
-    },
-    Unresolved {
-        span: Span,
-    },
+pub enum AssertionFallbackDto {
+    Declared,
+    Open,
+    Unstructured { created_at: Option<CreatedAtDto> },
 }
 
-impl From<SlotValue> for SlotValueDto {
-    fn from(value: SlotValue) -> Self {
-        match value {
-            SlotValue::Entity { id, provenance } => Self::Entity {
-                id: uuid_string(&id),
-                provenance,
+impl From<AssertionFallbackView> for AssertionFallbackDto {
+    fn from(fallback: AssertionFallbackView) -> Self {
+        match fallback {
+            AssertionFallbackView::Declared => Self::Declared,
+            AssertionFallbackView::Open => Self::Open,
+            AssertionFallbackView::Unstructured { created_at } => Self::Unstructured {
+                created_at: created_at.map(Into::into),
             },
-            SlotValue::Literal { value, citation } => Self::Literal { value, citation },
-            SlotValue::Unresolved { span } => Self::Unresolved { span },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttributionDto {
+    agent: AttributionAgentDto,
+    basis: AttributionBasis,
+    span: Option<Span>,
+}
+
+impl From<AttributionView> for AttributionDto {
+    fn from(attribution: AttributionView) -> Self {
+        Self {
+            agent: attribution.agent.into(),
+            basis: attribution.basis,
+            span: attribution.span,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AttributionAgentDto {
+    Creator,
+    Audience,
+    Source,
+    SegmentCreator,
+    Entity(String),
+    Literal(Box<str>),
+}
+
+impl From<AttributionAgent> for AttributionAgentDto {
+    fn from(agent: AttributionAgent) -> Self {
+        match agent {
+            AttributionAgent::Creator => Self::Creator,
+            AttributionAgent::Audience => Self::Audience,
+            AttributionAgent::Source => Self::Source,
+            AttributionAgent::SegmentCreator => Self::SegmentCreator,
+            AttributionAgent::Entity(id) => Self::Entity(uuid_string(&id)),
+            AttributionAgent::Literal(text) => Self::Literal(text),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssertionLinkDto {
+    kind: LinkKind,
+    target: AssertionIdDto,
+}
+
+impl From<AssertionLinkView> for AssertionLinkDto {
+    fn from(link: AssertionLinkView) -> Self {
+        Self {
+            kind: link.kind,
+            target: link.target.into(),
         }
     }
 }
@@ -1837,9 +2097,9 @@ pub struct StageRecordDto {
     pub memory_id: String,
     pub kind: MemoryKindDto,
     pub salience: f32,
-    pub created_at_unix_nanos: u64,
+    pub ingested_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub said_at: Option<SourceTimeDto>,
+    pub created_at: Option<CreatedAtDto>,
     pub vector_dim: u32,
     pub text_len: u32,
     pub lsn: u64,
@@ -1851,8 +2111,8 @@ impl From<EncodeStageRecord> for StageRecordDto {
             memory_id: r.memory_id.to_string(),
             kind: MemoryKindDto::from_byte(r.kind),
             salience: r.salience,
-            created_at_unix_nanos: r.created_at_unix_nanos,
-            said_at: r.said_at.map(Into::into),
+            ingested_at: r.ingested_at.to_string(),
+            created_at: r.created_at.map(Into::into),
             vector_dim: r.vector_dim,
             text_len: r.text_len,
             lsn: r.lsn,
@@ -1933,10 +2193,13 @@ pub struct StageGraphEdgeDto {
     pub polarity: Option<Polarity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modality: Option<Modality>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Recurrence>,
 }
 
 impl From<EncodeGraphEdge> for StageGraphEdgeDto {
     fn from(e: EncodeGraphEdge) -> Self {
+        let (modality, recurrence) = e.modality.map(TraceModality::qualification).unzip();
         Self {
             source: uuid_string(&e.source),
             target: uuid_string(&e.target),
@@ -1944,8 +2207,9 @@ impl From<EncodeGraphEdge> for StageGraphEdgeDto {
             kind: e.kind,
             confidence: e.confidence,
             event_at_unix_nanos: e.event_at_unix_nanos,
-            polarity: e.polarity,
-            modality: e.modality,
+            polarity: e.polarity.map(Polarity::from),
+            modality,
+            recurrence,
         }
     }
 }
@@ -2056,12 +2320,16 @@ impl From<EncodeTraceArtifacts> for EncodeTraceArtifactsDto {
             relations: a
                 .relations
                 .into_iter()
-                .map(|r| EncodeTraceRelationDto {
-                    source_name: r.source_name,
-                    predicate: r.predicate,
-                    target_name: r.target_name,
-                    polarity: r.polarity,
-                    modality: r.modality,
+                .map(|r| {
+                    let (modality, recurrence) = r.modality.qualification();
+                    EncodeTraceRelationDto {
+                        source_name: r.source_name,
+                        predicate: r.predicate,
+                        target_name: r.target_name,
+                        polarity: r.polarity.into(),
+                        modality,
+                        recurrence,
+                    }
                 })
                 .collect(),
             indexes: a
@@ -2109,6 +2377,7 @@ pub struct EncodeTraceRelationDto {
     pub target_name: Option<String>,
     pub polarity: Polarity,
     pub modality: Modality,
+    pub recurrence: Recurrence,
 }
 
 /// One index the write updated.
@@ -2785,7 +3054,7 @@ mod memory_tests {
             kind: MemoryKindWire::Semantic,
             space_id: [tag; 16],
             session_id: 0,
-            created_at_unix_nanos: 1,
+            ingested_at: 1,
             last_accessed_at_unix_nanos: 1,
             edges: None,
             contributing_retrievers: vec![],
@@ -2793,9 +3062,9 @@ mod memory_tests {
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
                 memory_id: u128::from(tag),
                 text: text.into(),
-                said_at: None,
-                event_time: None,
-                created_at_unix_nanos: 1,
+                created_at: None,
+                promoted_assertion: None,
+                ingested_at: 1,
                 speaker: None,
                 matched: true,
             }],
@@ -2806,8 +3075,8 @@ mod memory_tests {
             lsn: 1,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            said_at: None,
-            event_time: None,
+            created_at: None,
+            promoted_assertion: None,
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
@@ -2896,7 +3165,7 @@ mod memory_tests {
             space_id: [0xAB; 16],
             session_id: 5,
             kind: MemoryKindWire::Consolidated,
-            created_at_unix_nanos: 1_700_000_000,
+            ingested_at: 1_700_000_000,
             edges_out_count: 0,
             embedding_model_fp: [0; 16],
             pending_stages: vec![],
@@ -2912,7 +3181,7 @@ mod memory_tests {
             dto.space_id, "own",
             "the public id, never Brain's storage id"
         );
-        assert_eq!(dto.created_at_unix_nanos, 1_700_000_000);
+        assert_eq!(dto.ingested_at, "1700000000");
         assert_eq!(dto.auto_edges_added, 3);
     }
 
@@ -3144,7 +3413,7 @@ mod memory_tests {
             space_id: [0xAB; 16],
             session_id: 0,
             kind: MemoryKindWire::Episodic,
-            created_at_unix_nanos: 1,
+            ingested_at: 1,
             edges_out_count: 0,
             embedding_model_fp: [0; 16],
             pending_stages: vec![
@@ -3184,8 +3453,8 @@ mod memory_tests {
             text: "row".into(),
             kind: 1,
             state: 0,
-            created_at_unix_nanos: 10,
-            said_at: None,
+            ingested_at: 10,
+            created_at: None,
             last_accessed_at_unix_nanos: 11,
             salience: 0.5,
             access_count: 2,
@@ -3318,11 +3587,13 @@ mod memory_tests {
                 from_name: Some("Lina".to_string()),
                 predicate: "brain:reports_to".to_string(),
                 to_name: Some("Mira".to_string()),
-                polarity: Polarity::Affirmed,
-                modality: Modality::Actual,
+                polarity: brain_db_sdk::wire::types::TracePolarity::Affirmed,
+                modality: TraceModality::Habitual,
             }],
         };
         let dto = RecallGraphDto::from(g);
+        assert_eq!(dto.relations[0].modality, Modality::Actual);
+        assert_eq!(dto.relations[0].recurrence, Recurrence::Recurring);
 
         assert_eq!(dto.entities[0].id, "11111111-1111-1111-1111-111111111111");
         assert_eq!(dto.entities[0].type_qname, "brain:Person");
@@ -3370,8 +3641,8 @@ mod memory_tests {
                     memory_id: 0,
                     kind: 1,
                     salience: 0.5,
-                    created_at_unix_nanos: 1,
-                    said_at: None,
+                    ingested_at: 1,
+                    created_at: None,
                     vector_dim: 384,
                     text_len: 5,
                     lsn: 7,
@@ -3680,16 +3951,31 @@ mod memory_extras_tests {
     #[test]
     fn encode_accepts_source_context_and_refuses_retired_time_fields() {
         let body: EncodeBody =
-            serde_json::from_str(r#"{"text":"x","source_context":{"locale":"en-US"}}"#).unwrap();
-        assert_eq!(
-            body.source_context.unwrap().locale.as_deref(),
-            Some("en-US")
-        );
+            serde_json::from_str(r#"{"text":"x","source_context":{"lang":"en-US"}}"#).unwrap();
+        assert_eq!(body.source_context.unwrap().lang.as_deref(), Some("en-US"));
         for obsolete in [
             r#"{"text":"x","occurred_at_unix_nanos":7}"#,
             r#"{"text":"x","occurred_at":7}"#,
         ] {
             assert!(serde_json::from_str::<EncodeBody>(obsolete).is_err());
+        }
+    }
+
+    #[test]
+    fn memory_writes_refuse_a_client_ingestion_clock() {
+        for field in ["ingested_at", "created_at_unix_nanos"] {
+            let clock = format!(r#""{field}":null"#);
+            let encode = format!(r#"{{"text":"x",{clock}}}"#);
+            let vector = format!(
+                r#"{{"text":"x","vector":[0.1],"model_fingerprint":"000102030405060708090a0b0c0d0e0f",{clock}}}"#
+            );
+            let errors = [
+                serde_json::from_str::<EncodeBody>(&encode).unwrap_err(),
+                serde_json::from_str::<EncodeVectorBody>(&vector).unwrap_err(),
+            ];
+            for error in errors {
+                assert!(error.to_string().contains(field), "{error}");
+            }
         }
     }
 

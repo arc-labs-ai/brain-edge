@@ -9,12 +9,13 @@ use brain_db_sdk::wire::types::{
     EntityListRequest, EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse,
     EntityRenameRequest, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
     EntityTombstoneResponse, EntityTypeListResponseFrame, EntityUnmergeRequest,
-    EntityUnmergeResponse, EntityUpdateRequest, EntityView, Modality, Polarity,
+    EntityUnmergeResponse, EntityUpdateRequest, EntityView, Modality, Polarity, Recurrence,
     RelationTraverseRequest, RelationTraverseResponseFrame, ResolutionOutcomeWire,
     TraversalPathWire,
 };
 use serde::{Deserialize, Serialize};
 
+use super::relation::RelationIdentityDto;
 use super::{hex_decode, hex_encode, parse_uuid, uuid_string};
 
 /// Default page size for `GET /v1/entities` when the client omits `limit`.
@@ -473,20 +474,20 @@ impl TraverseBody {
 /// One hop in a traversal path (public JSON). Ids are UUID strings.
 #[derive(Debug, Serialize)]
 pub struct TraversalStepDto {
-    /// The relation traversed (UUID).
-    pub relation_id: String,
+    #[serde(flatten)]
+    identity: RelationIdentityDto,
     /// The `from` endpoint (UUID).
     pub from: String,
     /// The `to` endpoint (UUID).
     pub to: String,
-    /// The relation type (`namespace:name`).
-    pub relation_type: String,
     /// Hop depth (`1`-based).
     pub depth: u32,
-    /// Whether the relation is affirmed or denied.
+    /// Whether the relation is positive or negative.
     pub polarity: Polarity,
     /// The relation's modality.
     pub modality: Modality,
+    /// Whether the relation concerns one instance or a recurring pattern.
+    pub recurrence: Recurrence,
 }
 
 /// One full path (public JSON).
@@ -503,13 +504,13 @@ impl From<TraversalPathWire> for TraversalPathDto {
                 .steps
                 .into_iter()
                 .map(|s| TraversalStepDto {
-                    relation_id: uuid_string(&s.relation_id),
+                    identity: s.identity.into(),
                     from: uuid_string(&s.from),
                     to: uuid_string(&s.to),
-                    relation_type: s.relation_type,
                     depth: s.depth,
                     polarity: s.polarity,
                     modality: s.modality,
+                    recurrence: s.recurrence,
                 })
                 .collect(),
         }
@@ -550,7 +551,10 @@ impl TraverseResponseDto {
 #[cfg(test)]
 mod entity_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{EntityListItem, TraversalPathWire, TraversalStepWire};
+    use brain_db_sdk::wire::types::{
+        EntityListItem, RelationIdentity, TraversalPathWire, TraversalStepWire,
+        TypedRelationIdentity,
+    };
 
     #[test]
     fn create_body_rejects_zero_type_and_blank_name() {
@@ -862,13 +866,18 @@ mod entity_tests {
     #[test]
     fn traverse_response_folds_frames_and_uuidifies() {
         let step = TraversalStepWire {
-            relation_id: [0x01u8; 16],
+            identity: RelationIdentity::Typed(TypedRelationIdentity {
+                relation_id: [0x01u8; 16],
+                relation_type: "tenant:works_at".into(),
+                assertion_id: None,
+                open_label: None,
+            }),
             from: [0x02u8; 16],
             to: [0x03u8; 16],
-            relation_type: "brain:works_at".into(),
             depth: 1,
-            polarity: Polarity::Affirmed,
-            modality: Modality::Habitual,
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Recurring,
         };
         let frames = vec![
             RelationTraverseResponseFrame {

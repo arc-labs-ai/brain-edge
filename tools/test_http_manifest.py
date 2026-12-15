@@ -123,47 +123,67 @@ class CurrentEdgeDeclarations(unittest.TestCase):
     def test_routes_and_declaration_closure(self):
         self.assertEqual(self.manifest["unparsed"], [])
         routes = {(r["method"], r["path"], r["plane"]) for r in self.manifest["routes"]}
-        self.assertEqual(len(routes), 59)
+        self.assertEqual(len(routes), 60)
         self.assertEqual(len(self.manifest["routes"]), len(routes))
         self.assertIn(("POST", "/v1/memories/vector", "data"), routes)
         self.assertIn(("GET", "/v1/llm-credential", "credential"), routes)
+        self.assertIn(("GET", "/v1/llm-credential/defaults", "credential"), routes)
         self.assertEqual(collect(SOURCE), self.manifest)
 
-    def test_source_time_and_locale_metadata(self):
-        source_time = self.enums["SourceTimeDto"]
-        self.assertEqual(source_time["serde"], {"deny_unknown_fields": True, "rename_all": "snake_case"})
-        self.assertEqual([variant["name"] for variant in source_time["variants"]], ["Civil", "Instant"])
-        instant = named(source_time["variants"])["Instant"]
-        fields = named(instant["fields"])
-        self.assertEqual(fields["nanos"]["shape"], "string")
-        self.assertEqual(fields["nanos"]["serde"], {
-            "serialize_with": "serialize_nanos", "deserialize_with": "deserialize_nanos",
+    def test_memory_writes_describe_source_and_keep_blocked_keys_out_of_inputs(self):
+        source = self.dtos["SourceContextDto"]
+        self.assertTrue(source["serde"]["deny_unknown_fields"])
+        fields = named(source["fields"])
+        self.assertEqual(set(fields), {
+            "created_at", "creator", "submitter", "audience", "source", "attachments",
+            "lang", "region", "segments",
         })
-        self.assertEqual(fields["precision"]["shape"], "TimePrecisionDto")
-        self.assertEqual(fields["zone"]["shape"], "opt(int)")
-        self.assertEqual(fields["zone"]["serde"], {
-            "default": True, "deserialize_with": "deserialize_zone", "skip_serializing_if": "Option::is_none",
-        })
-        locale = named(self.dtos["SourceContextDto"]["fields"])["locale"]
-        self.assertEqual(locale["shape"], "opt(string)")
-        self.assertEqual(locale["serde"], {
-            "default": True, "deserialize_with": "deserialize_locale", "skip_serializing_if": "Option::is_none",
-        })
-        self.assertEqual(named(self.enums["TimePointDto"]["variants"])["Instant"]["payload"], "string")
+        self.assertEqual(fields["creator"]["shape"], "opt(string)")
+        self.assertEqual(fields["submitter"]["shape"], "opt(string)")
+        self.assertEqual(fields["lang"]["shape"], "opt(string)")
+        self.assertEqual(fields["region"]["shape"], "opt(string)")
+        created_at_name = fields["created_at"]["shape"].removeprefix("opt(").removesuffix(")")
+        created_at = named(self.dtos[created_at_name]["fields"])
+        self.assertEqual(set(created_at), {"value", "precision", "zone"})
+        time_point = self.enums[created_at["value"]["shape"]]
+        self.assertEqual(named(time_point["variants"])["Instant"]["payload"], "string")
 
-    def test_private_validity_flattened_guards_and_slot_tuple(self):
-        assertion_time = named(self.dtos["AssertionTimeDto"]["fields"])
-        self.assertEqual(assertion_time["validity"]["shape"], "opt(EventTimeDto)")
-        self.assertFalse(assertion_time["validity"]["serde"])
-        self.assertEqual(named(self.dtos["SlotsDto"]["fields"])["values"]["shape"],
-                         "list(tuple(int, SlotValueDto))")
         for name in ("EncodeBody", "EncodeVectorBody"):
             with self.subTest(name=name):
                 dto = self.dtos[name]
-                self.assertNotIn("_other", named(dto["fields"]))
+                inputs = named(dto["fields"])
+                self.assertEqual(inputs["source_context"]["shape"], "opt(SourceContextDto)")
+                for blocked in ("_other", "ingested_at", "created_at_unix_nanos", "said_at"):
+                    self.assertNotIn(blocked, inputs)
                 self.assertEqual(dto["flattened"], [
                     {"flatten": True, "deserialize_with": "reject_retired_source_fields"},
                 ])
+
+    def test_recorded_memory_and_assertion_fields_have_concrete_shapes(self):
+        record = named(self.dtos["StageRecordDto"]["fields"])
+        self.assertEqual(record["ingested_at"]["shape"], "string")
+        source_clock = named(self.dtos["SourceContextDto"]["fields"])["created_at"]
+        self.assertEqual(record["created_at"]["shape"], source_clock["shape"])
+        inspect = named(self.dtos["MemoryInspectDto"]["fields"])
+        self.assertEqual(inspect["source_context"]["shape"], "opt(SourceContextDto)")
+        self.assertEqual(inspect["assertion_inspect"]["shape"], "opt(AssertionInspectDto)")
+        row = named(self.dtos["AssertionInspectRowDto"]["fields"])
+        self.assertEqual(row["text"]["shape"], "string")
+        time_name = row["time"]["shape"].removeprefix("opt(").removesuffix(")")
+        time = named(self.dtos[time_name]["fields"])
+        self.assertEqual(set(time), {"text", "span", "value", "precision", "zone", "approximate", "anchor"})
+        anchor_name = time["anchor"]["shape"].removeprefix("opt(").removesuffix(")")
+        anchor = named(self.dtos[anchor_name]["fields"])
+        link_name = row["links"]["shape"].removeprefix("list(").removesuffix(")")
+        link = named(self.dtos[link_name]["fields"])
+        self.assertEqual(link["target"]["shape"], row["assertion_id"]["shape"])
+        self.assertEqual(anchor["target"]["shape"], row["assertion_id"]["shape"])
+        identity = named(self.dtos[row["assertion_id"]["shape"]]["fields"])
+        self.assertEqual({name: field["shape"] for name, field in identity.items()}, {
+            "memory_id": "string", "generation": "string", "ordinal": "int",
+        })
+
+    def test_superseding_relation_preserves_flattened_body_shape(self):
         relation = named(self.dtos["SupersedeRelationBody"]["fields"])["relation"]
         self.assertEqual(relation["shape"], "CreateRelationBody")
         self.assertEqual(relation["serde"], {"flatten": True})
@@ -175,6 +195,17 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         rows = named(self.dtos[findings]["fields"])["rows"]
         self.assertEqual(rows["shape"], "list(DetectedSpanView)")
         self.assertEqual(named(self.dtos["DetectedSpanView"]["fields"])["span"]["shape"], "Span")
+        admit = named(self.enums["AdmitReceiptDto"]["variants"])["Completed"]
+        diagnostics = named(admit["fields"])["diagnostics"]["shape"]
+        self.assertEqual(diagnostics, "ReceiptRows<AdmissionDiagnostic>")
+        self.assertEqual(
+            named(self.dtos[diagnostics]["fields"])["rows"]["shape"],
+            "list(AdmissionDiagnostic)",
+        )
         stage = self.enums["LifecycleStage"]
         self.assertEqual(stage["shape"], "int")
         self.assertEqual(named(stage["variants"])["Extraction"]["value"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

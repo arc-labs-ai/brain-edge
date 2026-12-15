@@ -1,43 +1,96 @@
 {
   "dtos": {
-    "CivilDateTime": {
+    "AdmissionDiagnostic": {
       "fields": [
         {
-          "name": "year",
+          "name": "ordinal",
           "serde": {},
           "shape": "int"
         },
         {
-          "name": "month",
+          "name": "kind",
           "serde": {},
-          "shape": "int"
-        },
-        {
-          "name": "day",
-          "serde": {},
-          "shape": "int"
-        },
-        {
-          "name": "hour",
-          "serde": {},
-          "shape": "int"
-        },
-        {
-          "name": "minute",
-          "serde": {},
-          "shape": "int"
-        },
-        {
-          "name": "second",
-          "serde": {},
-          "shape": "int"
-        },
-        {
-          "name": "nanosecond",
-          "serde": {},
-          "shape": "int"
+          "shape": "AdmissionDiagnosticKind"
         }
-      ]
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
+    "AssertionPredicateView": {
+      "fields": [
+        {
+          "name": "base_form",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "definition",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "text",
+          "serde": {},
+          "shape": "opt(string)"
+        },
+        {
+          "name": "span",
+          "serde": {},
+          "shape": "opt(Span)"
+        },
+        {
+          "name": "lang",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "resolution",
+          "serde": {},
+          "shape": "PredicateResolution"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
+    "Attachment": {
+      "fields": [
+        {
+          "name": "text",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "media_type",
+          "serde": {},
+          "shape": "string"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
+    "Audience": {
+      "fields": [
+        {
+          "name": "agent",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "primary",
+          "serde": {},
+          "shape": "bool"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
     },
     "ComposeReceiptRowView": {
       "fields": [
@@ -50,8 +103,17 @@
           "name": "outcome",
           "serde": {},
           "shape": "ComposeDisposition"
+        },
+        {
+          "name": "time_path",
+          "serde": {
+            "default": true,
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(TimeRejectionPath)"
         }
-      ]
+      ],
+      "source": "assertion"
     },
     "DetectedSpanView": {
       "fields": [
@@ -75,19 +137,33 @@
           "serde": {},
           "shape": "float"
         }
-      ]
+      ],
+      "source": "assertion"
     },
-    "Quantity": {
+    "OpenRelationLabel": {
+      "fields": [
+        {
+          "name": "text",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "definition",
+          "serde": {},
+          "shape": "string"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "relation"
+    },
+    "QuantitySpans": {
       "fields": [
         {
           "name": "value",
           "serde": {},
-          "shape": "float"
-        },
-        {
-          "name": "amount",
-          "serde": {},
-          "shape": "Span"
+          "shape": "opt(Span)"
         },
         {
           "name": "unit",
@@ -98,13 +174,30 @@
           "name": "of",
           "serde": {},
           "shape": "opt(Span)"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
+    "QuantityUnit": {
+      "fields": [
+        {
+          "name": "text",
+          "serde": {},
+          "shape": "string"
         },
         {
-          "name": "approximate",
+          "name": "code",
           "serde": {},
-          "shape": "bool"
+          "shape": "opt(string)"
         }
-      ]
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
     },
     "ReceiptRows": {
       "fields": [
@@ -138,7 +231,12 @@
           "shape": "int"
         },
         {
-          "name": "role",
+          "name": "slot",
+          "serde": {},
+          "shape": "StructuralSlot"
+        },
+        {
+          "name": "filler",
           "serde": {},
           "shape": "int"
         },
@@ -147,41 +245,31 @@
           "serde": {},
           "shape": "DowngradeReason"
         }
-      ]
+      ],
+      "source": "assertion"
     },
-    "SourceAttachment": {
-      "fields": [
-        {
-          "name": "kind",
-          "serde": {},
-          "shape": "string"
-        },
-        {
-          "name": "caption",
-          "serde": {
-            "skip_serializing_if": "Option::is_none"
-          },
-          "shape": "opt(string)"
-        }
-      ]
-    },
-    "SourceDocument": {
+    "Source": {
       "fields": [
         {
           "name": "id",
-          "serde": {
-            "skip_serializing_if": "Option::is_none"
-          },
+          "serde": {},
           "shape": "opt(string)"
         },
         {
           "name": "title",
-          "serde": {
-            "skip_serializing_if": "Option::is_none"
-          },
+          "serde": {},
+          "shape": "opt(string)"
+        },
+        {
+          "name": "part_of",
+          "serde": {},
           "shape": "opt(string)"
         }
-      ]
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
     },
     "Span": {
       "fields": [
@@ -199,10 +287,31 @@
     }
   },
   "enums": {
+    "AdmissionDiagnosticKind": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "DeclaredRoleMismatch"
+        },
+        {
+          "name": "DeclaredValueMismatch"
+        },
+        {
+          "name": "MissingTimeAnchor"
+        },
+        {
+          "name": "UnresolvedTimeAnchor"
+        }
+      ]
+    },
     "AdmissionReason": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "ComposeRejected",
@@ -225,6 +334,24 @@
         },
         {
           "name": "InvalidAssertion"
+        },
+        {
+          "name": "DuplicateIdentity"
+        },
+        {
+          "name": "OutOfScopeReference"
+        },
+        {
+          "name": "StaleReference"
+        },
+        {
+          "name": "InvalidLink"
+        },
+        {
+          "name": "InvalidTimeAnchor"
+        },
+        {
+          "name": "InvalidQuantityReference"
         }
       ]
     },
@@ -232,6 +359,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "Deferred"
@@ -247,25 +375,100 @@
         }
       ]
     },
-    "AssertionLiteral": {
+    "AnchorOffsetView": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
-          "name": "Text"
+          "name": "Exact",
+          "payload": "string"
         },
         {
-          "name": "Integer",
-          "payload": "int"
+          "name": "AtMost",
+          "payload": "string"
+        }
+      ]
+    },
+    "AnchorRelation": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Before"
         },
         {
-          "name": "Float",
-          "payload": "float"
+          "name": "After"
         },
         {
-          "name": "Bool",
-          "payload": "bool"
+          "name": "During"
+        },
+        {
+          "name": "Starts"
+        },
+        {
+          "name": "Ends"
+        },
+        {
+          "name": "Until"
+        }
+      ]
+    },
+    "AssertionKind": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Event"
+        },
+        {
+          "name": "State"
+        }
+      ]
+    },
+    "AttributionBasis": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Observed"
+        },
+        {
+          "name": "Reported"
+        },
+        {
+          "name": "Recorded"
+        },
+        {
+          "name": "Inferred"
+        }
+      ]
+    },
+    "Citation": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Span",
+          "payload": "Span"
+        },
+        {
+          "name": "Creator"
+        },
+        {
+          "name": "PrimaryAudience"
+        },
+        {
+          "name": "Inferred"
         }
       ]
     },
@@ -273,6 +476,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "Decoded"
@@ -287,6 +491,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "Deferred"
@@ -309,6 +514,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "MalformedCandidate"
@@ -324,6 +530,18 @@
         },
         {
           "name": "LimitExceeded"
+        },
+        {
+          "name": "SchemaMismatch"
+        },
+        {
+          "name": "InvalidSlot"
+        },
+        {
+          "name": "InvalidReference"
+        },
+        {
+          "name": "DuplicateIdentity"
         }
       ]
     },
@@ -331,6 +549,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "NotRun"
@@ -365,6 +584,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "Deferred"
@@ -387,6 +607,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "NotRun"
@@ -411,6 +632,7 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "MissingEntityEvidence"
@@ -423,43 +645,26 @@
         }
       ]
     },
-    "EntityProvenance": {
+    "GenericRelationSlot": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "relation",
       "variants": [
         {
-          "name": "Span",
-          "payload": "Span"
+          "name": "Object"
         },
         {
-          "name": "SourceRole",
-          "payload": "SourceRole"
-        }
-      ]
-    },
-    "FactType": {
-      "serde": {
-        "rename_all": "snake_case"
-      },
-      "variants": [
-        {
-          "name": "Event"
+          "name": "Recipient"
         },
         {
-          "name": "State"
+          "name": "Participant"
         },
         {
-          "name": "Preference"
+          "name": "Destination"
         },
         {
-          "name": "Attribute"
-        },
-        {
-          "name": "Relationship"
-        },
-        {
-          "name": "Rule"
+          "name": "Location"
         }
       ]
     },
@@ -519,31 +724,61 @@
         }
       ]
     },
+    "LinkKind": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Corrects"
+        },
+        {
+          "name": "ExceptionTo"
+        },
+        {
+          "name": "InsteadOf"
+        },
+        {
+          "name": "PartOf"
+        },
+        {
+          "name": "Supports"
+        }
+      ]
+    },
     "Modality": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
           "name": "Actual"
         },
         {
-          "name": "Habitual"
+          "name": "Possible"
         },
         {
-          "name": "Planned"
+          "name": "Expected"
+        },
+        {
+          "name": "Intended"
         },
         {
           "name": "Scheduled"
         },
         {
-          "name": "Hypothetical"
+          "name": "Desired"
+        },
+        {
+          "name": "Required"
         },
         {
           "name": "Permitted"
         },
         {
-          "name": "Desired"
+          "name": "Counterfactual"
         }
       ]
     },
@@ -551,33 +786,84 @@
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
-          "name": "Affirmed"
+          "name": "Positive"
         },
         {
-          "name": "Denied"
+          "name": "Negative"
         }
       ]
     },
-    "Predicate": {
+    "PredicateResolution": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
-          "name": "Canonical",
+          "name": "Declared",
           "payload": "int"
+        },
+        {
+          "name": "Open"
+        }
+      ]
+    },
+    "QuantityValue": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Value",
+          "payload": "string"
         },
         {
           "fields": [
             {
-              "name": "surface",
+              "name": "low",
               "serde": {},
-              "shape": "Span"
+              "shape": "string"
+            },
+            {
+              "name": "high",
+              "serde": {},
+              "shape": "string"
             }
           ],
-          "name": "Unresolved"
+          "name": "Range"
+        }
+      ]
+    },
+    "QuestionView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Whether"
+        },
+        {
+          "name": "Which",
+          "payload": "StructuralSlot"
+        }
+      ]
+    },
+    "Recurrence": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Single"
+        },
+        {
+          "name": "Recurring"
         }
       ]
     },
@@ -600,34 +886,147 @@
         }
       ]
     },
-    "SlotCitation": {
+    "StructuralSlot": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
-          "name": "Span",
-          "payload": "Span"
+          "name": "Subject"
         },
         {
-          "name": "SourceRole",
-          "payload": "SourceRole"
+          "name": "Object"
+        },
+        {
+          "name": "Recipient"
+        },
+        {
+          "name": "Participant"
+        },
+        {
+          "name": "Content"
+        },
+        {
+          "name": "Origin"
+        },
+        {
+          "name": "Destination"
+        },
+        {
+          "name": "Qualifiers"
+        },
+        {
+          "name": "About"
+        },
+        {
+          "name": "Location"
+        },
+        {
+          "name": "Time"
+        },
+        {
+          "name": "Reason"
+        },
+        {
+          "name": "Manner"
+        },
+        {
+          "name": "Condition"
+        },
+        {
+          "name": "Quantity"
         }
       ]
     },
-    "SourceRole": {
+    "TimeRejectionPath": {
+      "serde": {},
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Time",
+          "serde": {
+            "rename": "time"
+          }
+        },
+        {
+          "name": "Text",
+          "serde": {
+            "rename": "time.text"
+          }
+        },
+        {
+          "name": "Value",
+          "serde": {
+            "rename": "time.value"
+          }
+        },
+        {
+          "name": "Span",
+          "serde": {
+            "rename": "time.span"
+          }
+        },
+        {
+          "name": "Precision",
+          "serde": {
+            "rename": "time.precision"
+          }
+        },
+        {
+          "name": "Zone",
+          "serde": {
+            "rename": "time.zone"
+          }
+        },
+        {
+          "name": "Approximate",
+          "serde": {
+            "rename": "time.approximate"
+          }
+        },
+        {
+          "name": "Anchor",
+          "serde": {
+            "rename": "time.anchor"
+          }
+        },
+        {
+          "name": "AnchorTarget",
+          "serde": {
+            "rename": "time.anchor.target"
+          }
+        },
+        {
+          "name": "AnchorRelation",
+          "serde": {
+            "rename": "time.anchor.relation"
+          }
+        },
+        {
+          "name": "AnchorOffset",
+          "serde": {
+            "rename": "time.anchor.offset"
+          }
+        }
+      ]
+    },
+    "Zone": {
       "serde": {
         "rename_all": "snake_case"
       },
+      "source": "assertion",
       "variants": [
         {
-          "name": "Speaker"
+          "name": "Iana",
+          "payload": "string"
         },
         {
-          "name": "Listener"
+          "name": "Offset",
+          "payload": "int"
         },
         {
-          "name": "Document"
+          "name": "Floating"
         }
       ]
     }
@@ -636,5 +1035,17 @@
     "path": "rust/src/wire/types.rs",
     "revision": "1ece586319b4df692c69424071e6975d2c06b0db",
     "sha256": "c9b3806bc8bdc3f6b0dc699f13554983beb9c21394ae4245236234f6163aea35"
+  },
+  "sources": {
+    "assertion": {
+      "path": "crates/brain-protocol/src/ops/assertion_read.rs",
+      "revision": "27c48a82993b0caf44e9e60976e392c26b6cfbd8",
+      "sha256": "8d6993bf519e2b34644e26546275c98ec804a91da0e3f11a904c36c99c3ff36f"
+    },
+    "relation": {
+      "path": "crates/brain-core/src/nodes/relation.rs",
+      "revision": "27c48a82993b0caf44e9e60976e392c26b6cfbd8",
+      "sha256": "bea2b80fdf0b40cc96831d7b97e352dcf86e963adb96416f81771e9ce44795f4"
+    }
   }
 }

@@ -72,11 +72,11 @@ subject there, and erasing a subject means destroying that key's data set.
 
 | Method   | Path              | Body / query                               | Returns |
 | -------- | ----------------- | ------------------------------------------ | ------- |
-| `POST`   | `/v1/memories`    | `{ text, speaker?, session?, occurred_at_unix_nanos?, wait?, allow_duplicates? }`         | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` |
-| `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — `next_cursor` is omitted on the last page |
+| `POST`   | `/v1/memories`    | `{ text, source_context?, session?, wait?, allow_duplicates? }`         | `{ memory_id, was_deduplicated, salience, kind, ingested_at, auto_edges_added }` |
+| `GET`    | `/v1/memories`    | `limit?` (≤100, default 50), `cursor?`, `dir?` (`desc` default \| `asc`), `include_tombstoned?` | `{ items: [...], next_cursor? }` — each item carries `ingested_at` and optional `created_at`. The last page omits `next_cursor` |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed }` |
-| `GET` | `/v1/memories/{id}/inspect` | — | `{ memory_id, text, artifact, edges, edge_total_count, edges_truncated }` — the per-stage write-pipeline output (embedding, stored record, keyword terms, extracted graph). A stage that did not run leaves its field empty |
-| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject?, include_text?, include_trace? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, speaker, similarity_score, fused_score, rerank_score, confidence, salience, kind, created_at_unix_nanos, contributing_retrievers, matched_statements, exchange }], trace? }` — each hit includes `matched_statements: [{ text, subject, event_at_unix_nanos }]`, empty when no statements matched. Each required `exchange` lists one to three turns in session order with `memory_id` (decimal string), `text` (null when `include_text: false`), `occurred_at_unix_nanos`, `created_at_unix_nanos`, `speaker` and `matched`. Exactly one turn is matched and its ID equals the hit ID. Unknown occurrence times, statement event times, and speakers are null. `contributing_retrievers` names the lanes that found the hit: `semantic`, `lexical`, `graph`, `statement`. Hits keep Brain's ranking order, led by `fused_score` descending (reciprocal-rank fusion of the lanes that found the hit); `rerank_score` is the reranker's raw score, `null` when it did not score the hit, and when present the order blends both; `similarity_score` is only the semantic lane's cosine, `0` for a hit found outside the semantic lane, and never decides the order; `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is"; `include_trace: true` includes the full engine trace as a JSON object with `retrievers`, `space_reads`, `filter_chain`, `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution` and `embed`, plus `occurrence: { seeds, admissions, visited, cap }`. `visited` includes rejected entries and `cap` is the first traversal cap hit, or null. A space read reports `coverage: "unavailable"` when the engine has no resident coverage measurement. The trace contains integer IDs up to 128 bits and requires a lossless JSON decoder |
+| `GET` | `/v1/memories/{id}/inspect` | `trace?` | `{ memory_id, text, artifact, source_context?, assertion_inspect?, edges, edge_total_count, edges_truncated }` — a stored-stage record carries `ingested_at` and optional `created_at`. Traced inspection can include the bounded assertion set and derivation receipt |
+| `POST`   | `/v1/recall`      | `{ query \| cue, max_results?, subject?, include_text?, include_trace? }` | `{ shape, evidence_complete, memories: [{ memory_id, text, creator, similarity_score, fused_score, rerank_score, confidence, salience, kind, ingested_at, created_at?, assertion?, contributing_retrievers, matched_statements, exchange }], trace? }` — each hit includes `matched_statements: [{ text, subject, event_at_unix_nanos }]`, empty when no statements matched. Each required `exchange` lists one to three turns in session order with `memory_id` (decimal string), `text` (null when `include_text: false`), `ingested_at`, optional `created_at` and `assertion`, nullable `creator`, and `matched`. Exactly one turn is matched and its ID equals the hit ID. Unknown source creation times are omitted. Unknown statement event times are null. A promotion includes `assertion.id` and nullable `assertion.time`. `contributing_retrievers` names the lanes that found the hit: `semantic`, `lexical`, `graph`, `statement`. Hits keep Brain's ranking order, led by `fused_score` descending (reciprocal-rank fusion of the lanes that found the hit); `rerank_score` is the reranker's raw score, `null` when it did not score the hit, and when present the order blends both; `similarity_score` is only the semantic lane's cosine, `0` for a hit found outside the semantic lane, and never decides the order; `shape` is always `passages` here, because a claim shape needs a declared `(subject, predicate)` cell and this body has no way to declare one; `evidence_complete` false means the answer rests on more than was returned. `max_results` past the engine's ceiling is **clamped, never refused**, and `0` or omitted means the server default, so a caller cannot read the returned count as "that is all there is"; `include_trace: true` includes the full engine trace as a JSON object with `retrievers`, `space_reads`, `filter_chain`, `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution` and `embed`, plus `occurrence: { seeds, admissions, visited, cap }`. `visited` includes rejected entries and `cap` is the first traversal cap hit, or null. A space read reports `coverage: "unavailable"` when the engine has no resident coverage measurement. The trace contains integer IDs up to 128 bits and requires a lossless JSON decoder |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -86,7 +86,18 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET`    | `/health/live`    | —                                          | `200` (process is up) |
 | `GET`    | `/health/ready`   | —                                          | `200` when Brain is reachable, else `503` |
 
-`POST /v1/memories` accepts an optional `speaker` author (up to 256 UTF-8 bytes). Brain normalizes it and rejects control characters or an empty normalized author with HTTP 400. Recall returns the stored speaker on each hit and exchange member.
+Both memory write routes accept optional `source_context` alongside the
+utterance in `text`. Source context can carry `created_at`, `creator`,
+`submitter`, `audience` entries with `agent` and `primary`, `source` with
+`id`, `title` and `part_of`, `attachments` with `text` and `media_type`,
+and `lang` and `region`. Supply `created_at` as a civil or instant value
+with its precision and optional zone. Omit it when the source time is unknown.
+
+Brain assigns `ingested_at` and returns it as a decimal string of Unix
+nanoseconds. Both write routes reject a client-supplied `ingested_at` with
+HTTP 422 (`validation.failed`). On recall, `assertion.time` describes the
+assertion that promoted a hit or exchange turn. A known time includes the
+bounds, precision and approximation, with a span or anchor when available.
 
 Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of`.
 
@@ -118,10 +129,19 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
 | `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
-| `POST` | `/v1/relations`                  | `{ relation_type, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
+| `POST` | `/v1/relations`                  | `{ relation_type, definition?, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — in a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export |
+
+For relation writes, `relation_type` can name an active schema declaration or
+supply the wording of an open relation. When that wording has no matching
+declaration, Brain requires its `definition` and records it as
+`brain:related_to`. Relation detail, lists, traversal and graph export use
+`label.typed` for a stored relation, with `open_label: { text, definition }`
+when it carries open wording. Assertion-projected edges use `label.generic`
+with `slot`, `base_form`, `definition` and `lang`, and identify the projection
+by `assertion_id` and `ordinal`.
 
 `include_memory_edges` requires `include_memories`; asking for it alone returns
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be
@@ -220,7 +240,7 @@ same way, for the same reason. A request with no body, or with
 | Method | Path                            | Body / query                                     | Returns |
 | ------ | ------------------------------- | ------------------------------------------------ | ------- |
 | `POST` | `/v1/procedural/materialize` | `{ sessions?, top_k?, min_confidence?, categories? }` | `{ system_block, statement_ids, total_candidates, trimmed_by_budget }` — the learned standing instructions, with the statement ids behind each line. `sessions` names at most **1024** sessions, same as the query verbs; `trimmed_by_budget` is the one to read before treating the block as complete |
-| `POST` | `/v1/memories/vector` | `{ text, vector, model_fingerprint, session?, kind?, salience_hint?, deduplicate? }` | `{ memory_id, was_deduplicated, salience, kind, created_at_unix_nanos, auto_edges_added }` — same shape as `POST /v1/memories` |
+| `POST` | `/v1/memories/vector` | `{ text, vector, model_fingerprint, source_context?, session?, kind?, salience_hint?, deduplicate? }` | `{ memory_id, was_deduplicated, salience, kind, ingested_at, auto_edges_added }` — same shape as `POST /v1/memories` |
 | `GET` | `/v1/subscribe` | `{ sessions?, kinds?, memories?, include_history?, from_lsn?, max_inflight? }` | `{ event_type, memory_id, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph, edge, stage_kind, stage_outcome, stage }` — **Server-Sent Events**: an opening `receipt` event, followed by change events |
 
 `POST /v1/memories/vector` bypasses the edge's own embedding step, so the
@@ -370,7 +390,7 @@ BRAIN_ADDR=127.0.0.1:7878 cargo run
 curl -s localhost:8080/v1/whoami -H "Authorization: Bearer $BRAIN_KEY"
 curl -s -X POST localhost:8080/v1/memories \
   -H "Authorization: Bearer $BRAIN_KEY" -H 'content-type: application/json' \
-  -d '{"text":"the sky is teal today"}'
+  -d '{"text":"the sky is teal today","source_context":{"created_at":{"value":{"instant":"1668125160000000000"},"precision":"minute","zone":{"offset":0}}}}'
 curl -s -X POST localhost:8080/v1/recall \
   -H "Authorization: Bearer $BRAIN_KEY" -H 'content-type: application/json' \
   -d '{"query":"what color is the sky?"}'
