@@ -171,7 +171,10 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         self.assertEqual(row["text"]["shape"], "string")
         time_name = row["time"]["shape"].removeprefix("opt(").removesuffix(")")
         time = named(self.dtos[time_name]["fields"])
-        self.assertEqual(set(time), {"text", "span", "value", "precision", "zone", "approximate", "anchor"})
+        self.assertEqual(
+            set(time),
+            {"text", "span", "value", "precision", "zone", "approximate", "anchor", "explanation"},
+        )
         anchor_name = time["anchor"]["shape"].removeprefix("opt(").removesuffix(")")
         anchor = named(self.dtos[anchor_name]["fields"])
         link_name = row["links"]["shape"].removeprefix("list(").removesuffix(")")
