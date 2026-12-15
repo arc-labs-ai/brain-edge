@@ -503,7 +503,17 @@ fn deserialize_created_at<'de, D: Deserializer<'de>>(
     decoder: D,
 ) -> Result<Option<CreatedAtDto>, D::Error> {
     let time = Option::<CreatedAtDto>::deserialize(decoder)?;
-    if let Some(CreatedAtDto { value, zone, .. }) = &time {
+    if let Some(CreatedAtDto {
+        value,
+        zone,
+        precision,
+    }) = &time
+    {
+        if !precision.is_creation_precision() {
+            return Err(de::Error::custom(
+                "created_at requires a definite precision",
+            ));
+        }
         match (value, zone) {
             (TimePoint::Instant(_), Some(Zone::Floating)) => {
                 return Err(de::Error::custom("an instant cannot have a floating zone"));
@@ -575,6 +585,8 @@ enum TimePrecisionDto {
     Minute,
     Second,
     Nanos,
+    Unknown,
+    UnknownWithinRange,
 }
 
 #[derive(Deserialize)]
@@ -1950,6 +1962,8 @@ pub struct AssertionTimeDto {
     zone: Zone,
     approximate: bool,
     anchor: Option<AssertionTimeAnchorDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<AssertionTimeExplanationDto>,
 }
 
 impl From<AssertionTimeView> for AssertionTimeDto {
@@ -1962,8 +1976,20 @@ impl From<AssertionTimeView> for AssertionTimeDto {
             zone: time.zone,
             approximate: time.approximate,
             anchor: time.anchor.map(Into::into),
+            explanation: time
+                .explanation
+                .map(|explanation| AssertionTimeExplanationDto {
+                    precision: explanation.precision,
+                    anchor: explanation.anchor,
+                }),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct AssertionTimeExplanationDto {
+    precision: Box<str>,
+    anchor: Option<Box<str>>,
 }
 
 #[derive(Debug, Serialize)]

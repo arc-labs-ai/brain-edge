@@ -291,6 +291,7 @@ impl TryFrom<&Receipt> for ReceiptDto {
 pub struct DerivationReceiptDto {
     pub schema_generation_id: String,
     pub detect: DetectReceiptView,
+    /// Compose outcomes retain their response-local refusal paths.
     pub compose: ComposeReceiptView,
     pub admit: AdmitReceiptDto,
 }

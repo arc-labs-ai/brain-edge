@@ -849,8 +849,9 @@ fn asserted_event_row(
 ) -> brain_db_sdk::wire::types::AssertionInspectRow {
     use brain_db_sdk::wire::types::{
         AssertionFallbackView, AssertionFillerView, AssertionId, AssertionKind, AssertionLinkView,
-        AssertionPredicateView, AssertionTimeBound, AssertionTimeView, AssertionValueView,
-        AttributionView, Citation, LinkKind, PredicateResolution, Recurrence, Span, StructuralSlot,
+        AssertionPredicateView, AssertionTimeBound, AssertionTimeExplanation, AssertionTimeView,
+        AssertionValueView, AttributionView, Citation, LinkKind, PredicateResolution, Recurrence,
+        Span, StructuralSlot,
     };
 
     #[derive(serde::Serialize)]
@@ -919,6 +920,10 @@ fn asserted_event_row(
                     precision: time.precision,
                     zone: Zone::Floating,
                     approximate: time.approximate,
+                    explanation: time.anchor.as_ref().map(|_| AssertionTimeExplanation {
+                        precision: "Thursday identifies a day".into(),
+                        anchor: Some("Two days after the first check".into()),
+                    }),
                     anchor: time.anchor,
                 })),
                 citation: Citation::Span(time_span),
@@ -950,9 +955,10 @@ fn traced_assertions(
     empty: bool,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
     use brain_db_sdk::wire::types::{
-        AdmissionDisposition, AdmissionReason, AdmitReceiptRowView, AdmitReceiptView,
-        AssertionInspectView, ComposeDisposition, ComposeReceiptRowView, ComposeReceiptView,
-        DerivationReceiptView, DetectReceiptView, ReceiptRows,
+        AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
+        AdmitReceiptRowView, AdmitReceiptView, AssertionInspectView, ComposeDisposition,
+        ComposeReason, ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal,
+        DerivationReceiptView, DetectFailure, DetectReceiptView, ReceiptRows,
     };
 
     if memory_id == CAPPED_INSPECT_MEMORY_ID {
@@ -979,9 +985,7 @@ fn traced_assertions(
     let (total, returned) = if empty { (0, 0) } else { (65, 64) };
     let receipt = DerivationReceiptView {
         schema_generation_id: SCHEMA_GENERATION,
-        detect: DetectReceiptView::Completed {
-            findings: empty_receipt_rows(),
-        },
+        detect: DetectReceiptView::Failed(DetectFailure::Deferred),
         compose: ComposeReceiptView::Completed {
             used: empty_receipt_rows(),
             unused: empty_receipt_rows(),
@@ -989,8 +993,14 @@ fn traced_assertions(
                 (0..returned)
                     .map(|ordinal| ComposeReceiptRowView {
                         ordinal,
-                        outcome: ComposeDisposition::Decoded,
-                        time_path: None,
+                        outcome: if ordinal == 2 {
+                            ComposeDisposition::Rejected(ComposeRefusal {
+                                reason: ComposeReason::InvalidEdtf,
+                                path: "facts[1].time.value".parse().unwrap(),
+                            })
+                        } else {
+                            ComposeDisposition::Decoded
+                        },
                     })
                     .collect(),
                 total,
@@ -1002,10 +1012,16 @@ fn traced_assertions(
                 (0..returned)
                     .map(|ordinal| AdmitReceiptRowView {
                         ordinal,
-                        disposition: assertions.get(ordinal as usize).map_or(
-                            AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
-                            |row| AdmissionDisposition::Admitted(row.assertion_id),
-                        ),
+                        disposition: if ordinal == 2 {
+                            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                                ComposeReason::InvalidEdtf,
+                            ))
+                        } else {
+                            assertions.get(ordinal as usize).map_or(
+                                AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
+                                |row| AdmissionDisposition::Admitted(row.assertion_id),
+                            )
+                        },
                     })
                     .collect(),
                 total,
@@ -1014,9 +1030,21 @@ fn traced_assertions(
             downgrades: empty_receipt_rows(),
             diagnostics: ReceiptRows::new(
                 (0..returned)
-                    .map(|ordinal| brain_db_sdk::wire::types::AdmissionDiagnostic {
-                        ordinal,
-                        kind: brain_db_sdk::wire::types::AdmissionDiagnosticKind::UnresolvedTimeAnchor,
+                    .map(|ordinal| {
+                        if ordinal < 2 {
+                            AdmissionDiagnostic::new(
+                                2,
+                                AdmissionDiagnosticKind::StringifiedFieldRepaired,
+                                Some("facts[1].time".parse().unwrap()),
+                            )
+                        } else {
+                            AdmissionDiagnostic::new(
+                                ordinal,
+                                AdmissionDiagnosticKind::UnresolvedTimeAnchor,
+                                None,
+                            )
+                        }
+                        .unwrap()
                     })
                     .collect(),
                 total,
@@ -3001,10 +3029,7 @@ fn assert_inspected_assertions(
     assert_eq!(assertions.len(), 2);
     let receipt = &view["receipt"];
     assert_eq!(&receipt["schema_generation_id"], schema_generation);
-    assert_eq!(
-        receipt["detect"]["completed"]["findings"],
-        json!({"rows": [], "total": 0, "returned": 0})
-    );
+    assert_eq!(receipt["detect"], json!({"failed": "deferred"}));
     let compose = &receipt["compose"]["completed"]["outcomes"];
     let admit = &receipt["admit"]["completed"]["outcomes"];
     for stage in [compose, admit] {
@@ -3033,7 +3058,8 @@ fn assert_inspected_assertions(
     let anchor = json!({"target": target, "relation": "after", "offset": {"exact": "P2D"}});
     let time = json!({
         "text": "Thursday", "span": {"start": 43, "end": 51}, "value": "2022-11-10",
-        "precision": "day", "zone": "floating", "approximate": false, "anchor": anchor
+        "precision": "day", "zone": "floating", "approximate": false, "anchor": anchor,
+        "explanation": {"precision": "Thursday identifies a day", "anchor": "Two days after the first check"}
     });
     let quantity = json!({
         "value": {"value": "2"}, "unit": {"text": "racks", "code": null},
@@ -3150,7 +3176,7 @@ async fn assert_recalled_assertions(
 }
 
 #[tokio::test]
-async fn inspect_receipt_reports_sampled_admission_diagnostics_and_total() {
+async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     let (addr, _) = spawn_scripted_mock(Script::default()).await;
     let (status, inspected) = send(
         mock_state_for(addr),
@@ -3160,8 +3186,22 @@ async fn inspect_receipt_reports_sampled_admission_diagnostics_and_total() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{inspected}");
-    let diagnostics =
-        &inspected["assertion_inspect"]["receipt"]["admit"]["completed"]["diagnostics"];
+    let receipt = &inspected["assertion_inspect"]["receipt"];
+    assert_eq!(
+        receipt["compose"]["completed"]["outcomes"]["rows"][2],
+        json!({"ordinal": 2, "outcome": {"rejected": {
+            "reason": "invalid_edtf", "path": "facts[1].time.value"
+        }}})
+    );
+    assert_eq!(
+        receipt["admit"]["completed"]["outcomes"]["rows"][2],
+        json!({"ordinal": 2, "disposition": {"dropped": {"compose_rejected": "invalid_edtf"}}})
+    );
+    let diagnostics = &receipt["admit"]["completed"]["diagnostics"];
+    let repaired =
+        json!({"ordinal": 2, "kind": "stringified_field_repaired", "path": "facts[1].time"});
+    assert_eq!(diagnostics["rows"][0], repaired);
+    assert_eq!(diagnostics["rows"][1], repaired);
     assert_eq!(diagnostics["total"], 65);
     assert_eq!(diagnostics["returned"], 64);
     assert_eq!(
@@ -3173,7 +3213,7 @@ async fn inspect_receipt_reports_sampled_admission_diagnostics_and_total() {
     );
     assert_eq!(
         diagnostics["rows"][63],
-        json!({"ordinal": 63, "kind": "unresolved_time_anchor"})
+        json!({"ordinal": 63, "kind": "unresolved_time_anchor", "path": null})
     );
 }
 
@@ -5138,6 +5178,8 @@ async fn memory_http_contract_encode_refuses_invalid_source_time_before_forwardi
     invalid_date["value"]["civil"]["day"] = json!(29);
     let mut invalid_precision = source_minute_json();
     invalid_precision["precision"] = json!("invalid");
+    let mut uncertain_precision = source_minute_json();
+    uncertain_precision["precision"] = json!("unknown_within_range");
     let invalid_zone =
         json!({"value": {"instant": "1"}, "precision": "nanos", "zone": {"offset": 86_400}});
     let floating_instant =
@@ -5145,6 +5187,7 @@ async fn memory_http_contract_encode_refuses_invalid_source_time_before_forwardi
     for input in [
         json!({"text": "a memory", "source_context": {"created_at": invalid_date}}),
         json!({"text": "a memory", "source_context": {"created_at": invalid_precision}}),
+        json!({"text": "a memory", "source_context": {"created_at": uncertain_precision}}),
         json!({"text": "a memory", "source_context": {"created_at": invalid_zone}}),
         json!({"text": "a memory", "source_context": {"created_at": floating_instant}}),
         json!({"text": "a memory", "source_context": {"lang": "en_US"}}),
