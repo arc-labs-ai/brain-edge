@@ -87,7 +87,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/inspect` | `section_limit?` (1–200, default 50), `as_of?` (record time in Unix nanoseconds), `include?` (`vector`), `trace?`, `limit?` and per-collection cursors (`trace=true` only) | `{ memory_id, text, sections, pending, vector?, source_context?, assertion_inspect? }` — memory anatomy. Traced inspection adds the source context and one page of the bounded assertion set and derivation receipt per collection |
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
-| `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus an optional `via` UUID |
+| `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
 | `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, memories, shape_disposition, claims, is_final, cumulative_count, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
@@ -112,7 +112,8 @@ HTTP 422 (`validation.failed`). On recall, `assertion.time` describes the
 assertion that promoted a hit or exchange turn. A known time includes the
 bounds, precision and approximation, with a span or anchor when available.
 
-Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of`.
+Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of` · `supersedes`.
+`supersedes` points from the memory stating a newer value of a fact to the memory whose value it displaced; Brain also derives it when a memory's assertions are published.
 
 Memory ids are decimal strings (they exceed the JS safe-integer range).
 
@@ -253,7 +254,9 @@ entity's open `kind` (nullable). A compose refusal names its `reason` and the
 candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
 `time_precision_mismatch`, `time_duration_mismatch`,
 `time_actual_after_created_at`, `time_unsplit_range`,
-`time_year_from_reference`), not compose refusals.
+`time_year_from_reference`), not compose refusals. A participant value given
+without a quote that names nothing the memory or its source says is left out
+with the admission diagnostic `ungrounded_value` at `facts[i].roles[j].value`.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
@@ -267,8 +270,12 @@ before which older entries are no longer kept.
 Related reads return one entry per group. `group` is one of `shared_entity`,
 `shared_relation`, `contradicts`, `supersedes`, `superseded_by` and
 `same_exchange`. Without `group`, every group is returned with up to `limit`
-items each; with `group`, only that group. `count` is the group's exact total as
-a JSON number. A group's `next_cursor` is an opaque hex token, omitted when the
+items each; with `group`, only that group. A related memory appears once per
+group; `via` lists every entity or relation-pair UUID it shares with the anchor
+memory in a `shared_entity` or `shared_relation` group and is empty in the
+others. `count` is a JSON number: the number of distinct related memories when
+`count_exact` is `true`, otherwise the group's evidence pair count, an upper
+bound on them. A group's `next_cursor` is an opaque hex token, omitted when the
 group is exhausted; pass it back with the same `group` to read the next page.
 
 #### Memory lifecycle writes
@@ -372,7 +379,7 @@ relation and statement ids are **UUID strings**.
 | `GET`  | `/v1/entities`                   | `type_id?` (omitted or `0` = every type), `kind?` (an open kind; omitted = every kind), `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100), `cursor?` | `{ entities: [...], count, next_cursor? }` — keyset-paged in ascending `(entity_type_id, entity_id)` order; `next_cursor` is an opaque hex token bound to the caller's space, omitted when the listing is exhausted |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, kind, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `entity_type_id` is the declared type `GET /v1/entity-types` lists, `null` for an entity of open type; `kind` is the open, coarse kind (`person`, `organization`, `place`, `thing` or a user detection label) of the labelled evidence that created the entity, `null` without one; `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
-| `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
+| `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge, and carry the relation's identity and evidence; a directed relation is walked only `forward` on an outgoing walk and only `reverse` on an incoming one, a symmetric one either way; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `label?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` — `label` matches an open label's wording (case and punctuation aside); the validity parameters keep edges valid at an instant or overlapping `[valid_from, valid_to)` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
@@ -390,7 +397,7 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/relations`                  | `{ relation_type, definition?, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — `session_id` is a canonical decimal string. In a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
-| `GET`  | `/v1/graph`                      | `limit?` (≤500 rows, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export: at most `limit` rows per page and no row on two pages. Entity nodes carry `entity_kind` and `type_qname` (null for open types); every fact is its own `fact` edge labelled with its readable predicate and carrying `statement { statement_id, predicate, state }`; contested claims are included with their state; a fact whose object is its own subject is a statement node, never a self-loop |
+| `GET`  | `/v1/graph`                      | `limit?` (≤500 rows, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export: at most `limit` rows per page and no row on two pages. Entity nodes carry `entity_kind` and `type_qname` (null for open types); `relation` edges carry the relation identity; every fact is its own `fact` edge labelled with its readable predicate and carrying `statement { statement_id, predicate, state }`; contested claims are included with their state; a fact whose object is its own subject is a statement node, never a self-loop |
 
 `GET /v1/entities`, `GET /v1/entities/{id}/relations`, `POST /v1/entities/{id}/traverse`
 and `GET /v1/graph` refuse a query parameter or body field they do not take with
@@ -402,25 +409,41 @@ its end, is `400`.
 For relation writes, `relation_type` can name an active schema declaration or
 supply the wording of an open relation. When that wording has no matching
 declaration, Brain requires its `definition` and records it as
-`brain:related_to`. `brain:related_to` is symmetric: an open edge keeps the
-endpoint order its label reads, is traversable from either endpoint, and the
-same label in the other direction is a separate relation. Relation detail,
-lists, traversal and graph export use `label.typed` for a stored relation,
-with `open_label: { text, definition, role? }` when it carries open wording.
-An assertion-projected `related_to` edge adds `role: { slot, name? }`, the part
-its target plays in the assertion; an authored edge has none. Assertion-projected
-generic edges use `label.generic` with `slot`, optional `role`, `base_form`,
-`definition` and `lang`, and identify the projection by `assertion_id` and
-`ordinal`. Every relation row has one shape: `label`, `relation_id`,
-`assertion_id`, `ordinal`, `polarity`, `modality`, `recurrence`,
-`from_entity`, `to_entity` and `record`, with an identity a row lacks as
-`null`. `record` holds a stored relation's lifecycle (`confidence`,
-`valid_from_unix_nanos`, `valid_to_unix_nanos`, `is_symmetric`, `properties`,
-`version`, `superseded_by`, `supersedes`, `chain_root`, `extractor_id`,
-`extracted_at_unix_nanos`, `tombstoned_at_unix_nanos`, `tombstoned`) and is
-`null` for an assertion-projected edge, which has no stored row. `slot` is one of `object`, `recipient`, `participant`, `origin`,
+`brain:related_to`. A labelled edge is directed: it keeps the endpoint order its
+label reads, and the same label in the other direction is a separate relation.
+An explicit `brain:related_to` without a definition is a symmetric association.
+
+Relation detail, both list directions, traversal steps and graph-export
+`relation` edges name a relation by one identity: `relation_id`,
+`relation_type`, `open_label`, `symmetric` and `evidence`. `open_label` is
+`null` on a declared relation type, else `{ text, definition, role,
+predicate_id }`: `role` is `{ slot, name? }`, the part the target plays in the
+fact that projected the relation, and `predicate_id` the canonical predicate it
+states; both are `null` on a directly written edge. Projected edges between the
+same endpoints stating the same predicate in the same role are one relation,
+whatever words stated them. A `symmetric` relation (a `participant` role, or an
+unlabelled association) is listed from both endpoints and traversed either way;
+a directed one is listed from `from_entity` and arrives at `to_entity`.
+`evidence` is `{ count, sources }`: `count` distinct memories stand behind the
+relation, and `sources` lists the first 32 of them in evidence order, each
+`{ memory_id, assertion_id }` with the decimal memory ID and the assertion that
+projected the relation, `null` for a directly written one.
+
+Every relation row has one shape: the identity, `polarity`, `modality`,
+`recurrence`, `from_entity`, `to_entity` and `record` — `confidence`,
+`valid_from_unix_nanos`, `valid_to_unix_nanos`, `properties`, `version`,
+`superseded_by`, `supersedes`, `chain_root`, `extractor_id`,
+`extracted_at_unix_nanos`, `tombstoned_at_unix_nanos` and `tombstoned`. A
+projected relation's validity is its statement's: a state holds over its
+resolved time, a stated property value from when it was stated until replaced.
+`slot` is one of `object`, `recipient`, `participant`, `origin`,
 `destination`, `location` and `qualifier`; a role's name is a qualifier's
 label (always present for `qualifier`) or the bound schema role.
+
+`POST /v1/entities/resolve` reports `tier` `fuzzy` with confidence 0.9 when the
+candidate is a short form of exactly one entity's name or alias — its words a
+strict subset, such as `Acme` for `Acme Corp` or `Chen` for `Maria Chen`; a short
+form of several entities is `ambiguous` with up to 8 `candidate_ids`.
 
 `include_memory_edges` requires `include_memories`; asking for it alone returns
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be

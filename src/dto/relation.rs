@@ -2,30 +2,28 @@
 //! `/v1/relations/{id}` verb and `/v1/entities/{id}/relations` (list by
 //! direction).
 //!
-//! Typed relation and entity IDs are canonical UUID strings. Open projections
-//! are identified by their source assertion and projection ordinal.
+//! Relation and entity IDs are canonical UUID strings; memory IDs are decimal
+//! strings.
 
 use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
-    EvidenceRefWire, GenericRelationIdentity, GenericRelationSlot, Modality, OpenRelationLabel,
-    Polarity, Recurrence, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
-    RelationIdentity, RelationListFromRequest, RelationListFromResponseFrame,
-    RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
+    EvidenceRefWire, Modality, OpenRelationLabel, Polarity, Recurrence, RelationCreateRequest,
+    RelationCreateResponse, RelationEvidence, RelationGetRequest, RelationIdentity,
+    RelationListFromRequest, RelationListFromResponseFrame, RelationListToRequest,
+    RelationListToResponseFrame, RelationRole, RelationSource, RelationSupersedeRequest,
     RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
-    TypedRelationIdentity, ValidityFilterWire,
+    ValidityFilterWire,
 };
 use serde::{Deserialize, Serialize};
 
 use super::receipt::AssertionIdDto;
 use super::statement::RetireReasonDto;
-use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
+use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default page size for the list endpoint when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
 /// Hard ceiling on the page size (mirrors Brain's `1..=1000`).
 const MAX_LIST_LIMIT: u32 = 1000;
-/// `RelationView.flags` bit 0 = `is_symmetric`.
-const RELATION_FLAG_SYMMETRIC: u32 = 1;
 
 /// Whether a relation read follows supersession by default (the dashboard wants
 /// the current head unless told otherwise).
@@ -33,85 +31,109 @@ const fn default_follow_supersession() -> bool {
     true
 }
 
-/// The label and identity shared by relation reads and graph exports.
+/// The identity every relation read names a relation by: list rows, detail,
+/// traversal steps and graph-export relation edges.
 ///
-/// Every key is always present. A typed edge carries `relation_id` and a null
-/// `ordinal`; an edge projected from an assertion carries `assertion_id` and
-/// `ordinal` and a null `relation_id`. A typed edge projected from an assertion
-/// also carries its `assertion_id`.
+/// Every key is always present; `open_label` is null on a declared relation
+/// type.
 #[derive(Debug, Serialize)]
 pub struct RelationIdentityDto {
-    label: RelationLabelDto,
-    relation_id: Option<String>,
-    assertion_id: Option<AssertionIdDto>,
-    ordinal: Option<u32>,
+    /// The relation (UUID).
+    relation_id: String,
+    /// Canonical relation type, `namespace:name`.
+    relation_type: String,
+    /// The wording, sense, target role and canonical predicate of a
+    /// `brain:related_to` relation; null on a declared relation type.
+    open_label: Option<OpenRelationLabelDto>,
+    /// Whether the relation reads the same from either endpoint: listed from
+    /// both and traversed either way. A directed relation is listed from
+    /// `from_entity` and arrives at `to_entity`.
+    symmetric: bool,
+    /// The memories behind the relation.
+    evidence: RelationEvidenceDto,
 }
 
+/// The open label of a `brain:related_to` relation.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum RelationLabelDto {
-    Typed {
-        relation_type: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        open_label: Option<OpenRelationLabel>,
-    },
-    Generic {
-        slot: GenericRelationSlot,
-        /// The role's name when one names it: a qualifier's label (always
-        /// present for `qualifier`) or the bound schema role.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-        base_form: String,
-        definition: String,
-        lang: String,
-    },
+struct OpenRelationLabelDto {
+    /// The predicate surface as stated.
+    text: String,
+    /// The sense of the surface.
+    definition: String,
+    /// The part the target entity plays in the fact that projected the
+    /// relation; null on a directly written relation.
+    role: Option<RelationRole>,
+    /// The canonical predicate the relation states; projected relations
+    /// between the same endpoints stating the same predicate in the same role
+    /// are one relation. Null on a directly written relation.
+    predicate_id: Option<u32>,
 }
 
-impl From<TypedRelationIdentity> for RelationIdentityDto {
-    fn from(identity: TypedRelationIdentity) -> Self {
+impl From<OpenRelationLabel> for OpenRelationLabelDto {
+    fn from(label: OpenRelationLabel) -> Self {
         Self {
-            label: RelationLabelDto::Typed {
-                relation_type: identity.relation_type,
-                open_label: identity.open_label,
-            },
-            relation_id: Some(uuid_string(&identity.relation_id)),
-            assertion_id: identity.assertion_id.map(AssertionIdDto::from),
-            ordinal: None,
+            text: label.text,
+            definition: label.definition,
+            role: label.role,
+            predicate_id: label.predicate,
         }
     }
 }
 
-impl From<GenericRelationIdentity> for RelationIdentityDto {
-    fn from(identity: GenericRelationIdentity) -> Self {
+/// The memories behind a relation: `count` distinct memories, of which the
+/// first 32 in evidence order are listed in `sources`.
+#[derive(Debug, Serialize)]
+struct RelationEvidenceDto {
+    count: u32,
+    sources: Vec<RelationSourceDto>,
+}
+
+/// One evidencing memory and, when one projected the relation, the assertion
+/// of it that did; `assertion_id` is null for a directly written relation.
+#[derive(Debug, Serialize)]
+struct RelationSourceDto {
+    /// The memory (decimal string).
+    memory_id: String,
+    assertion_id: Option<AssertionIdDto>,
+}
+
+impl From<RelationSource> for RelationSourceDto {
+    fn from(source: RelationSource) -> Self {
         Self {
-            label: RelationLabelDto::Generic {
-                slot: identity.slot,
-                role: identity.role,
-                base_form: identity.base_form,
-                definition: identity.definition,
-                lang: identity.lang,
-            },
-            relation_id: None,
-            assertion_id: Some(AssertionIdDto::from(identity.assertion_id)),
-            ordinal: Some(identity.ordinal),
+            memory_id: mem_id_decimal(&source.memory_id),
+            assertion_id: source.assertion_id.map(AssertionIdDto::from),
+        }
+    }
+}
+
+impl From<RelationEvidence> for RelationEvidenceDto {
+    fn from(evidence: RelationEvidence) -> Self {
+        Self {
+            count: evidence.count,
+            sources: evidence
+                .sources
+                .into_iter()
+                .map(RelationSourceDto::from)
+                .collect(),
         }
     }
 }
 
 impl From<RelationIdentity> for RelationIdentityDto {
     fn from(identity: RelationIdentity) -> Self {
-        match identity {
-            RelationIdentity::Typed(typed) => typed.into(),
-            RelationIdentity::Generic(generic) => generic.into(),
+        Self {
+            relation_id: uuid_string(&identity.relation_id),
+            relation_type: identity.relation_type,
+            open_label: identity.open_label.map(OpenRelationLabelDto::from),
+            symmetric: identity.symmetric,
+            evidence: identity.evidence.into(),
         }
     }
 }
 
-/// A read-side projection shared by relation detail and both list directions.
-///
-/// One shape for every row: the identity, the qualification and endpoints,
-/// and `record` — the stored relation's lifecycle, null for an edge projected
-/// from an assertion, which has no stored row of its own.
+/// A relation as relation detail and both list directions return it: its
+/// identity, qualification, endpoints in the direction the fact reads, and
+/// `record` — its validity and history.
 #[derive(Debug, Serialize)]
 pub struct RelationDetailDto {
     #[serde(flatten)]
@@ -126,11 +148,11 @@ pub struct RelationDetailDto {
     pub from_entity: String,
     /// The `to` endpoint entity (UUID).
     pub to_entity: String,
-    /// The stored relation's lifecycle; null for an assertion projection.
-    record: Option<RelationRecordDto>,
+    /// The relation's validity, version chain and lifecycle.
+    record: RelationRecordDto,
 }
 
-/// The lifecycle of a stored (typed) relation row.
+/// The validity, version chain and lifecycle of a relation.
 #[derive(Debug, Serialize)]
 struct RelationRecordDto {
     /// Confidence in `[0,1]`.
@@ -139,8 +161,6 @@ struct RelationRecordDto {
     pub valid_from_unix_nanos: u64,
     /// Bi-temporal validity end (`0` = still valid).
     pub valid_to_unix_nanos: u64,
-    /// Whether the relation type is symmetric.
-    pub is_symmetric: bool,
     /// The opaque property blob, lowercase hex, or `null` when empty.
     ///
     /// Exposed because `POST /v1/relations` takes one and a supersede
@@ -168,39 +188,26 @@ struct RelationRecordDto {
 
 impl From<RelationView> for RelationDetailDto {
     fn from(v: RelationView) -> Self {
-        match v {
-            RelationView::Typed(v) => Self {
-                identity: v.identity.into(),
-                polarity: v.polarity,
-                modality: v.modality,
-                recurrence: v.recurrence,
-                from_entity: uuid_string(&v.from_entity),
-                to_entity: uuid_string(&v.to_entity),
-                record: Some(RelationRecordDto {
-                    confidence: v.confidence,
-                    valid_from_unix_nanos: v.valid_from_unix_nanos,
-                    valid_to_unix_nanos: v.valid_to_unix_nanos,
-                    is_symmetric: v.flags & RELATION_FLAG_SYMMETRIC != 0,
-                    tombstoned: v.tombstoned,
-                    properties: (!v.properties_blob.is_empty())
-                        .then(|| hex_encode(&v.properties_blob)),
-                    version: v.version,
-                    superseded_by: optional_uuid(&v.superseded_by),
-                    supersedes: optional_uuid(&v.supersedes),
-                    chain_root: uuid_string(&v.chain_root),
-                    extractor_id: v.extractor_id,
-                    extracted_at_unix_nanos: v.extracted_at_unix_nanos,
-                    tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
-                }),
-            },
-            RelationView::Generic(v) => Self {
-                identity: v.identity.into(),
-                polarity: v.polarity,
-                modality: v.modality,
-                recurrence: v.recurrence,
-                from_entity: uuid_string(&v.from_entity),
-                to_entity: uuid_string(&v.to_entity),
-                record: None,
+        Self {
+            identity: v.identity.into(),
+            polarity: v.polarity,
+            modality: v.modality,
+            recurrence: v.recurrence,
+            from_entity: uuid_string(&v.from_entity),
+            to_entity: uuid_string(&v.to_entity),
+            record: RelationRecordDto {
+                confidence: v.confidence,
+                valid_from_unix_nanos: v.valid_from_unix_nanos,
+                valid_to_unix_nanos: v.valid_to_unix_nanos,
+                tombstoned: v.tombstoned,
+                properties: (!v.properties_blob.is_empty()).then(|| hex_encode(&v.properties_blob)),
+                version: v.version,
+                superseded_by: optional_uuid(&v.superseded_by),
+                supersedes: optional_uuid(&v.supersedes),
+                chain_root: uuid_string(&v.chain_root),
+                extractor_id: v.extractor_id,
+                extracted_at_unix_nanos: v.extracted_at_unix_nanos,
+                tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
             },
         }
     }
@@ -400,16 +407,37 @@ impl From<Vec<RelationListToResponseFrame>> for ListRelationsResponseDto {
 #[cfg(test)]
 mod relation_tests {
     use super::*;
-    use brain_db_sdk::wire::types::TypedRelationView;
+    use brain_db_sdk::wire::types::{AssertionId, GenericRelationSlot};
 
-    fn sample_view(flags: u32) -> RelationView {
-        RelationView::Typed(TypedRelationView {
-            identity: TypedRelationIdentity {
-                relation_id: [0x01u8; 16],
-                relation_type: "test:assigned_to".into(),
-                assertion_id: None,
-                open_label: None,
+    fn identity(symmetric: bool, open_label: Option<OpenRelationLabel>) -> RelationIdentity {
+        RelationIdentity {
+            relation_id: [0x01u8; 16],
+            relation_type: "test:assigned_to".into(),
+            open_label,
+            symmetric,
+            evidence: RelationEvidence {
+                count: 3,
+                sources: vec![
+                    RelationSource {
+                        memory_id: 7u128.to_be_bytes(),
+                        assertion_id: Some(AssertionId {
+                            memory_id: 7,
+                            generation: 1,
+                            ordinal: 2,
+                        }),
+                    },
+                    RelationSource {
+                        memory_id: 9u128.to_be_bytes(),
+                        assertion_id: None,
+                    },
+                ],
             },
+        }
+    }
+
+    fn sample_view(symmetric: bool) -> RelationView {
+        RelationView {
+            identity: identity(symmetric, None),
             chain_root: [0u8; 16],
             polarity: Polarity::Negative,
             modality: Modality::Scheduled,
@@ -417,7 +445,6 @@ mod relation_tests {
             from_entity: [0x02u8; 16],
             to_entity: [0x03u8; 16],
             properties_blob: Vec::new(),
-            evidence: EvidenceRefWire::Inline(Vec::new()),
             extractor_id: 0,
             extracted_at_unix_nanos: 0,
             confidence: 0.9,
@@ -428,59 +455,73 @@ mod relation_tests {
             supersedes: [0u8; 16],
             tombstoned: false,
             tombstoned_at_unix_nanos: 0,
-            flags,
-        })
+        }
     }
 
     #[test]
-    fn detail_reads_symmetric_from_flags_and_uuidifies() {
-        let dto = RelationDetailDto::from(sample_view(RELATION_FLAG_SYMMETRIC));
-        assert!(dto.record.unwrap().is_symmetric);
-        assert!(dto.identity.relation_id.unwrap().contains('-'));
-        assert!(dto.from_entity.contains('-') && dto.to_entity.contains('-'));
+    fn a_relation_row_names_its_direction_rule_and_uuidifies() {
+        let row = serde_json::to_value(RelationDetailDto::from(sample_view(true))).unwrap();
+        assert_eq!(row["symmetric"], true);
+        assert!(row["relation_id"].as_str().unwrap().contains('-'));
+        assert!(row["from_entity"].as_str().unwrap().contains('-'));
+        assert!(row["record"].get("is_symmetric").is_none());
 
-        let dto = RelationDetailDto::from(sample_view(0));
-        assert!(!dto.record.unwrap().is_symmetric);
+        let row = serde_json::to_value(RelationDetailDto::from(sample_view(false))).unwrap();
+        assert_eq!(row["symmetric"], false);
     }
 
-    /// A typed edge and an edge projected from an assertion are one row
-    /// shape: the same keys, with the absent identity and lifecycle as null.
+    /// Every relation row carries the same keys: the identity with its
+    /// evidence, the qualification, the endpoints and the record.
     #[test]
-    fn typed_and_projected_relation_rows_share_one_shape() {
-        use brain_db_sdk::wire::types::{AssertionId, GenericRelationView};
+    fn every_relation_row_has_one_shape() {
+        let row = serde_json::to_value(RelationDetailDto::from(sample_view(false))).unwrap();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "evidence",
+                "from_entity",
+                "modality",
+                "open_label",
+                "polarity",
+                "record",
+                "recurrence",
+                "relation_id",
+                "relation_type",
+                "symmetric",
+                "to_entity",
+            ]
+        );
+        assert!(row["open_label"].is_null());
+        assert!(row["record"]["chain_root"].is_string());
+        assert!(row["record"]["superseded_by"].is_null());
+        for gone in ["assertion_id", "ordinal", "label", "flags"] {
+            assert!(row.get(gone).is_none(), "{gone}");
+        }
+    }
 
-        let keys = |view| {
-            let row = serde_json::to_value(RelationDetailDto::from(view)).unwrap();
-            let keys: Vec<String> = row.as_object().unwrap().keys().cloned().collect();
-            (keys, row)
-        };
-        let (typed_keys, typed) = keys(sample_view(0));
-        let (generic_keys, generic) = keys(RelationView::Generic(GenericRelationView {
-            identity: GenericRelationIdentity {
-                assertion_id: AssertionId {
-                    memory_id: 7,
-                    generation: 1,
-                    ordinal: 2,
-                },
-                ordinal: 0,
-                slot: GenericRelationSlot::Participant,
-                role: None,
-                base_form: "work alongside".into(),
-                definition: "collaborate with on assigned work".into(),
-                lang: "en".into(),
-            },
-            from_entity: [0x02u8; 16],
-            to_entity: [0x03u8; 16],
-            polarity: Polarity::Positive,
-            modality: Modality::Actual,
-            recurrence: Recurrence::Recurring,
-        }));
-        assert_eq!(typed_keys, generic_keys);
-        assert!(typed["ordinal"].is_null() && typed["assertion_id"].is_null());
-        assert!(typed["record"]["chain_root"].is_string());
-        assert!(typed["record"]["superseded_by"].is_null());
-        assert!(generic["relation_id"].is_null() && generic["record"].is_null());
-        assert_eq!(generic["ordinal"], 0);
+    /// Evidence counts every memory behind the relation and lists each source
+    /// memory as a decimal id with the assertion that projected it, null when
+    /// the relation was written directly.
+    #[test]
+    fn evidence_lists_each_source_memory_with_its_assertion() {
+        let row = serde_json::to_value(RelationDetailDto::from(sample_view(false))).unwrap();
+        assert_eq!(
+            row["evidence"],
+            serde_json::json!({
+                "count": 3,
+                "sources": [
+                    {"memory_id": "7", "assertion_id": {"memory_id": "7", "generation": "1", "ordinal": 2}},
+                    {"memory_id": "9", "assertion_id": null},
+                ],
+            })
+        );
     }
 
     #[test]
@@ -595,7 +636,7 @@ mod relation_tests {
 
     #[test]
     fn list_frames_split_into_views_and_the_tail_cursor() {
-        let view = sample_view(0);
+        let view = sample_view(false);
         let page = ListRelationsResponseDto::from(vec![
             RelationListFromResponseFrame {
                 items: vec![view.clone()],
@@ -635,71 +676,45 @@ mod relation_tests {
     }
 
     /// "Ana is the lead at Vega": the projected edge to Vega names the
-    /// qualifier role it fills, on both the typed `related_to` edge and the
-    /// generic edge; an authored edge carries no role.
+    /// qualifier role it fills and the canonical predicate it states; a
+    /// directly written edge carries neither.
     #[test]
-    fn a_projected_edge_names_the_role_its_target_fills() {
-        use brain_db_sdk::wire::types::{AssertionId, RelationRole};
-
-        let assertion_id = AssertionId {
-            memory_id: 7,
-            generation: 1,
-            ordinal: 2,
-        };
-        let typed = RelationIdentityDto::from(TypedRelationIdentity {
-            relation_id: [0x02u8; 16],
-            relation_type: "brain:related_to".into(),
-            assertion_id: Some(assertion_id),
-            open_label: Some(OpenRelationLabel {
+    fn a_projected_edge_names_its_role_and_predicate() {
+        let projected = RelationIdentityDto::from(identity(
+            false,
+            Some(OpenRelationLabel {
                 text: "is the lead at".into(),
                 definition: "holds a leading position in an organization".into(),
                 role: Some(RelationRole {
                     slot: GenericRelationSlot::Qualifier,
                     name: Some("organization".into()),
                 }),
+                predicate: Some(42),
             }),
-        });
-        let typed = serde_json::to_value(typed).unwrap();
+        ));
+        let projected = serde_json::to_value(projected).unwrap();
         assert_eq!(
-            typed["label"]["typed"]["open_label"]["role"],
-            serde_json::json!({"slot": "qualifier", "name": "organization"})
+            projected["open_label"],
+            serde_json::json!({
+                "text": "is the lead at",
+                "definition": "holds a leading position in an organization",
+                "role": {"slot": "qualifier", "name": "organization"},
+                "predicate_id": 42,
+            })
         );
 
-        let generic = |slot, role: Option<&str>| {
-            serde_json::to_value(RelationIdentityDto::from(GenericRelationIdentity {
-                assertion_id,
-                ordinal: 0,
-                slot,
-                role: role.map(Into::into),
-                base_form: "move".into(),
-                definition: "change residence".into(),
-                lang: "en".into(),
-            }))
-            .unwrap()
-        };
-        let qualifier = generic(GenericRelationSlot::Qualifier, Some("organization"));
-        assert_eq!(qualifier["label"]["generic"]["slot"], "qualifier");
-        assert_eq!(qualifier["label"]["generic"]["role"], "organization");
-        let origin = generic(GenericRelationSlot::Origin, None);
-        assert_eq!(origin["label"]["generic"]["slot"], "origin");
-        assert!(origin["label"]["generic"].get("role").is_none());
-
-        let authored = RelationIdentityDto::from(TypedRelationIdentity {
-            relation_id: [0x03u8; 16],
-            relation_type: "brain:related_to".into(),
-            assertion_id: None,
-            open_label: Some(OpenRelationLabel {
+        let authored = RelationIdentityDto::from(identity(
+            false,
+            Some(OpenRelationLabel {
                 text: "worked alongside".into(),
                 definition: "collaborated with on assigned work".into(),
                 role: None,
+                predicate: None,
             }),
-        });
+        ));
         let authored = serde_json::to_value(authored).unwrap();
-        assert!(
-            authored["label"]["typed"]["open_label"]
-                .get("role")
-                .is_none()
-        );
+        assert!(authored["open_label"]["role"].is_null());
+        assert!(authored["open_label"]["predicate_id"].is_null());
     }
 }
 
@@ -909,7 +924,6 @@ impl From<RelationTombstoneResponse> for TombstoneRelationResponseDto {
 #[cfg(test)]
 mod relation_authoring_tests {
     use super::*;
-    use brain_db_sdk::wire::types::TypedRelationView;
 
     #[test]
     fn create_maps_a_canonical_decimal_session_id() {
@@ -1027,12 +1041,16 @@ mod relation_authoring_tests {
 
     #[test]
     fn the_read_exposes_the_properties_a_supersede_replaces() {
-        let view = RelationView::Typed(TypedRelationView {
-            identity: TypedRelationIdentity {
+        let view = RelationView {
+            identity: RelationIdentity {
                 relation_id: [1u8; 16],
                 relation_type: "test:assigned_to".into(),
-                assertion_id: None,
                 open_label: None,
+                symmetric: false,
+                evidence: RelationEvidence {
+                    count: 0,
+                    sources: Vec::new(),
+                },
             },
             chain_root: [9u8; 16],
             polarity: Polarity::Positive,
@@ -1041,7 +1059,6 @@ mod relation_authoring_tests {
             from_entity: [2u8; 16],
             to_entity: [3u8; 16],
             properties_blob: vec![0xbe, 0xef],
-            evidence: EvidenceRefWire::Inline(vec![]),
             extractor_id: 4,
             extracted_at_unix_nanos: 5,
             confidence: 1.0,
@@ -1052,9 +1069,8 @@ mod relation_authoring_tests {
             supersedes: [7u8; 16],
             tombstoned: false,
             tombstoned_at_unix_nanos: 0,
-            flags: 0,
-        });
-        let dto = RelationDetailDto::from(view).record.unwrap();
+        };
+        let dto = RelationDetailDto::from(view).record;
         // Without this, revising an edge's validity would silently drop its
         // properties, since a supersede replaces the whole edge.
         assert_eq!(dto.properties.as_deref(), Some("beef"));

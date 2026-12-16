@@ -97,7 +97,10 @@ pub enum ResolutionTierDto {
     None,
     /// The canonical name or an alias matched exactly.
     Exact,
-    /// A trigram fuzzy match on the name.
+    /// The name is a short form of exactly one entity's name or alias (its
+    /// words a strict subset: `Acme` for `Acme Corp`, confidence 0.9), else
+    /// a trigram fuzzy match on the name. A short form of several entities is
+    /// `ambiguous`.
     Fuzzy,
     /// The nearest entity embedding.
     Embedding,
@@ -639,8 +642,8 @@ impl TraverseResponseDto {
 mod entity_tests {
     use super::*;
     use brain_db_sdk::wire::types::{
-        EntityListItem, RelationIdentity, TraversalPathWire, TraversalStepWire,
-        TypedRelationIdentity,
+        EntityListItem, RelationEvidence, RelationIdentity, RelationSource, TraversalPathWire,
+        TraversalStepWire,
     };
 
     #[test]
@@ -970,12 +973,19 @@ mod entity_tests {
     #[test]
     fn traverse_response_folds_frames_and_uuidifies() {
         let step = TraversalStepWire {
-            identity: RelationIdentity::Typed(TypedRelationIdentity {
+            identity: RelationIdentity {
                 relation_id: [0x01u8; 16],
                 relation_type: "tenant:works_at".into(),
-                assertion_id: None,
                 open_label: None,
-            }),
+                symmetric: false,
+                evidence: RelationEvidence {
+                    count: 1,
+                    sources: vec![RelationSource {
+                        memory_id: 4u128.to_be_bytes(),
+                        assertion_id: None,
+                    }],
+                },
+            },
             from: [0x02u8; 16],
             to: [0x03u8; 16],
             direction: StepDirectionWire::Reverse,
@@ -1014,6 +1024,11 @@ mod entity_tests {
         assert!(dto.paths[0].steps[0].from.contains('-'));
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["paths"][0]["steps"][0]["direction"], "reverse");
+        assert_eq!(json["paths"][0]["steps"][0]["symmetric"], false);
+        assert_eq!(
+            json["paths"][0]["steps"][0]["evidence"]["sources"][0]["memory_id"],
+            "4"
+        );
         assert_eq!(json["nodes"][0]["name"], "Ward Lead");
         assert_eq!(json["nodes"][0]["kind"], "person");
         assert!(json["nodes"][1]["kind"].is_null());

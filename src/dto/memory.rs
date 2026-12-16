@@ -2049,18 +2049,23 @@ impl MemoryRelatedQuery {
     }
 }
 
+/// One related memory, listed once per group.
 #[derive(Debug, Serialize)]
 pub struct MemoryRelatedItemDto {
     #[serde(flatten)]
     pub memory: MemoryListItemDto,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
+    /// Every entity or relation-pair id (UUID) the memory shares with the
+    /// anchor memory in a shared group; empty in the other groups.
+    pub via: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct MemoryRelatedGroupDto {
     pub group: MemoryRelatedGroupKind,
+    /// Distinct related memories when `count_exact`; otherwise the group's
+    /// evidence pair count, an upper bound on them.
     pub count: u64,
+    pub count_exact: bool,
     pub items: Vec<MemoryRelatedItemDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -2085,12 +2090,13 @@ impl MemoryRelatedPageDto {
                 .map(|group| MemoryRelatedGroupDto {
                     group: group.group,
                     count: group.count,
+                    count_exact: group.count_exact,
                     items: group
                         .items
                         .into_iter()
                         .map(|item| MemoryRelatedItemDto {
                             memory: MemoryListItemDto::new(item.memory, space_id.to_owned()),
-                            via: item.via.as_ref().map(uuid_string),
+                            via: item.via.iter().map(uuid_string).collect(),
                         })
                         .collect(),
                     next_cursor: (!group.next_cursor.is_empty())

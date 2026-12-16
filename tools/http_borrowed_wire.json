@@ -348,32 +348,6 @@
         }
       ]
     },
-    "OpenRelationLabel": {
-      "fields": [
-        {
-          "name": "text",
-          "serde": {},
-          "shape": "string"
-        },
-        {
-          "name": "definition",
-          "serde": {},
-          "shape": "string"
-        },
-        {
-          "name": "role",
-          "serde": {
-            "default": true,
-            "skip_serializing_if": "Option::is_none"
-          },
-          "shape": "opt(RelationRole)"
-        }
-      ],
-      "serde": {
-        "deny_unknown_fields": true
-      },
-      "source": "relation"
-    },
     "QuantitySpans": {
       "fields": [
         {
@@ -583,6 +557,9 @@
         },
         {
           "name": "TimeYearFromReference"
+        },
+        {
+          "name": "UngroundedValue"
         }
       ]
     },
@@ -1533,24 +1510,24 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "1f4e441ce9588ac8ee462be46ef7988b1c09f0a5",
-    "sha256": "a5df4984347d684c3c3ace0bb330b5e4309ee70b1e9a11eeffeb354ef95ade64"
+    "revision": "599e24b494131d565da653a130bb978dbd922b02",
+    "sha256": "6bb3d1e65ed17b28356fe552bfb8bb3b4b2675ea49ca005f3f9a185ee78c98a9"
   },
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
-      "sha256": "d3d72bcb6532630347216ed41efb7c6a35dbadb2665b51bde7358d8596e15761"
+      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
+      "sha256": "21073dc822f5427eed5996e8403eb7f9795a8fed517bad4577a0b6e67afb9ad3"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
-      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
+      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
       "sha256": "e76f65bb68ea83fa7fdf8b8ecee0e12ca2abe6680c1523ffe1a4934e5d875980"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
-      "sha256": "29412ee995ebf01bff6bd7e09c5b57f9f6d4f4048a8650e231ead297b85ea5ad"
+      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
+      "sha256": "e252f6bba429499214af9c6d8b89aa80940f50bdc5a6c4d2883856645c19ceb7"
     }
   }
 }

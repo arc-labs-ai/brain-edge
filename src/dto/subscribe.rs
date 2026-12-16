@@ -411,7 +411,7 @@ impl From<u8> for EdgeOriginDto {
 }
 
 /// The name of an edge event's kind: a memory↔memory link name
-/// (`caused` … `part_of`), `mentions`, or `relation` for a typed relation,
+/// (`caused` … `supersedes`), `mentions`, or `relation` for a typed relation,
 /// whose type is `relation_type_id`.
 fn edge_event_kind(tag: u8, byte: u8) -> &'static str {
     match tag {
@@ -424,6 +424,7 @@ fn edge_event_kind(tag: u8, byte: u8) -> &'static str {
             5 => edge_kind_str(EdgeKindWire::Supports),
             6 => edge_kind_str(EdgeKindWire::References),
             7 => edge_kind_str(EdgeKindWire::PartOf),
+            8 => edge_kind_str(EdgeKindWire::Supersedes),
             _ => "unknown",
         },
         1 => "mentions",
@@ -442,8 +443,8 @@ pub struct EdgeEventDto {
     /// A memory id (decimal) or an entity id (UUID), per `to_kind`.
     pub to_id: String,
     /// `caused` | `followed_by` | `derived_from` | `similar_to` |
-    /// `contradicts` | `supports` | `references` | `part_of` | `mentions` |
-    /// `relation` | `unknown`.
+    /// `contradicts` | `supports` | `references` | `part_of` | `supersedes` |
+    /// `mentions` | `relation` | `unknown`.
     pub kind: &'static str,
     pub relation_type_id: Option<u32>,
     pub weight: f32,
@@ -1054,6 +1055,7 @@ mod subscribe_tests {
         assert!(edge.get("edge_kind_tag").is_none() && edge.get("edge_kind_byte").is_none());
 
         assert_eq!(edge_event_kind(0, 1), "followed_by");
+        assert_eq!(edge_event_kind(0, 8), "supersedes");
         assert_eq!(edge_event_kind(2, 9), "relation");
         assert_eq!(edge_event_kind(0, 99), "unknown");
         assert_eq!(edge_event_kind(7, 0), "unknown");

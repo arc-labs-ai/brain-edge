@@ -35,11 +35,10 @@ use brain_db_sdk::wire::types::{
     EdgeKindWire, EncodeRequest, EncodeResponse, EncodeStageArtifact, EntityCreateRequest,
     EntityCreateResponse, EntityGetResponse, EntityListItem, EntityListResponseFrame,
     EntityResolveResponse, EntityView, ErrorCategoryWire, ErrorCodeWire, ErrorDetails,
-    ErrorResponse, EvidenceRefWire, ForgetMode, ForgetRequest, ForgetResponse,
-    GenericRelationIdentity, GenericRelationSlot, GenericRelationView, GetCapabilitiesResponse,
-    GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode, GraphNodeKindWire,
-    HelloPayload, InferenceKind, InferenceStep, Known, LinkResponse, MatchedQuestion,
-    MatchedQuestionSourceWire, MatchedStatement, MemoryEdgeWire, MemoryGetRequest,
+    ErrorResponse, EvidenceRefWire, ForgetMode, ForgetRequest, ForgetResponse, GenericRelationSlot,
+    GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
+    GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, Known, LinkResponse,
+    MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, MemoryEdgeWire, MemoryGetRequest,
     MemoryGetResponse, MemoryHistoryEntry, MemoryHistoryKind, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire,
     MemoryLifecycleReason, MemoryLifecycleWire, MemoryListDirWire, MemoryListItem,
@@ -52,19 +51,19 @@ use brain_db_sdk::wire::types::{
     MemorySupersedeResponse, Modality, OpenRelationLabel, PingRequest, PlanResponseFrame,
     PlanStatus, PlanStep, Polarity, PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest,
     RecallResponseFrame, Recurrence, ReextractOutcome, ReextractRequest, ReextractResponse,
-    RelationCreateRequest, RelationGetResponse, RelationIdentity, RelationListFromResponseFrame,
-    RelationListToResponseFrame, RelationSupersedeRequest, RelationTraverseResponseFrame,
-    RelationView, ResolutionOutcomeWire, RestoreOutcome, RestoreRequest, RestoreResponse,
-    RetrieverNameWire, SchemaGetResponse, SchemaRederivationState, SchemaRederivationStatus,
-    SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
-    SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, SchemaValidationErrorWire,
-    ServerFeatures, SessionCreateResponse, SessionDeleteResponse, SessionGetRequest,
-    SessionListResponse, SessionView, SourceContext, SpaceCreateResponse, SpaceDeleteResponse,
-    SpaceListResponse, SpacePermissions, SpaceView, StatementCreateRequest,
-    StatementCreateResponse, StatementGetResponse, StatementKindWire, StatementListResponseFrame,
-    StatementObjectWire, StatementValueWire, StatementView, TimePoint, TimePrecision,
-    TransitionKind, TraversalPathWire, TraversalStepWire, TypedRelationIdentity, TypedRelationView,
-    UnlinkResponse, WelcomePayload, Zone,
+    RelationCreateRequest, RelationEvidence, RelationGetResponse, RelationIdentity,
+    RelationListFromResponseFrame, RelationListToResponseFrame, RelationRole, RelationSource,
+    RelationSupersedeRequest, RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire,
+    RestoreOutcome, RestoreRequest, RestoreResponse, RetrieverNameWire, SchemaGetResponse,
+    SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest, SchemaReplaceResponse,
+    SchemaScope, SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest,
+    SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures, SessionCreateResponse,
+    SessionDeleteResponse, SessionGetRequest, SessionListResponse, SessionView, SourceContext,
+    SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
+    StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
+    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView, TimePoint,
+    TimePrecision, TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse,
+    WelcomePayload, Zone,
 };
 use brain_db_sdk::wire::types::{
     ClientRequestId, Count, ExtractionMode, LifecycleFailureCause, LifecycleStage,
@@ -235,55 +234,93 @@ fn sample_entity_view() -> EntityView {
     }
 }
 
-fn declared_relation_identity() -> TypedRelationIdentity {
-    TypedRelationIdentity {
+fn declared_relation_identity() -> RelationIdentity {
+    RelationIdentity {
         relation_id: seeded_wire_id(0x10),
         relation_type: "tenant:knows".into(),
-        assertion_id: None,
         open_label: None,
+        symmetric: false,
+        evidence: RelationEvidence {
+            count: 1,
+            sources: vec![RelationSource {
+                memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                assertion_id: None,
+            }],
+        },
     }
 }
 
-fn open_relation_identity() -> TypedRelationIdentity {
-    TypedRelationIdentity {
+fn open_relation_identity() -> RelationIdentity {
+    RelationIdentity {
         relation_id: seeded_wire_id(0x2f),
         relation_type: "brain:related_to".into(),
-        assertion_id: None,
         open_label: Some(OpenRelationLabel {
             text: "worked alongside".into(),
             definition: "collaborated with on assigned work".into(),
             role: None,
+            predicate: None,
         }),
-    }
-}
-
-fn generic_relation_identity() -> GenericRelationIdentity {
-    GenericRelationIdentity {
-        assertion_id: AssertionId {
-            memory_id: INSPECT_MEMORY_ID,
-            generation: DERIVATION_GENERATION,
-            ordinal: 1,
+        symmetric: false,
+        evidence: RelationEvidence {
+            count: 1,
+            sources: vec![RelationSource {
+                memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                assertion_id: None,
+            }],
         },
-        ordinal: 0,
-        slot: GenericRelationSlot::Participant,
-        role: None,
-        base_form: "work alongside".into(),
-        definition: "collaborate with on assigned work".into(),
-        lang: "en".into(),
     }
 }
 
-fn sample_relation_view() -> RelationView {
-    RelationView::Typed(TypedRelationView {
-        identity: declared_relation_identity(),
-        chain_root: seeded_wire_id(0x10),
+/// "Leah works there with Tom": a co-participant relation projected from an
+/// assertion, symmetric, evidenced by two memories.
+fn projected_relation_identity() -> RelationIdentity {
+    RelationIdentity {
+        relation_id: seeded_wire_id(0x2e),
+        relation_type: "brain:related_to".into(),
+        open_label: Some(OpenRelationLabel {
+            text: "works there with".into(),
+            definition: "collaborate with on assigned work".into(),
+            role: Some(RelationRole {
+                slot: GenericRelationSlot::Participant,
+                name: None,
+            }),
+            predicate: Some(17),
+        }),
+        symmetric: true,
+        evidence: RelationEvidence {
+            count: 2,
+            sources: vec![
+                RelationSource {
+                    memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                    assertion_id: Some(AssertionId {
+                        memory_id: INSPECT_MEMORY_ID,
+                        generation: DERIVATION_GENERATION,
+                        ordinal: 1,
+                    }),
+                },
+                RelationSource {
+                    memory_id: (9u128 << 16).to_be_bytes(),
+                    assertion_id: Some(AssertionId {
+                        memory_id: 9 << 16,
+                        generation: 1,
+                        ordinal: 0,
+                    }),
+                },
+            ],
+        },
+    }
+}
+
+fn relation_view(identity: RelationIdentity) -> RelationView {
+    RelationView {
+        chain_root: identity.relation_id,
+        identity,
         from_entity: seeded_wire_id(0x11),
         to_entity: seeded_wire_id(0x12),
         polarity: Polarity::Negative,
         modality: Modality::Scheduled,
         recurrence: Recurrence::Single,
         properties_blob: Vec::new(),
-        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 0,
         extracted_at_unix_nanos: 1,
         confidence: 0.9,
@@ -294,8 +331,11 @@ fn sample_relation_view() -> RelationView {
         supersedes: [0; 16],
         tombstoned: false,
         tombstoned_at_unix_nanos: 0,
-        flags: 0,
-    })
+    }
+}
+
+fn sample_relation_view() -> RelationView {
+    relation_view(declared_relation_identity())
 }
 
 fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
@@ -374,7 +414,7 @@ fn sample_statement_view() -> StatementView {
 
 fn sample_traversal_step() -> TraversalStepWire {
     TraversalStepWire {
-        identity: RelationIdentity::Typed(open_relation_identity()),
+        identity: open_relation_identity(),
         from: seeded_wire_id(0x31),
         to: seeded_wire_id(0x32),
         direction: brain_db_sdk::wire::types::StepDirectionWire::Forward,
@@ -1497,14 +1537,7 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
             &RelationListFromResponseFrame {
                 items: vec![
                     sample_relation_view(),
-                    RelationView::Generic(GenericRelationView {
-                        identity: generic_relation_identity(),
-                        from_entity: seeded_wire_id(0x11),
-                        to_entity: seeded_wire_id(0x12),
-                        polarity: Polarity::Positive,
-                        modality: Modality::Actual,
-                        recurrence: Recurrence::Recurring,
-                    }),
+                    relation_view(projected_relation_identity()),
                 ],
                 next_cursor: Vec::new(),
                 cumulative_count: 2,
@@ -1676,16 +1709,18 @@ async fn dispatch_memory_related(sock: &mut TcpStream, frame: &Frame) {
             MemoryRelatedGroup {
                 group: MemoryRelatedGroupKind::SharedEntity,
                 count: 3,
-                items: vec![
-                    item(MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16), Some([0x12; 16])),
-                    item(MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16), Some([0x34; 16])),
-                ],
+                count_exact: false,
+                items: vec![item(
+                    MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16),
+                    vec![[0x12; 16], [0x34; 16]],
+                )],
                 next_cursor: vec![0xca, 0xfe],
             },
             MemoryRelatedGroup {
                 group: MemoryRelatedGroupKind::SameExchange,
                 count: 2,
-                items: vec![item(7 << 16, None)],
+                count_exact: true,
+                items: vec![item(7 << 16, Vec::new())],
                 next_cursor: vec![0x01, 0xff],
             },
         ]
@@ -1693,7 +1728,8 @@ async fn dispatch_memory_related(sock: &mut TcpStream, frame: &Frame) {
         vec![MemoryRelatedGroup {
             group: MemoryRelatedGroupKind::SharedEntity,
             count: 3,
-            items: vec![item(8 << 16, Some([0x12; 16]))],
+            count_exact: false,
+            items: vec![item(8 << 16, vec![[0x12; 16]])],
             next_cursor: vec![],
         }]
     };
@@ -2163,7 +2199,7 @@ async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
                     kind: GraphEdgeKindWire::Relation,
                     label: "tenant:knows".into(),
                     statement: None,
-                    relation: Some(RelationIdentity::Typed(declared_relation_identity())),
+                    relation: Some(declared_relation_identity()),
                     polarity: Some(Polarity::Positive),
                     modality: Some(Modality::Permitted),
                     recurrence: Some(Recurrence::Single),
@@ -2174,7 +2210,7 @@ async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
                     kind: GraphEdgeKindWire::Relation,
                     label: "brain:related_to".into(),
                     statement: None,
-                    relation: Some(RelationIdentity::Typed(open_relation_identity())),
+                    relation: Some(open_relation_identity()),
                     polarity: Some(Polarity::Positive),
                     modality: Some(Modality::Actual),
                     recurrence: Some(Recurrence::Recurring),
@@ -3717,7 +3753,7 @@ async fn schema_replace_surfaces_dropped_count() {
 }
 
 #[tokio::test]
-async fn relation_list_from_preserves_declared_and_assertion_projected_edges() {
+async fn relation_list_rows_carry_identity_direction_rule_and_evidence() {
     let state = mock_state().await;
     let (status, body) = send(
         state,
@@ -3726,36 +3762,51 @@ async fn relation_list_from_preserves_declared_and_assertion_projected_edges() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["count"], 2);
     let rels = body["relations"].as_array().expect("relations array");
+    assert_eq!(rels[0]["relation_type"], "tenant:knows");
+    assert!(rels[0]["open_label"].is_null());
+    assert_eq!(rels[0]["symmetric"], false);
     assert_eq!(
-        rels[0]["label"],
-        json!({"typed": {"relation_type": "tenant:knows"}})
+        rels[0]["evidence"],
+        json!({"count": 1, "sources": [
+            {"memory_id": INSPECT_MEMORY_ID.to_string(), "assertion_id": null}
+        ]})
     );
+    assert_eq!(rels[1]["relation_type"], "brain:related_to");
     assert_eq!(
-        rels[1]["label"],
-        json!({"generic": {
-            "slot": "participant",
-            "base_form": "work alongside",
-            "definition": "collaborate with on assigned work",
-            "lang": "en"
-        }})
-    );
-    assert_eq!(
-        rels[1]["assertion_id"],
+        rels[1]["open_label"],
         json!({
-            "memory_id": INSPECT_MEMORY_ID.to_string(),
-            "generation": DERIVATION_GENERATION.to_string(),
-            "ordinal": 1
+            "text": "works there with",
+            "definition": "collaborate with on assigned work",
+            "role": {"slot": "participant"},
+            "predicate_id": 17
         })
     );
-    assert_eq!(rels[1]["ordinal"], 0);
-    assert_eq!(rels[1]["recurrence"], "recurring");
-    assert!(rels[1]["relation_id"].is_null());
-    assert!(rels[1]["record"].is_null());
-    assert!(rels[0]["ordinal"].is_null());
-    assert!(rels[0]["record"]["chain_root"].is_string());
+    assert_eq!(rels[1]["symmetric"], true);
+    assert_eq!(rels[1]["evidence"]["count"], 2);
+    assert_eq!(
+        rels[1]["evidence"]["sources"][0],
+        json!({
+            "memory_id": INSPECT_MEMORY_ID.to_string(),
+            "assertion_id": {
+                "memory_id": INSPECT_MEMORY_ID.to_string(),
+                "generation": DERIVATION_GENERATION.to_string(),
+                "ordinal": 1
+            }
+        })
+    );
+    assert_eq!(
+        rels[1]["relation_id"],
+        "2e2e2e2e-2e2e-2e2e-2e2e-2e2e2e2e2e2e"
+    );
+    for row in rels {
+        assert!(row["record"]["chain_root"].is_string());
+        for gone in ["label", "assertion_id", "ordinal"] {
+            assert!(row.get(gone).is_none(), "{gone}");
+        }
+    }
     let keys = |row: &serde_json::Value| {
         row.as_object()
             .expect("relation row")
@@ -4104,7 +4155,7 @@ async fn memories_similar_refuses_invalid_score_limit_and_foreign_id() {
 }
 
 #[tokio::test]
-async fn memories_related_projects_exact_counts_and_continuations() {
+async fn memories_related_lists_each_memory_once_with_its_shared_ids_and_count_exactness() {
     let (addr, script) = spawn_scripted_mock(Script::default()).await;
     let state = EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver));
     let path = format!("/v1/memories/{MAX_LIFECYCLE_TEST_MEMORY_ID}/related");
@@ -4118,21 +4169,24 @@ async fn memories_related_projects_exact_counts_and_continuations() {
     let entity = &groups[0];
     assert_eq!(entity["group"], "shared_entity");
     assert_eq!(entity["count"], 3);
+    assert_eq!(entity["count_exact"], false);
     let items = entity["items"].as_array().expect("entity items");
-    assert_eq!(items.len(), 2);
-    for (item, via) in items.iter().zip([
-        "12121212-1212-1212-1212-121212121212",
-        "34343434-3434-3434-3434-343434343434",
-    ]) {
-        assert_eq!(
-            item["memory_id"],
-            (MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16)).to_string()
-        );
-        assert_eq!(item["space_id"], "support-bot");
-        assert_eq!(item["via"], via);
-        assert_eq!(item["session_id"], WIDE_SESSION_DECIMAL);
-        assert_eq!(item["session_ordinal"], 4);
-    }
+    assert_eq!(items.len(), 1, "a related memory is listed once per group");
+    let item = &items[0];
+    assert_eq!(
+        item["memory_id"],
+        (MAX_LIFECYCLE_TEST_MEMORY_ID - (1 << 16)).to_string()
+    );
+    assert_eq!(item["space_id"], "support-bot");
+    assert_eq!(
+        item["via"],
+        json!([
+            "12121212-1212-1212-1212-121212121212",
+            "34343434-3434-3434-3434-343434343434",
+        ])
+    );
+    assert_eq!(item["session_id"], WIDE_SESSION_DECIMAL);
+    assert_eq!(item["session_ordinal"], 4);
     assert_eq!(entity["next_cursor"], "cafe");
     assert_eq!(groups[1]["group"], "same_exchange");
     assert_eq!(groups[1]["count"], 2);
@@ -4141,7 +4195,8 @@ async fn memories_related_projects_exact_counts_and_continuations() {
         groups[1]["items"][0]["memory_id"],
         (7_u128 << 16).to_string()
     );
-    assert!(groups[1]["items"][0].get("via").is_none());
+    assert_eq!(groups[1]["count_exact"], true);
+    assert_eq!(groups[1]["items"][0]["via"], json!([]));
 
     let cursor = entity["next_cursor"].as_str().expect("entity cursor");
     let path = format!("{path}?group=shared_entity&limit=1&cursor={cursor}");
@@ -5234,17 +5289,20 @@ async fn graph_fetch_preserves_declared_and_open_relation_labels_across_frames()
     let edges = body["edges"].as_array().expect("edges array");
     assert_eq!(edges.len(), 2);
     assert_eq!(edges[0]["kind"], "relation");
+    assert_eq!(edges[0]["relation_type"], "tenant:knows");
+    assert!(edges[0]["open_label"].is_null());
+    assert_eq!(edges[0]["evidence"]["count"], 1);
+    assert_eq!(edges[1]["relation_type"], "brain:related_to");
     assert_eq!(
-        edges[0]["label"],
-        json!({"typed": {"relation_type": "tenant:knows"}})
+        edges[1]["open_label"],
+        json!({
+            "text": "worked alongside",
+            "definition": "collaborated with on assigned work",
+            "role": null,
+            "predicate_id": null
+        })
     );
-    assert_eq!(
-        edges[1]["label"],
-        json!({"typed": {
-            "relation_type": "brain:related_to",
-            "open_label": {"text": "worked alongside", "definition": "collaborated with on assigned work"}
-        }})
-    );
+    assert_eq!(edges[1]["symmetric"], false);
     assert_eq!(edges[1]["recurrence"], "recurring");
     assert_eq!(edges[0]["polarity"], "positive");
     assert_eq!(edges[0]["modality"], "permitted");
@@ -5295,12 +5353,20 @@ async fn relation_traversal_keeps_open_wording_and_qualifiers() {
     let paths = body["paths"].as_array().expect("paths array");
     assert_eq!(paths.len(), 1);
     let steps = paths[0]["steps"].as_array().expect("steps array");
+    assert_eq!(steps[0]["relation_type"], "brain:related_to");
     assert_eq!(
-        steps[0]["label"],
-        json!({"typed": {
-            "relation_type": "brain:related_to",
-            "open_label": {"text": "worked alongside", "definition": "collaborated with on assigned work"}
-        }})
+        steps[0]["open_label"],
+        json!({
+            "text": "worked alongside",
+            "definition": "collaborated with on assigned work",
+            "role": null,
+            "predicate_id": null
+        })
+    );
+    assert_eq!(steps[0]["symmetric"], false);
+    assert_eq!(
+        steps[0]["evidence"]["sources"][0]["memory_id"],
+        INSPECT_MEMORY_ID.to_string()
     );
     assert_eq!(steps[0]["recurrence"], "recurring");
     assert_eq!(steps[0]["polarity"], "positive");
@@ -5388,10 +5454,11 @@ async fn relation_get_preserves_declared_identity_and_qualifiers() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["label"],
-        json!({"typed": {"relation_type": "tenant:knows"}})
-    );
+    assert_eq!(body["relation_type"], "tenant:knows");
+    assert!(body["open_label"].is_null());
+    assert_eq!(body["symmetric"], false);
+    assert_eq!(body["evidence"]["count"], 1);
+    assert!(body["record"]["chain_root"].is_string());
     assert_eq!(body["from_entity"], "11111111-1111-1111-1111-111111111111");
     assert_eq!(body["to_entity"], "12121212-1212-1212-1212-121212121212");
     assert_eq!(body["polarity"], "negative");

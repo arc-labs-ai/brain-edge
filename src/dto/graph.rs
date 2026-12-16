@@ -32,6 +32,7 @@ fn parse_edge_kind(s: &str) -> Result<EdgeKindWire, String> {
         "supports" => EdgeKindWire::Supports,
         "references" => EdgeKindWire::References,
         "part_of" => EdgeKindWire::PartOf,
+        "supersedes" => EdgeKindWire::Supersedes,
         other => return Err(format!("unknown edge kind `{other}`")),
     })
 }
@@ -47,6 +48,7 @@ pub(crate) fn edge_kind_str(k: EdgeKindWire) -> &'static str {
         EdgeKindWire::Supports => "supports",
         EdgeKindWire::References => "references",
         EdgeKindWire::PartOf => "part_of",
+        EdgeKindWire::Supersedes => "supersedes",
     }
 }
 
@@ -268,9 +270,10 @@ impl From<GraphNode> for GraphNodeDto {
 }
 
 /// One graph edge. `kind` is `relation` | `fact` | `has_statement` |
-/// `mentions` for the typed-graph projections, or one of the eight
+/// `mentions` for the typed-graph projections, or one of the nine
 /// memory↔memory link names (`caused` | `followed_by` | `derived_from` |
-/// `similar_to` | `contradicts` | `supports` | `references` | `part_of`).
+/// `similar_to` | `contradicts` | `supports` | `references` | `part_of` |
+/// `supersedes`).
 #[derive(Debug, Serialize)]
 pub struct GraphEdgeDto {
     pub from_id: String,
@@ -337,6 +340,7 @@ impl From<GraphEdge> for GraphEdgeDto {
             Edge::Supports => (edge_kind_str(EdgeKindWire::Supports), Memory, Memory),
             Edge::References => (edge_kind_str(EdgeKindWire::References), Memory, Memory),
             Edge::PartOf => (edge_kind_str(EdgeKindWire::PartOf), Memory, Memory),
+            Edge::Supersedes => (edge_kind_str(EdgeKindWire::Supersedes), Memory, Memory),
         };
         Self {
             from_id: node_id_str(&e.from_id, from_kind),
@@ -451,6 +455,27 @@ mod graph_tests {
         assert!(r.include_memories && r.include_memory_edges);
     }
 
+    /// Every memory↔memory kind a link names round-trips through its name,
+    /// `supersedes` included.
+    #[test]
+    fn link_kind_names_round_trip_through_the_wire_kinds() {
+        for kind in [
+            EdgeKindWire::Caused,
+            EdgeKindWire::FollowedBy,
+            EdgeKindWire::DerivedFrom,
+            EdgeKindWire::SimilarTo,
+            EdgeKindWire::Contradicts,
+            EdgeKindWire::Supports,
+            EdgeKindWire::References,
+            EdgeKindWire::PartOf,
+            EdgeKindWire::Supersedes,
+        ] {
+            assert_eq!(parse_edge_kind(edge_kind_str(kind)), Ok(kind));
+        }
+        assert_eq!(edge_kind_str(EdgeKindWire::Supersedes), "supersedes");
+        assert!(parse_edge_kind("superseded_by").is_err());
+    }
+
     #[test]
     fn memory_edge_kinds_name_each_kind_and_read_both_ends_as_memories() {
         let mut a = [0u8; 16];
@@ -466,6 +491,7 @@ mod graph_tests {
             (GraphEdgeKindWire::Supports, "supports"),
             (GraphEdgeKindWire::References, "references"),
             (GraphEdgeKindWire::PartOf, "part_of"),
+            (GraphEdgeKindWire::Supersedes, "supersedes"),
         ];
         for (kind, name) in expected {
             let e = GraphEdgeDto::from(GraphEdge {
@@ -624,7 +650,7 @@ mod graph_tests {
 
     #[test]
     fn relation_edge_both_ends_uuid() {
-        use brain_db_sdk::wire::types::{RelationIdentity, TypedRelationIdentity};
+        use brain_db_sdk::wire::types::{RelationEvidence, RelationIdentity};
 
         let a = [0x01u8; 16];
         let b = [0x02u8; 16];
@@ -634,17 +660,25 @@ mod graph_tests {
             kind: GraphEdgeKindWire::Relation,
             label: "test:assigned_to".into(),
             statement: None,
-            relation: Some(RelationIdentity::Typed(TypedRelationIdentity {
+            relation: Some(RelationIdentity {
                 relation_id: [0x03; 16],
                 relation_type: "test:assigned_to".into(),
-                assertion_id: None,
                 open_label: None,
-            })),
+                symmetric: true,
+                evidence: RelationEvidence {
+                    count: 2,
+                    sources: Vec::new(),
+                },
+            }),
             polarity: Some(Polarity::Positive),
             modality: Some(Modality::Actual),
             recurrence: Some(Recurrence::Single),
         });
         assert_eq!(e.kind, "relation");
         assert!(e.from_id.contains('-') && e.to_id.contains('-'));
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["symmetric"], true);
+        assert_eq!(json["evidence"]["count"], 2);
+        assert!(json["open_label"].is_null());
     }
 }
