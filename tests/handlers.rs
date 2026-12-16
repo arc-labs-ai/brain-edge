@@ -686,8 +686,8 @@ async fn serve_scripted(mut sock: TcpStream, script: Script) {
                 f.stream_id,
                 &brain_db_sdk::wire::types::LlmCredentialVerifyResponse {
                     outcome,
-                    provider: Some("openai".into()),
-                    model: Some("test-model".into()),
+                    provider: "openai".into(),
+                    model: "test-model".into(),
                     detail: Some("upstream fixture detail".into()),
                 },
             )
@@ -738,7 +738,7 @@ async fn answer_credential_put(sock: &mut TcpStream, f: &Frame, sid: u32) {
             base_url: request.base_url,
             fingerprint: "…-key".into(),
             created_at_unix_nanos: 7_999_999_999,
-            replaced: false,
+            replaced: request.api_key.is_none(),
         },
     )
     .await;
@@ -4626,7 +4626,8 @@ fn assert_credential_put_problem(
             .is_some_and(|detail| !detail.is_empty())
     );
     assert!(!body.to_string().contains("fixture-key"));
-    if status != StatusCode::UNPROCESSABLE_ENTITY {
+    if status != StatusCode::UNPROCESSABLE_ENTITY && code != "llm_credential.base_url_key_required"
+    {
         assert!(body.get("errors").is_none());
     }
 }
@@ -4653,7 +4654,7 @@ async fn assert_credential_registered(
     assert_eq!(native.provider, provider);
     assert_eq!(native.model, model);
     assert_eq!(native.base_url, base_url);
-    assert_eq!(native.api_key, "fixture-key");
+    assert_eq!(native.api_key.as_deref(), Some("fixture-key"));
     let mut body = body;
     let receipt = body
         .as_object_mut()
@@ -4735,31 +4736,106 @@ async fn put_credential_base_url_refusals_are_typed_and_precede_native_put() {
 }
 
 #[tokio::test]
-async fn put_credential_url_change_requires_key_reentry() {
-    let (addr, script) = spawn_scripted_mock(stored_credential("https://proxy.example/v1")).await;
-    let state = mock_state_for(addr);
-    let (status, headers, body) = put_credential(
-        state.clone(),
-        r#"{"provider":"openai","base_url":"https://other.example/v1","api_key":null}"#,
+async fn put_credential_without_key_forwards_a_model_only_update() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let (status, _, body) = put_credential(
+        mock_state_for(addr),
+        r#"{"provider":"openai","base_url":"HTTPS://proxy.example:443/v1/","model":"next-model","api_key":null}"#,
     )
     .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], "next-model");
+    assert_eq!(body["base_url"], "https://proxy.example/v1");
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+    let frames = script.frames();
+    let raw = request_body(&frames[0]);
+    assert!(
+        !raw.windows(b"api_key".len()).any(|w| w == b"api_key"),
+        "a model-only update carries no api_key field on the wire"
+    );
+    let native: brain_db_sdk::wire::types::LlmCredentialPutRequest =
+        sent(&script, Opcode::LlmCredentialPutReq);
+    assert_eq!(native.api_key, None);
+    assert_eq!(native.kind, "openai");
+    assert_eq!(native.provider, "openai");
+    assert_eq!(native.base_url, "https://proxy.example/v1");
+    assert_eq!(native.model, "next-model");
+}
+
+#[tokio::test]
+async fn put_credential_without_key_names_the_official_endpoint_when_base_url_is_omitted() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let (status, _, body) = put_credential(
+        mock_state_for(addr),
+        r#"{"provider":"anthropic","model":"next-model"}"#,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let native: brain_db_sdk::wire::types::LlmCredentialPutRequest =
+        sent(&script, Opcode::LlmCredentialPutReq);
+    assert_eq!(native.api_key, None);
+    assert_eq!(native.base_url, "https://api.anthropic.com/v1");
+}
+
+#[tokio::test]
+async fn put_credential_keyless_identity_or_url_change_is_a_409_naming_api_key() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+        code: ErrorCodeWire::LlmCredentialBaseUrlKeyRequired,
+        category: ErrorCategoryWire::Conflict,
+        message:
+            "a new API key is required to register or change the credential provider or Base URL"
+                .into(),
+        details: None,
+        retry_after_ms: None,
+    }))
+    .await;
+    let (status, headers, body) = put_credential(
+        mock_state_for(addr),
+        r#"{"provider":"openai","base_url":"https://other.example/v1"}"#,
+    )
+    .await;
+
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialPutReq.as_u16()]);
+    assert_credential_put_problem(
+        status,
+        &headers,
+        &body,
+        StatusCode::CONFLICT,
+        "llm_credential.base_url_key_required",
+    );
+    assert_eq!(body["engine_code"], "llm_credential_base_url_key_required");
+    assert_eq!(body["errors"][0]["field"], "api_key");
+    assert_eq!(
+        body["errors"][0]["code"],
+        "llm_credential.base_url_key_required"
+    );
+    assert!(headers.get("retry-after").is_none());
+}
+
+#[tokio::test]
+async fn put_credential_empty_key_reaches_brain_as_a_supplied_key() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&invalid_argument(
+        "api_key must not be empty",
+    )))
+    .await;
+    let (status, headers, body) = put_credential(
+        mock_state_for(addr),
+        r#"{"provider":"openai","api_key":""}"#,
+    )
+    .await;
+
     assert_credential_put_problem(
         status,
         &headers,
         &body,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "llm_credential.base_url_key_required",
+        "validation.failed",
     );
-    assert_eq!(body["errors"][0]["field"], "api_key");
-    assert_eq!(script.opcodes(), [Opcode::LlmCredentialGetReq.as_u16()]);
-    let (status, _, body) = put_credential(
-        state,
-        r#"{"provider":"openai","base_url":"HTTPS://proxy.example:443/v1/"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["base_url"], "https://proxy.example/v1");
-    assert_eq!(script.opcodes(), [Opcode::LlmCredentialGetReq.as_u16(); 2]);
+    let native: brain_db_sdk::wire::types::LlmCredentialPutRequest =
+        sent(&script, Opcode::LlmCredentialPutReq);
+    assert_eq!(native.api_key.as_deref(), Some(""));
 }
 
 #[tokio::test]
@@ -4792,8 +4868,12 @@ async fn verify_credential_projects_native_outcomes() {
     for (outcome, expected, valid) in [
         (VerifyOutcome::Ok, "ok", Some(true)),
         (VerifyOutcome::Unauthorized, "unauthorized", Some(false)),
-        (VerifyOutcome::ModelUnavailable, "not_found", Some(false)),
+        (VerifyOutcome::NotFound, "not_found", Some(false)),
         (VerifyOutcome::Unreachable, "unreachable", None),
+        (VerifyOutcome::RefusedByPolicy, "refused_by_policy", None),
+        (VerifyOutcome::TlsError, "tls_error", None),
+        (VerifyOutcome::Timeout, "timeout", None),
+        (VerifyOutcome::RateLimited, "rate_limited", None),
     ] {
         let (addr, _) = spawn_scripted_mock(Script {
             verification: Some(outcome),
@@ -4813,8 +4893,34 @@ async fn verify_credential_projects_native_outcomes() {
             body.get("valid").and_then(serde_json::Value::as_bool),
             valid
         );
+        assert_eq!(body["provider"], "openai");
+        assert_eq!(body.get("reason").is_some(), expected != "ok", "{body}");
         assert!(!body.to_string().contains("upstream fixture detail"));
     }
+}
+
+#[tokio::test]
+async fn verify_without_a_stored_credential_is_the_missing_credential_conflict() {
+    let (addr, script) = spawn_scripted_mock(Script::refusing(&ErrorResponse {
+        code: ErrorCodeWire::LlmCredentialMissing,
+        category: ErrorCategoryWire::Conflict,
+        message: "no LLM provider credential for namespace acme".into(),
+        details: None,
+        retry_after_ms: None,
+    }))
+    .await;
+    let (status, body) = send(
+        mock_state_for(addr),
+        "POST",
+        "/v1/llm-credential/verify",
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "llm_credential.missing");
+    assert_eq!(body["engine_code"], "llm_credential_missing");
+    assert_eq!(script.opcodes(), [Opcode::LlmCredentialVerifyReq.as_u16()]);
 }
 
 #[tokio::test]

@@ -258,7 +258,7 @@ write-only: nothing here returns the key itself.
 | `GET` | `/v1/llm-credential` | — | `{ provider, model, base_url, base_url_allowed, fingerprint, created_at_unix_nanos }` or `404` |
 | `GET` | `/v1/llm-credential/defaults` | — | `{ openai, anthropic }` — resolved deployment model names, available before registering a provider key |
 | `DELETE` | `/v1/llm-credential` | — | `{ deleted }` |
-| `POST` | `/v1/llm-credential/verify` | — | `{ status, provider, valid?, reason? }` — checks the key already stored |
+| `POST` | `/v1/llm-credential/verify` | — | `{ status, provider, valid?, reason? }` — checks the key already stored, or `409 llm_credential.missing` |
 
 With a new key, omit `base_url` or send `null` for the official endpoint
 (`https://api.openai.com/v1` or `https://api.anthropic.com/v1`). Supply the
@@ -271,23 +271,30 @@ startup flag `BRAIN_LLM_ALLOW_LOCAL_BASE_URL=true` enables the development mode.
 The hosted gateway uses the same policy and validates resolved addresses
 before opening a provider connection.
 
-First-time registration or any change of provider or canonical API prefix
-requires an explicit key. Omitting the key uses the installed prefix when
-checking an existing credential. A request matching the current provider,
-prefix and model can confirm the current registration without a key. The
-current native protocol requires a key to write a different model. GET reports
-`base_url_allowed: false` for a stored endpoint that the current URL policy
-refuses. It removes userinfo, query and fragment from the display of legacy URLs.
+A request without `api_key` (omitted or `null`) changes only the model of
+the installed credential. Its provider and canonical API prefix — the supplied
+`base_url`, or the official endpoint when omitted — must equal the installed
+ones; Brain checks and writes in one transaction and keeps the sealed key,
+fingerprint and `created_at_unix_nanos`. First-time registration or any change
+of provider or API prefix requires a key: a keyless request with no installed
+credential or a different provider or prefix returns
+`409 llm_credential.base_url_key_required` with an `api_key` entry in
+`errors[]`. A supplied empty key is refused as invalid input, not treated as
+omitted. GET reports `base_url_allowed: false` for a stored endpoint that the
+current URL policy refuses. It removes userinfo, query and fragment from the
+display of legacy URLs.
 
 URL refusals return RFC 9457 HTTP 422 problems with a
-`llm_credential.base_url_*` code and a matching `errors[]` entry. The field
-is `base_url` for policy refusals and `api_key` for `base_url_key_required`.
-The response includes the request ID. The code list is defined by
+`llm_credential.base_url_*` code and a matching `base_url` entry in
+`errors[]`. The response includes the request ID. The code list is defined by
 [`BaseUrlError`](src/provider/base_url.rs).
 
-Saved verification returns `ok`, `unauthorized`, `not_found` for an
-unavailable model, or `unreachable`. It returns HTTP 404 when the namespace
-has no stored credential. A successful response can include Brain's receipt.
+Saved verification checks the stored credential and returns one of `ok`,
+`unauthorized`, `not_found` (endpoint or model), `unreachable`,
+`refused_by_policy`, `tls_error`, `timeout` or `rate_limited`, with `valid`
+set for `ok` (`true`) and `unauthorized`/`not_found` (`false`). It returns
+`409 llm_credential.missing` when the namespace has no stored credential. A
+successful response can include Brain's receipt.
 
 Omitting `model` or sending `null` selects the configured default for the
 provider. The built-ins are `gpt-6.2-sol` for OpenAI and `claude-haiku-4-5` for
@@ -383,6 +390,7 @@ These status/code pairs are worth knowing before the first write:
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
+| `409` | `llm_credential.base_url_key_required` | A `PUT /v1/llm-credential` without `api_key` found no installed credential, or one with a different provider or API prefix. Supply the key again; a stored key is never sent to a new destination |
 | `403` | `auth.forbidden` | The write named the reserved `brain` namespace. User data needs a namespace of its own; this one is the engine's |
 | `400` | `request.invalid` | The operation is unsupported on an exact space. `engine_code` is `exact_space_unsupported` |
 | `400` | `scope.space_required` | The forwarded memory request has no resolved space. `engine_code` is `space_required` |

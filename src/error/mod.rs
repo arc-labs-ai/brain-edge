@@ -27,7 +27,7 @@ pub struct ApiError {
     field: Option<Box<FieldIssue>>,
 }
 
-/// The one input field a `422` names, rendered as its `errors[]` entry.
+/// The one input field a problem names, rendered as its `errors[]` entry.
 #[derive(Debug)]
 struct FieldIssue {
     field: String,
@@ -226,6 +226,7 @@ pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
         ErrorCodeWire::SubscriptionLsnTooOld => "subscription_lsn_too_old",
         ErrorCodeWire::CardinalityViolation => "cardinality_violation",
         ErrorCodeWire::LlmCredentialMissing => "llm_credential_missing",
+        ErrorCodeWire::LlmCredentialBaseUrlKeyRequired => "llm_credential_base_url_key_required",
         ErrorCodeWire::OutOfSlots => "out_of_slots",
         ErrorCodeWire::OutOfDisk => "out_of_disk",
         ErrorCodeWire::OutOfMemory => "out_of_memory",
@@ -737,13 +738,23 @@ impl ApiError {
         Self::credential_url_problem(error.code(), "base_url", error.detail())
     }
 
-    /// A changed provider or URL requires an explicitly supplied key.
-    pub fn credential_base_url_key_required() -> Self {
-        Self::credential_url_problem(
-            "llm_credential.base_url_key_required",
-            "api_key",
-            "re-enter the provider key to register or change the provider API URL",
-        )
+    /// A `409 llm_credential.base_url_key_required`: a keyless credential
+    /// update found no installed credential, or one with a different provider
+    /// or API prefix. A stored key is never sent to a new destination, so the
+    /// caller must supply the key again.
+    fn credential_base_url_key_required() -> Self {
+        const CODE: &str = "llm_credential.base_url_key_required";
+        const DETAIL: &str =
+            "re-enter the provider key to register a credential or change its provider or API URL";
+        let mut problem = Self::conflict(DETAIL);
+        problem.code = CODE;
+        problem.engine_code = Some("llm_credential_base_url_key_required");
+        problem.field = Some(Box::new(FieldIssue {
+            field: "api_key".to_owned(),
+            code: CODE,
+            message: DETAIL.to_owned(),
+        }));
+        problem
     }
 
     fn credential_url_problem(code: &'static str, field: &str, detail: &'static str) -> Self {
@@ -841,6 +852,10 @@ impl ApiError {
                 engine_code: Some("llm_credential_missing"),
                 field: None,
             },
+            BrainError::Server {
+                code: ErrorCodeWire::LlmCredentialBaseUrlKeyRequired,
+                ..
+            } => Self::credential_base_url_key_required(),
             BrainError::Server {
                 code: ErrorCodeWire::LlmCredentialUnavailable,
                 message,
@@ -1070,17 +1085,13 @@ impl IntoResponse for ApiError {
         self.log_internal(request_id.as_deref());
         let details = self.details.as_deref();
         let (status, code, detail) = self.public_view(credential_put);
-        let errors = (status == StatusCode::UNPROCESSABLE_ENTITY
-            || code == "request.invalid_inspect_cursor")
-            .then_some(self.field.as_deref())
-            .flatten()
-            .map(|issue| {
-                [ProblemFieldError {
-                    field: &issue.field,
-                    code: issue.code,
-                    message: &issue.message,
-                }]
-            });
+        let errors = self.field.as_deref().map(|issue| {
+            [ProblemFieldError {
+                field: &issue.field,
+                code: issue.code,
+                message: &issue.message,
+            }]
+        });
         let problem = Problem {
             kind: type_uri(code),
             title: status.canonical_reason().unwrap_or(code),

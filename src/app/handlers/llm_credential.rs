@@ -29,7 +29,7 @@ use axum::extract::{Json, State};
 use axum::http::HeaderMap;
 use brain_db_sdk::wire::types::{
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
-    LlmCredentialVerifyRequest, VerifyOutcome,
+    LlmCredentialVerifyRequest,
 };
 
 use crate::app::extract::{ApiJson, BodylessRoute, NoBody};
@@ -41,12 +41,20 @@ use crate::dto::llm_credential::{
 use crate::error::ApiError;
 use crate::state::EdgeState;
 
-/// `PUT /v1/llm-credential` — register (or replace) this tenant's provider key.
+/// `PUT /v1/llm-credential` — register or replace this tenant's provider key,
+/// or change only the model of the installed credential.
+///
+/// A request without `api_key` is a model-only update: Brain keeps the sealed
+/// key, fingerprint and creation time, and refuses the update unless the
+/// provider and canonical API prefix equal the installed ones. An omitted
+/// `base_url` names the provider's official endpoint in both forms.
 ///
 /// # Errors
-/// `400` on a malformed body, `422` on invalid input, `502 llm_credential.store_failed` when Brain
-/// reports an internal store failure, and whatever else Brain answers for the
-/// registration itself.
+/// `400` on a malformed body, `422` on invalid input, `409
+/// llm_credential.base_url_key_required` when a keyless request would register
+/// a credential or change its provider or API prefix, `502
+/// llm_credential.store_failed` when Brain reports an internal store failure,
+/// and whatever else Brain answers for the registration itself.
 pub async fn put(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -57,12 +65,8 @@ pub async fn put(
     let upstream = body
         .validate()
         .map_err(ApiError::credential_provider_invalid)?;
-    let policy = state.provider_base_url_policy();
-    if body.supplied_key().is_none() {
-        return retain_credential(&state, &headers, &ident, upstream, body).await;
-    }
     let base_url = body
-        .registration_base_url(upstream, policy)
+        .registration_base_url(upstream, state.provider_base_url_policy())
         .map_err(ApiError::credential_base_url)?;
     let provider = upstream.provider();
     let model = body.model.unwrap_or_else(|| {
@@ -70,6 +74,7 @@ pub async fn put(
             .default_model(state.provider_default_models())
             .to_owned()
     });
+    let key_supplied = body.api_key.is_some();
     let mut req = LlmCredentialPutRequest {
         // `kind` is the wire dialect and `provider` is the tenant's own label
         // for the credential. The HTTP provider names both.
@@ -77,7 +82,7 @@ pub async fn put(
         provider: provider.to_string(),
         base_url: base_url.into_string(),
         model,
-        api_key: body.api_key.unwrap_or_default(),
+        api_key: body.api_key,
 
         act_as: None,
     };
@@ -95,59 +100,10 @@ pub async fn put(
         provider = %resp.provider,
         model = %resp.model,
         replaced = resp.replaced,
-        "BYOK provider key registered",
+        key_supplied,
+        "BYOK provider credential stored",
     );
     Ok(metadata.json(PutLlmCredentialDto::from(resp)))
-}
-
-async fn retain_credential(
-    state: &EdgeState,
-    headers: &HeaderMap,
-    ident: &crate::port::ResolvedCredential,
-    upstream: crate::provider::Upstream,
-    body: PutLlmCredentialRequest,
-) -> Result<ReceiptJson<PutLlmCredentialDto>, ApiError> {
-    let policy = state.provider_base_url_policy();
-    let requested = body
-        .base_url
-        .as_deref()
-        .map(|url| policy.parse(url))
-        .transpose()
-        .map_err(ApiError::credential_base_url)?;
-    let mut req = LlmCredentialGetRequest { act_as: None };
-    ident.scope(&mut req);
-    let client = state.client_for(&ident.credential).await?;
-    let options = call_options(headers, ident, client.connection())?;
-    let (resp, metadata) = split_answer(client.get_llm_credential(&req, &options).await)?;
-    let stored = resp
-        .credential
-        .ok_or_else(ApiError::credential_base_url_key_required)?;
-    if upstream.provider() != stored.provider {
-        return Err(ApiError::credential_base_url_key_required());
-    }
-    let stored_url = policy.parse(&stored.base_url);
-    if let Some(requested) = requested {
-        if stored_url.as_ref() != Ok(&requested) {
-            return Err(ApiError::credential_base_url_key_required());
-        }
-    }
-    let base_url = stored_url.map_err(ApiError::credential_base_url)?;
-    if body
-        .model
-        .as_deref()
-        .is_some_and(|model| model.trim() != stored.model)
-    {
-        return Err(ApiError::conflict(
-            "re-enter the provider key to update the model",
-        ));
-    }
-    Ok(metadata.json(PutLlmCredentialDto {
-        provider: stored.provider,
-        model: stored.model,
-        base_url: base_url.into_string(),
-        fingerprint: stored.fingerprint,
-        created_at_unix_nanos: stored.created_at_unix_nanos,
-    }))
 }
 
 /// `GET /v1/llm-credential` — what is installed for this tenant.
@@ -243,7 +199,7 @@ pub async fn delete(
 /// derivation still fails.
 ///
 /// # Errors
-/// `404` when nothing is registered.
+/// `409 llm_credential.missing` when nothing is registered.
 pub async fn verify(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -257,11 +213,6 @@ pub async fn verify(
     let out = client.verify_llm_credential(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
 
-    if matches!(resp.outcome, VerifyOutcome::NoCredential) {
-        return Err(metadata.refusal(ApiError::not_found(
-            "no LLM provider key is registered for this namespace",
-        )));
-    }
     Ok(metadata.json(LlmCredentialCheckDto::from_verify(
         resp.outcome,
         resp.provider,

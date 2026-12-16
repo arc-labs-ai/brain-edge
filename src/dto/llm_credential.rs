@@ -38,9 +38,10 @@ pub struct PutLlmCredentialRequest {
     pub provider: String,
     /// Model override. Omission or null selects the configured provider model.
     pub model: Option<String>,
-    /// Provider API prefix. A new key with no URL uses the official endpoint.
+    /// Provider API prefix. Omission or null names the official endpoint.
     pub base_url: Option<String>,
-    /// A replacement provider key. Omit it to retain the installed key.
+    /// A new provider key. Omission or null changes only the model of the
+    /// installed credential, whose provider and API prefix must match.
     pub api_key: Option<String>,
 }
 
@@ -76,7 +77,7 @@ impl PutLlmCredentialRequest {
         crate::provider::Upstream::from_name(&provider).ok_or(UnsupportedProvider)
     }
 
-    /// Resolve the effective endpoint for a newly supplied key.
+    /// Resolve the effective endpoint: the supplied prefix or the official one.
     pub fn registration_base_url(
         &self,
         upstream: Upstream,
@@ -85,7 +86,9 @@ impl PutLlmCredentialRequest {
         policy.parse(self.base_url.as_deref().unwrap_or_else(|| upstream.base()))
     }
 
-    /// Return a supplied key if the field contains one.
+    /// The supplied key when it is non-blank: the key a pre-registration
+    /// provider probe can exercise. A blank key still reaches Brain, which
+    /// refuses it as invalid input.
     pub fn supplied_key(&self) -> Option<&str> {
         self.api_key.as_deref().filter(|key| !key.trim().is_empty())
     }
@@ -344,9 +347,9 @@ impl LlmCredentialCheckDto {
         }
     }
 
-    /// Project the result of Brain's saved-model check.
+    /// Project the result of Brain's check of the stored credential.
     #[must_use]
-    pub fn from_verify(outcome: VerifyOutcome, provider: Option<String>) -> Self {
+    pub fn from_verify(outcome: VerifyOutcome, provider: String) -> Self {
         use LlmCredentialVerifyOutcome as Outcome;
         let (status, reason) = match outcome {
             VerifyOutcome::Ok => (Outcome::Ok, None),
@@ -354,18 +357,28 @@ impl LlmCredentialCheckDto {
                 Outcome::Unauthorized,
                 Some("the provider rejected the stored key"),
             ),
-            VerifyOutcome::ModelUnavailable => {
-                (Outcome::NotFound, Some("the stored model is unavailable"))
-            }
-            VerifyOutcome::Unreachable | VerifyOutcome::NoCredential => (
+            VerifyOutcome::NotFound => (
+                Outcome::NotFound,
+                Some("the provider endpoint or stored model was not found"),
+            ),
+            VerifyOutcome::Unreachable => (
                 Outcome::Unreachable,
                 Some("the stored provider could not be reached"),
             ),
+            VerifyOutcome::RefusedByPolicy => (
+                Outcome::RefusedByPolicy,
+                Some("the stored provider destination is refused by policy"),
+            ),
+            VerifyOutcome::TlsError => (
+                Outcome::TlsError,
+                Some("the provider TLS connection failed"),
+            ),
+            VerifyOutcome::Timeout => (Outcome::Timeout, Some("the provider check timed out")),
+            VerifyOutcome::RateLimited => (
+                Outcome::RateLimited,
+                Some("the provider rate limited the check"),
+            ),
         };
-        Self::new(
-            status,
-            provider.unwrap_or_default(),
-            reason.map(str::to_owned),
-        )
+        Self::new(status, provider, reason.map(str::to_owned))
     }
 }
