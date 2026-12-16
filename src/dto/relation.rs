@@ -34,14 +34,16 @@ const fn default_follow_supersession() -> bool {
 }
 
 /// The label and identity shared by relation reads and graph exports.
+///
+/// Every key is always present. A typed edge carries `relation_id` and a null
+/// `ordinal`; an edge projected from an assertion carries `assertion_id` and
+/// `ordinal` and a null `relation_id`. A typed edge projected from an assertion
+/// also carries its `assertion_id`.
 #[derive(Debug, Serialize)]
 pub struct RelationIdentityDto {
     label: RelationLabelDto,
-    #[serde(skip_serializing_if = "Option::is_none")]
     relation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     assertion_id: Option<AssertionIdDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     ordinal: Option<u32>,
 }
 
@@ -106,6 +108,10 @@ impl From<RelationIdentity> for RelationIdentityDto {
 }
 
 /// A read-side projection shared by relation detail and both list directions.
+///
+/// One shape for every row: the identity, the qualification and endpoints,
+/// and `record` — the stored relation's lifecycle, null for an edge projected
+/// from an assertion, which has no stored row of its own.
 #[derive(Debug, Serialize)]
 pub struct RelationDetailDto {
     #[serde(flatten)]
@@ -120,12 +126,13 @@ pub struct RelationDetailDto {
     pub from_entity: String,
     /// The `to` endpoint entity (UUID).
     pub to_entity: String,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    typed: Option<TypedRelationDetailsDto>,
+    /// The stored relation's lifecycle; null for an assertion projection.
+    record: Option<RelationRecordDto>,
 }
 
+/// The lifecycle of a stored (typed) relation row.
 #[derive(Debug, Serialize)]
-struct TypedRelationDetailsDto {
+struct RelationRecordDto {
     /// Confidence in `[0,1]`.
     pub confidence: f32,
     /// Bi-temporal validity start (unix nanos).
@@ -139,15 +146,12 @@ struct TypedRelationDetailsDto {
     /// Exposed because `POST /v1/relations` takes one and a supersede
     /// replaces it: without a way to read the current value, revising a
     /// relation's validity would silently drop its properties.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<String>,
     /// Version within the supersession chain, 1-based.
     pub version: u32,
     /// The relation that replaced this one (UUID), or `null` if current.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
     /// The relation this one replaced (UUID), or `null` if it is the first.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
     /// The first relation in the chain (UUID) — the stable identity of the
     /// edge across every revision of it.
@@ -172,7 +176,7 @@ impl From<RelationView> for RelationDetailDto {
                 recurrence: v.recurrence,
                 from_entity: uuid_string(&v.from_entity),
                 to_entity: uuid_string(&v.to_entity),
-                typed: Some(TypedRelationDetailsDto {
+                record: Some(RelationRecordDto {
                     confidence: v.confidence,
                     valid_from_unix_nanos: v.valid_from_unix_nanos,
                     valid_to_unix_nanos: v.valid_to_unix_nanos,
@@ -196,7 +200,7 @@ impl From<RelationView> for RelationDetailDto {
                 recurrence: v.recurrence,
                 from_entity: uuid_string(&v.from_entity),
                 to_entity: uuid_string(&v.to_entity),
-                typed: None,
+                record: None,
             },
         }
     }
@@ -407,12 +411,52 @@ mod relation_tests {
     #[test]
     fn detail_reads_symmetric_from_flags_and_uuidifies() {
         let dto = RelationDetailDto::from(sample_view(RELATION_FLAG_SYMMETRIC));
-        assert!(dto.typed.unwrap().is_symmetric);
+        assert!(dto.record.unwrap().is_symmetric);
         assert!(dto.identity.relation_id.unwrap().contains('-'));
         assert!(dto.from_entity.contains('-') && dto.to_entity.contains('-'));
 
         let dto = RelationDetailDto::from(sample_view(0));
-        assert!(!dto.typed.unwrap().is_symmetric);
+        assert!(!dto.record.unwrap().is_symmetric);
+    }
+
+    /// A typed edge and an edge projected from an assertion are one row
+    /// shape: the same keys, with the absent identity and lifecycle as null.
+    #[test]
+    fn typed_and_projected_relation_rows_share_one_shape() {
+        use brain_db_sdk::wire::types::{AssertionId, GenericRelationView};
+
+        let keys = |view| {
+            let row = serde_json::to_value(RelationDetailDto::from(view)).unwrap();
+            let keys: Vec<String> = row.as_object().unwrap().keys().cloned().collect();
+            (keys, row)
+        };
+        let (typed_keys, typed) = keys(sample_view(0));
+        let (generic_keys, generic) = keys(RelationView::Generic(GenericRelationView {
+            identity: GenericRelationIdentity {
+                assertion_id: AssertionId {
+                    memory_id: 7,
+                    generation: 1,
+                    ordinal: 2,
+                },
+                ordinal: 0,
+                slot: GenericRelationSlot::Participant,
+                role: None,
+                base_form: "work alongside".into(),
+                definition: "collaborate with on assigned work".into(),
+                lang: "en".into(),
+            },
+            from_entity: [0x02u8; 16],
+            to_entity: [0x03u8; 16],
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Recurring,
+        }));
+        assert_eq!(typed_keys, generic_keys);
+        assert!(typed["ordinal"].is_null() && typed["assertion_id"].is_null());
+        assert!(typed["record"]["chain_root"].is_string());
+        assert!(typed["record"]["superseded_by"].is_null());
+        assert!(generic["relation_id"].is_null() && generic["record"].is_null());
+        assert_eq!(generic["ordinal"], 0);
     }
 
     #[test]
@@ -954,7 +998,7 @@ mod relation_authoring_tests {
             tombstoned_at_unix_nanos: 0,
             flags: 0,
         });
-        let dto = RelationDetailDto::from(view).typed.unwrap();
+        let dto = RelationDetailDto::from(view).record.unwrap();
         // Without this, revising an edge's validity would silently drop its
         // properties, since a supersede replaces the whole edge.
         assert_eq!(dto.properties.as_deref(), Some("beef"));

@@ -404,7 +404,14 @@ An assertion-projected `related_to` edge adds `role: { slot, name? }`, the part
 its target plays in the assertion; an authored edge has none. Assertion-projected
 generic edges use `label.generic` with `slot`, optional `role`, `base_form`,
 `definition` and `lang`, and identify the projection by `assertion_id` and
-`ordinal`. `slot` is one of `object`, `recipient`, `participant`, `origin`,
+`ordinal`. Every relation row has one shape: `label`, `relation_id`,
+`assertion_id`, `ordinal`, `polarity`, `modality`, `recurrence`,
+`from_entity`, `to_entity` and `record`, with an identity a row lacks as
+`null`. `record` holds a stored relation's lifecycle (`confidence`,
+`valid_from_unix_nanos`, `valid_to_unix_nanos`, `is_symmetric`, `properties`,
+`version`, `superseded_by`, `supersedes`, `chain_root`, `extractor_id`,
+`extracted_at_unix_nanos`, `tombstoned_at_unix_nanos`, `tombstoned`) and is
+`null` for an assertion-projected edge, which has no stored row. `slot` is one of `object`, `recipient`, `participant`, `origin`,
 `destination`, `location` and `qualifier`; a role's name is a qualifier's
 label (always present for `qualifier`) or the bound schema role.
 

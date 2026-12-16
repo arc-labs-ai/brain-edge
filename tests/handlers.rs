@@ -3742,8 +3742,18 @@ async fn relation_list_from_preserves_declared_and_assertion_projected_edges() {
     );
     assert_eq!(rels[1]["ordinal"], 0);
     assert_eq!(rels[1]["recurrence"], "recurring");
-    assert!(rels[1].get("relation_id").is_none());
-    assert!(rels[1].get("chain_root").is_none());
+    assert!(rels[1]["relation_id"].is_null());
+    assert!(rels[1]["record"].is_null());
+    assert!(rels[0]["ordinal"].is_null());
+    assert!(rels[0]["record"]["chain_root"].is_string());
+    let keys = |row: &serde_json::Value| {
+        row.as_object()
+            .expect("relation row")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&rels[0]), keys(&rels[1]), "one row shape");
     assert_eq!(rels[0]["polarity"], "negative");
     assert_eq!(rels[0]["modality"], "scheduled");
     assert_eq!(
