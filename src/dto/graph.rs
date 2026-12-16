@@ -11,11 +11,12 @@
 
 use brain_db_sdk::wire::types::{
     EdgeKindWire, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
-    GraphNode, GraphNodeKindWire, LinkResponse, Modality, Polarity, Recurrence, UnlinkResponse,
-    WireMemoryId,
+    GraphNode, GraphNodeKindWire, GraphStatementRef, LinkResponse, Modality, Polarity, Recurrence,
+    UnlinkResponse, WireMemoryId,
 };
 use serde::{Deserialize, Serialize};
 
+use super::memory::ClaimStateDto;
 use super::relation::RelationIdentityDto;
 use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, uuid_string};
 
@@ -157,10 +158,12 @@ fn node_id_str(id: &[u8; 16], kind: GraphNodeKindWire) -> String {
 
 /// `GET /v1/graph` query parameters. Default layer is the concept map
 /// (entities + Relation/Fact edges); the toggles add value-object statement
-/// nodes and source-memory provenance nodes.
-#[derive(Debug, Deserialize)]
+/// nodes and source-memory provenance nodes. A parameter this route does not
+/// take is refused (`422`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphFetchQuery {
-    /// Page size (statements off the spine), clamped to `1..=500` (default 200).
+    /// Most rows (nodes + edges) on one page, in `1..=500` (default 200).
     #[serde(default)]
     pub limit: Option<u32>,
     /// Opaque keyset cursor (hex) from a previous page's `next_cursor`.
@@ -181,6 +184,16 @@ pub struct GraphFetchQuery {
     /// Include tombstoned statements/relations (default false).
     #[serde(default)]
     pub include_tombstoned: Option<bool>,
+    /// Keep only relations and statements valid at this instant.
+    #[serde(default)]
+    pub as_of_unix_nanos: Option<u64>,
+    /// Keep only relations and statements whose validity overlaps
+    /// `[valid_from, valid_to)`; either bound may be omitted.
+    #[serde(default)]
+    pub valid_from_unix_nanos: Option<u64>,
+    /// End of the validity window (exclusive).
+    #[serde(default)]
+    pub valid_to_unix_nanos: Option<u64>,
 }
 
 impl GraphFetchQuery {
@@ -206,6 +219,11 @@ impl GraphFetchQuery {
             include_memories,
             include_memory_edges,
             include_tombstoned: self.include_tombstoned.unwrap_or(false),
+            validity: super::validity_filter(
+                self.as_of_unix_nanos,
+                self.valid_from_unix_nanos,
+                self.valid_to_unix_nanos,
+            )?,
             act_as: None,
         })
     }
@@ -218,8 +236,17 @@ pub struct GraphNodeDto {
     pub id: String,
     pub kind: &'static str,
     pub label: String,
-    /// Entity type qname (e.g. `brain:Person`); empty for non-entity nodes.
-    pub type_qname: String,
+    /// Declared entity type qname (e.g. `acme:Person`); `null` for an entity
+    /// of open type and for every other node.
+    pub type_qname: Option<String>,
+    /// Open entity kind (`person`, `organization`, `place`, `thing` or a user
+    /// detection label); `null` for an entity without labelled evidence and
+    /// for every other node.
+    pub entity_kind: Option<String>,
+    /// A statement node's claim state (`current`, `contested`, …); omitted on
+    /// every other node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ClaimStateDto>,
 }
 
 impl From<GraphNode> for GraphNodeDto {
@@ -234,6 +261,8 @@ impl From<GraphNode> for GraphNodeDto {
             kind,
             label: n.label,
             type_qname: n.type_qname,
+            entity_kind: n.entity_kind,
+            state: n.state.map(ClaimStateDto::from),
         }
     }
 }
@@ -250,6 +279,10 @@ pub struct GraphEdgeDto {
     /// Relation projection identity or the display label of a non-relation edge.
     #[serde(flatten)]
     identity: GraphEdgeIdentityDto,
+    /// The statement a `fact` or `has_statement` edge projects; omitted on
+    /// every other edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement: Option<GraphStatementDto>,
     /// Relation edges carry polarity, modality and recurrence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polarity: Option<Polarity>,
@@ -257,6 +290,26 @@ pub struct GraphEdgeDto {
     pub modality: Option<Modality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence: Option<Recurrence>,
+}
+
+/// The statement behind a `fact` or `has_statement` edge. The edge's `label`
+/// is the readable predicate; `predicate` is its registry qname.
+#[derive(Debug, Serialize)]
+pub struct GraphStatementDto {
+    /// The statement id (UUID).
+    pub statement_id: String,
+    pub predicate: String,
+    pub state: ClaimStateDto,
+}
+
+impl From<GraphStatementRef> for GraphStatementDto {
+    fn from(s: GraphStatementRef) -> Self {
+        Self {
+            statement_id: uuid_string(&s.statement_id),
+            predicate: s.predicate,
+            state: s.state.into(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -293,6 +346,7 @@ impl From<GraphEdge> for GraphEdgeDto {
                 Some(identity) => GraphEdgeIdentityDto::Relation(identity.into()),
                 None => GraphEdgeIdentityDto::Display { label: e.label },
             },
+            statement: e.statement.map(GraphStatementDto::from),
             polarity: e.polarity,
             modality: e.modality,
             recurrence: e.recurrence,
@@ -300,9 +354,10 @@ impl From<GraphEdge> for GraphEdgeDto {
     }
 }
 
-/// `GET /v1/graph` response: a page of nodes + edges plus the resume cursor.
-/// Nodes/edges may repeat across pages (completeness, not disjointness) —
-/// dedup by id. `next_cursor` is omitted when the export is exhausted.
+/// `GET /v1/graph` response: a page of at most `limit` rows (nodes + edges)
+/// plus the resume cursor. No row appears on two pages; an edge may name a
+/// node from another page, so join by id. `next_cursor` is omitted when the
+/// export is exhausted.
 #[derive(Debug, Serialize)]
 pub struct GraphPageDto {
     pub nodes: Vec<GraphNodeDto>,
@@ -346,6 +401,7 @@ mod graph_tests {
                 include_memories: Some(true),
                 include_memory_edges: None,
                 include_tombstoned: None,
+                ..Default::default()
             }
             .to_request()
             .expect_err("an out-of-range limit must be refused");
@@ -358,6 +414,7 @@ mod graph_tests {
             include_memories: Some(true),
             include_memory_edges: None,
             include_tombstoned: None,
+            ..Default::default()
         };
         let r = q.to_request().unwrap();
         assert_eq!(r.limit, GRAPH_MAX_LIMIT);
@@ -376,6 +433,7 @@ mod graph_tests {
             include_memories: None,
             include_memory_edges: Some(true),
             include_tombstoned: None,
+            ..Default::default()
         };
         let err = alone.to_request().unwrap_err();
         assert!(err.contains("include_memories"), "{err}");
@@ -387,6 +445,7 @@ mod graph_tests {
             include_memories: Some(true),
             include_memory_edges: Some(true),
             include_tombstoned: None,
+            ..Default::default()
         };
         let r = together.to_request().unwrap();
         assert!(r.include_memories && r.include_memory_edges);
@@ -414,6 +473,7 @@ mod graph_tests {
                 to_id: b,
                 kind,
                 label: name.to_string(),
+                statement: None,
                 relation: None,
                 polarity: None,
                 modality: None,
@@ -424,6 +484,85 @@ mod graph_tests {
             assert_eq!(e.from_id, "11");
             assert_eq!(e.to_id, "12");
         }
+    }
+
+    #[test]
+    fn a_fact_edge_carries_its_statement_and_a_statement_node_its_state() {
+        use brain_db_sdk::wire::types::ClaimStateWire;
+
+        let fact = GraphEdgeDto::from(GraphEdge {
+            from_id: [0x01; 16],
+            to_id: [0x02; 16],
+            kind: GraphEdgeKindWire::Fact,
+            label: "works_at".into(),
+            statement: Some(GraphStatementRef {
+                statement_id: [0x05; 16],
+                predicate: "brain:works_at--0a1b2c3d4e5f6071".into(),
+                state: ClaimStateWire::Current,
+            }),
+            relation: None,
+            polarity: None,
+            modality: None,
+            recurrence: None,
+        });
+        let json = serde_json::to_value(&fact).unwrap();
+        assert_eq!(json["label"], "works_at");
+        assert_eq!(
+            json["statement"]["predicate"],
+            "brain:works_at--0a1b2c3d4e5f6071"
+        );
+        assert_eq!(json["statement"]["state"], "current");
+        assert!(
+            json["statement"]["statement_id"]
+                .as_str()
+                .unwrap()
+                .contains('-')
+        );
+
+        let node = GraphNodeDto::from(GraphNode {
+            id: [0x05; 16],
+            kind: GraphNodeKindWire::Statement,
+            label: "dose: 20 mg".into(),
+            type_qname: None,
+            entity_kind: None,
+            state: Some(ClaimStateWire::Contested),
+        });
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(json["state"], "contested");
+        assert!(json["type_qname"].is_null());
+    }
+
+    #[test]
+    fn graph_query_takes_one_validity_filter_and_refuses_unknown_parameters() {
+        use brain_db_sdk::wire::types::ValidityFilterWire;
+
+        let parse = |q: &str| {
+            let uri: axum::http::Uri = format!("/v1/graph?{q}").parse().unwrap();
+            axum::extract::Query::<GraphFetchQuery>::try_from_uri(&uri).map(|q| q.0)
+        };
+        let r = parse("as_of_unix_nanos=150").unwrap().to_request().unwrap();
+        assert_eq!(r.validity, ValidityFilterWire::AsOf { at_unix_nanos: 150 });
+        let r = parse("valid_from_unix_nanos=1&valid_to_unix_nanos=9")
+            .unwrap()
+            .to_request()
+            .unwrap();
+        assert_eq!(
+            r.validity,
+            ValidityFilterWire::Window {
+                from_unix_nanos: Some(1),
+                to_unix_nanos: Some(9)
+            }
+        );
+        assert!(
+            parse("as_of_unix_nanos=1&valid_to_unix_nanos=9")
+                .unwrap()
+                .to_request()
+                .is_err()
+        );
+        assert!(
+            parse("as_of=150").is_err(),
+            "an unknown parameter is refused"
+        );
     }
 
     #[test]
@@ -443,7 +582,9 @@ mod graph_tests {
             id,
             kind: GraphNodeKindWire::Entity,
             label: "Sarah Chen".into(),
-            type_qname: "brain:Person".into(),
+            type_qname: None,
+            entity_kind: Some("person".into()),
+            state: None,
         });
         assert_eq!(ent.kind, "entity");
         assert_eq!(ent.id, "00000000-0000-0000-0000-000000000005");
@@ -452,7 +593,9 @@ mod graph_tests {
             id,
             kind: GraphNodeKindWire::Memory,
             label: "a memory".into(),
-            type_qname: String::new(),
+            type_qname: None,
+            entity_kind: None,
+            state: None,
         });
         assert_eq!(mem.kind, "memory");
         assert_eq!(mem.id, "5"); // 128-bit decimal, not UUID
@@ -468,6 +611,7 @@ mod graph_tests {
             to_id: ent,
             kind: GraphEdgeKindWire::Mentions,
             label: String::new(),
+            statement: None,
             relation: None,
             polarity: None,
             modality: None,
@@ -489,6 +633,7 @@ mod graph_tests {
             to_id: b,
             kind: GraphEdgeKindWire::Relation,
             label: "test:assigned_to".into(),
+            statement: None,
             relation: Some(RelationIdentity::Typed(TypedRelationIdentity {
                 relation_id: [0x03; 16],
                 relation_type: "test:assigned_to".into(),

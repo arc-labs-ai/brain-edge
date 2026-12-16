@@ -11,7 +11,7 @@ use brain_db_sdk::wire::types::{
     EntityTombstoneResponse, EntityTypeListResponseFrame, EntityUnmergeRequest,
     EntityUnmergeResponse, EntityUpdateRequest, EntityView, Modality, Polarity, Recurrence,
     RelationTraverseRequest, RelationTraverseResponseFrame, ResolutionOutcomeWire,
-    TraversalPathWire,
+    StepDirectionWire, TraversalNodeWire, TraversalPathWire,
 };
 use serde::{Deserialize, Serialize};
 
@@ -210,8 +210,10 @@ impl From<EntityCreateResponse> for CreateEntityResponseDto {
 pub struct EntityDetailDto {
     /// The entity id (UUID).
     pub entity_id: String,
-    /// Registered type id (`0` = none/unknown).
-    pub entity_type_id: u32,
+    /// The declared entity type's registry id, as `GET /v1/entity-types`
+    /// lists it; `null` for an entity of open type, whose `kind` says what it
+    /// is.
+    pub entity_type_id: Option<u32>,
     /// The entity's open, coarse kind — `person`, `organization`, `place`,
     /// `thing` or a user detection label — taken from the labelled evidence
     /// that created it. Not a declared type; `null` when no labelled
@@ -275,7 +277,7 @@ impl From<EntityView> for EntityDetailDto {
     fn from(v: EntityView) -> Self {
         Self {
             entity_id: uuid_string(&v.entity_id),
-            entity_type_id: v.entity_type_id,
+            entity_type_id: (v.entity_type_id != 0).then_some(v.entity_type_id),
             kind: v.kind,
             canonical_name: v.canonical_name,
             aliases: v.aliases,
@@ -320,12 +322,19 @@ pub fn get_request_from_id(id: &str) -> Result<EntityGetRequest, String> {
 ///
 /// The listing is keyset-paged in ascending `(entity_type_id, entity_id)`
 /// order. The cursor is bound to the caller's space: one minted for another
-/// space is refused. Repeat the filters unchanged on every page.
+/// space is refused. Repeat the filters unchanged on every page. A parameter
+/// this route does not take is refused (`422`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListEntitiesQuery {
     /// Entity type to list; `0`/omitted lists every type of the space.
     #[serde(default)]
     pub type_id: u32,
+    /// Open kind to list (`person`, `organization`, `place`, `thing` or a
+    /// user detection label); omitted lists every kind. An entity with no
+    /// kind is listed only without this filter.
+    #[serde(default)]
+    pub kind: String,
     /// Empty/omitted = no name-prefix filter.
     #[serde(default)]
     pub prefix: String,
@@ -356,6 +365,7 @@ impl ListEntitiesQuery {
         Ok(EntityListRequest {
             entity_type_id: self.type_id,
             name_prefix: self.prefix.clone(),
+            kind: self.kind.clone(),
             mention_count_min: self.mention_count_min,
             include_tombstoned: self.include_tombstoned,
             include_merged: self.include_merged,
@@ -409,8 +419,10 @@ impl ListEntitiesResponseDto {
 
 /// `POST /v1/entities/{id}/traverse` body. The anchor entity comes from the
 /// path id; the body carries the walk parameters. All optional with sane
-/// defaults (outgoing, depth 3, 100 nodes).
+/// defaults (outgoing, depth 3, 100 nodes). A field this route does not take
+/// is refused (`422`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraverseBody {
     /// `outgoing` (default), `incoming`, or `both`.
     #[serde(default)]
@@ -418,12 +430,26 @@ pub struct TraverseBody {
     /// Relation types to follow (empty = every type).
     #[serde(default)]
     pub relation_types: Vec<String>,
-    /// Max hop depth; omitted → 3, clamped to `1..=5`.
+    /// Open labels to follow (empty = every label); an edge passes when its
+    /// open label has the wording of one of them, case and punctuation aside.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Max hop depth; omitted → 3, in `1..=5`.
     #[serde(default)]
     pub max_depth: Option<u32>,
-    /// Max nodes to visit; omitted → 100, clamped to `1..=1000`.
+    /// Most entities to reach besides the start; omitted → 100, in `1..=1000`.
     #[serde(default)]
     pub max_nodes: Option<u32>,
+    /// Follow only relations valid at this instant.
+    #[serde(default)]
+    pub as_of_unix_nanos: Option<u64>,
+    /// Follow only relations whose validity overlaps `[valid_from, valid_to)`;
+    /// either bound may be omitted.
+    #[serde(default)]
+    pub valid_from_unix_nanos: Option<u64>,
+    /// End of the validity window (exclusive).
+    #[serde(default)]
+    pub valid_to_unix_nanos: Option<u64>,
     /// Include superseded relations (default `false`).
     #[serde(default)]
     pub include_superseded: bool,
@@ -440,8 +466,11 @@ fn traverse_direction_wire(raw: &str) -> Result<u8, String> {
 }
 
 impl TraverseBody {
-    /// Build the wire request from the path id and this body. `time_at = 0`
-    /// means "as of now".
+    /// Build the wire request from the path id and this body.
+    ///
+    /// # Errors
+    /// The id is not a UUID, a bound is out of range, or the validity
+    /// parameters conflict.
     pub fn to_request(&self, id: &str) -> Result<RelationTraverseRequest, String> {
         let start_entity = parse_uuid(id)?;
         let direction = traverse_direction_wire(&self.direction)?;
@@ -460,26 +489,54 @@ impl TraverseBody {
         Ok(RelationTraverseRequest {
             start_entity,
             relation_types: self.relation_types.clone(),
+            labels: self.labels.clone(),
             direction,
             max_depth,
             max_nodes,
-            time_at_unix_nanos: 0,
+            validity: super::validity_filter(
+                self.as_of_unix_nanos,
+                self.valid_from_unix_nanos,
+                self.valid_to_unix_nanos,
+            )?,
             include_superseded: self.include_superseded,
-
             act_as: None,
         })
     }
 }
 
-/// One hop in a traversal path (public JSON). Ids are UUID strings.
+/// How a traversal step walked its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDirectionDto {
+    /// From the relation's stored source to its stored target.
+    Forward,
+    /// From the relation's stored target back to its stored source.
+    Reverse,
+}
+
+impl From<StepDirectionWire> for StepDirectionDto {
+    fn from(direction: StepDirectionWire) -> Self {
+        match direction {
+            StepDirectionWire::Forward => Self::Forward,
+            StepDirectionWire::Reverse => Self::Reverse,
+        }
+    }
+}
+
+/// One hop in a traversal path (public JSON), in walk order: `from` is the
+/// entity the walk left and `to` the entity it reached, so each step's `to`
+/// is the next step's `from`. Ids are UUID strings.
 #[derive(Debug, Serialize)]
 pub struct TraversalStepDto {
     #[serde(flatten)]
     identity: RelationIdentityDto,
-    /// The `from` endpoint (UUID).
+    /// The entity the walk left (UUID).
     pub from: String,
-    /// The `to` endpoint (UUID).
+    /// The entity the walk reached (UUID).
     pub to: String,
+    /// `forward` when the walk followed the relation from its source to its
+    /// target, `reverse` when it walked it backwards (as `incoming` does).
+    pub direction: StepDirectionDto,
     /// Hop depth (`1`-based).
     pub depth: u32,
     /// Whether the relation is positive or negative.
@@ -507,6 +564,7 @@ impl From<TraversalPathWire> for TraversalPathDto {
                     identity: s.identity.into(),
                     from: uuid_string(&s.from),
                     to: uuid_string(&s.to),
+                    direction: s.direction.into(),
                     depth: s.depth,
                     polarity: s.polarity,
                     modality: s.modality,
@@ -517,31 +575,60 @@ impl From<TraversalPathWire> for TraversalPathDto {
     }
 }
 
+/// One entity a traversal touched: the start or the end of a path.
+#[derive(Debug, Serialize)]
+pub struct TraversalNodeDto {
+    /// The entity id (UUID).
+    pub entity_id: String,
+    /// Readable name, or `null` when no readable mention names it.
+    pub name: Option<String>,
+    /// Open kind (`person`, `organization`, …), or `null` when no labelled
+    /// evidence created the entity.
+    pub kind: Option<String>,
+}
+
+impl From<TraversalNodeWire> for TraversalNodeDto {
+    fn from(n: TraversalNodeWire) -> Self {
+        Self {
+            entity_id: uuid_string(&n.entity_id),
+            name: n.name,
+            kind: n.kind,
+        }
+    }
+}
+
 /// `POST /v1/entities/{id}/traverse` response.
 #[derive(Debug, Serialize)]
 pub struct TraverseResponseDto {
-    /// The paths found.
+    /// The paths found, one per entity reached.
     pub paths: Vec<TraversalPathDto>,
-    /// Total paths (may exceed `paths.len()` when truncated).
+    /// The start and every entity a path reaches, named and kinded.
+    pub nodes: Vec<TraversalNodeDto>,
+    /// Paths found: equal to `paths.len()`, exact when `truncated` is `false`
+    /// and a lower bound when it is `true`.
     pub total_paths: u32,
-    /// Whether a bound was hit before the graph was exhausted.
+    /// Whether a bound cut the walk: `max_nodes` was reached while another
+    /// entity was reachable, or an entity had more relations than one
+    /// expansion reads. `max_depth` never sets it.
     pub truncated: bool,
 }
 
 impl TraverseResponseDto {
-    /// Fold the streamed `RELATION_TRAVERSE` frames into one response. Brain emits a
-    /// single final frame; this aggregates defensively — paths flatten across
-    /// frames, `truncated` is true if any frame hit a bound, `total_paths` comes
-    /// from the final frame's running total.
+    /// Fold the `RELATION_TRAVERSE` frames into one response. Brain emits a
+    /// single final frame; paths and nodes flatten across frames, `truncated`
+    /// is true if any frame was cut, and `total_paths` sums the frames.
     pub fn from_frames(frames: Vec<RelationTraverseResponseFrame>) -> Self {
         let truncated = frames.iter().any(|f| f.truncated);
-        let total_paths = frames.last().map_or(0, |f| f.total_paths);
-        let paths = frames
-            .into_iter()
-            .flat_map(|f| f.paths.into_iter().map(TraversalPathDto::from))
-            .collect();
+        let total_paths = frames.iter().map(|f| f.total_paths).sum();
+        let mut paths = Vec::new();
+        let mut nodes = Vec::new();
+        for f in frames {
+            paths.extend(f.paths.into_iter().map(TraversalPathDto::from));
+            nodes.extend(f.nodes.into_iter().map(TraversalNodeDto::from));
+        }
         Self {
             paths,
+            nodes,
             total_paths,
             truncated,
         }
@@ -837,6 +924,7 @@ mod entity_tests {
             max_depth: Some(MAX_TRAVERSE_DEPTH),
             max_nodes: Some(MAX_TRAVERSE_NODES),
             include_superseded: true,
+            ..Default::default()
         }
         .to_request(id)
         .unwrap();
@@ -890,23 +978,31 @@ mod entity_tests {
             }),
             from: [0x02u8; 16],
             to: [0x03u8; 16],
+            direction: StepDirectionWire::Reverse,
             depth: 1,
             polarity: Polarity::Positive,
             modality: Modality::Actual,
             recurrence: Recurrence::Recurring,
+        };
+        let node = |seed: u8, name: Option<&str>| TraversalNodeWire {
+            entity_id: [seed; 16],
+            name: name.map(Into::into),
+            kind: name.map(|_| "person".into()),
         };
         let frames = vec![
             RelationTraverseResponseFrame {
                 paths: vec![TraversalPathWire {
                     steps: vec![step.clone()],
                 }],
-                total_paths: 2,
+                nodes: vec![node(0x02, Some("Ward Lead")), node(0x03, None)],
+                total_paths: 1,
                 truncated: false,
                 is_final: false,
             },
             RelationTraverseResponseFrame {
                 paths: vec![TraversalPathWire { steps: vec![step] }],
-                total_paths: 2,
+                nodes: Vec::new(),
+                total_paths: 1,
                 truncated: true,
                 is_final: true,
             },
@@ -916,6 +1012,98 @@ mod entity_tests {
         assert_eq!(dto.total_paths, 2);
         assert!(dto.truncated);
         assert!(dto.paths[0].steps[0].from.contains('-'));
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["paths"][0]["steps"][0]["direction"], "reverse");
+        assert_eq!(json["nodes"][0]["name"], "Ward Lead");
+        assert_eq!(json["nodes"][0]["kind"], "person");
+        assert!(json["nodes"][1]["kind"].is_null());
+    }
+
+    #[test]
+    fn traverse_body_carries_labels_and_one_validity_filter() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let req = TraverseBody {
+            labels: vec!["moved to".into()],
+            as_of_unix_nanos: Some(150),
+            ..Default::default()
+        }
+        .to_request(id)
+        .unwrap();
+        assert_eq!(req.labels, ["moved to"]);
+        assert_eq!(
+            req.validity,
+            brain_db_sdk::wire::types::ValidityFilterWire::AsOf { at_unix_nanos: 150 }
+        );
+        let window = TraverseBody {
+            valid_to_unix_nanos: Some(9),
+            ..Default::default()
+        }
+        .to_request(id)
+        .unwrap();
+        assert_eq!(
+            window.validity,
+            brain_db_sdk::wire::types::ValidityFilterWire::Window {
+                from_unix_nanos: None,
+                to_unix_nanos: Some(9)
+            }
+        );
+        for bad in [
+            TraverseBody {
+                as_of_unix_nanos: Some(1),
+                valid_from_unix_nanos: Some(0),
+                ..Default::default()
+            },
+            TraverseBody {
+                valid_from_unix_nanos: Some(9),
+                valid_to_unix_nanos: Some(9),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.to_request(id).is_err());
+        }
+    }
+
+    #[test]
+    fn traverse_and_list_refuse_a_parameter_they_do_not_take() {
+        let body = serde_json::json!({"max_depth": 2, "as_of": 5});
+        assert!(serde_json::from_value::<TraverseBody>(body).is_err());
+        let parse = |q: &str| {
+            let uri: axum::http::Uri = format!("/v1/entities?{q}").parse().unwrap();
+            axum::extract::Query::<ListEntitiesQuery>::try_from_uri(&uri).map(|q| q.0)
+        };
+        assert!(parse("limit=5&knd=person").is_err());
+        assert_eq!(
+            parse("limit=5&kind=person")
+                .unwrap()
+                .to_request()
+                .unwrap()
+                .kind,
+            "person"
+        );
+    }
+
+    #[test]
+    fn an_open_type_entity_has_a_null_type_id() {
+        let view = |entity_type_id| EntityView {
+            entity_id: [0x01; 16],
+            entity_type_id,
+            kind: Some("place".into()),
+            canonical_name: Some("Depot 7".into()),
+            normalized_name: Some("depot 7".into()),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            mention_count: 1,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(1),
+            merged_into: [0; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let open = serde_json::to_value(EntityDetailDto::from(view(0))).unwrap();
+        assert!(open["entity_type_id"].is_null());
+        assert_eq!(open["kind"], "place");
+        let declared = serde_json::to_value(EntityDetailDto::from(view(7))).unwrap();
+        assert_eq!(declared["entity_type_id"], 7);
     }
 }
 
