@@ -6,3 +6,5 @@ target/
 # and Docker have no sibling checkout, and a build that silently compiled
 # against uncommitted source would not be the build consumers get.
 .cargo/
+
+__pycache__/
