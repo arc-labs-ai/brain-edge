@@ -377,6 +377,7 @@ fn sample_traversal_step() -> TraversalStepWire {
         identity: RelationIdentity::Typed(open_relation_identity()),
         from: seeded_wire_id(0x31),
         to: seeded_wire_id(0x32),
+        direction: brain_db_sdk::wire::types::StepDirectionWire::Forward,
         polarity: Polarity::Positive,
         modality: Modality::Actual,
         recurrence: Recurrence::Recurring,
@@ -2138,7 +2139,9 @@ async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
                 id: seeded_wire_id(0x07),
                 kind: GraphNodeKindWire::Entity,
                 label: "Alice".into(),
-                type_qname: "brain:Person".into(),
+                type_qname: None,
+                entity_kind: Some("person".into()),
+                state: None,
             }],
             edges: Vec::new(),
             next_cursor: Vec::new(),
@@ -2159,6 +2162,7 @@ async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
                     to_id: seeded_wire_id(0x08),
                     kind: GraphEdgeKindWire::Relation,
                     label: "tenant:knows".into(),
+                    statement: None,
                     relation: Some(RelationIdentity::Typed(declared_relation_identity())),
                     polarity: Some(Polarity::Positive),
                     modality: Some(Modality::Permitted),
@@ -2169,6 +2173,7 @@ async fn respond_to_graph_fetch(sock: &mut TcpStream, sid: u32) {
                     to_id: seeded_wire_id(0x08),
                     kind: GraphEdgeKindWire::Relation,
                     label: "brain:related_to".into(),
+                    statement: None,
                     relation: Some(RelationIdentity::Typed(open_relation_identity())),
                     polarity: Some(Polarity::Positive),
                     modality: Some(Modality::Actual),
@@ -2236,6 +2241,11 @@ async fn dispatch_typed_ops(sock: &mut TcpStream, f: &Frame) {
             &RelationTraverseResponseFrame {
                 paths: vec![TraversalPathWire {
                     steps: vec![sample_traversal_step()],
+                }],
+                nodes: vec![brain_db_sdk::wire::types::TraversalNodeWire {
+                    entity_id: seeded_wire_id(0x31),
+                    name: Some("Ada".into()),
+                    kind: Some("person".into()),
                 }],
                 total_paths: 1,
                 truncated: false,
@@ -5295,6 +5305,47 @@ async fn relation_traversal_keeps_open_wording_and_qualifiers() {
     assert_eq!(steps[0]["recurrence"], "recurring");
     assert_eq!(steps[0]["polarity"], "positive");
     assert_eq!(steps[0]["modality"], "actual");
+}
+
+#[tokio::test]
+async fn relation_traversal_reports_walk_direction_and_named_nodes() {
+    let state = mock_state().await;
+    let (status, body) = send(
+        state,
+        "POST",
+        "/v1/entities/07070707-0707-0707-0707-070707070707/traverse",
+        Some(r#"{"labels":["worked alongside"],"as_of_unix_nanos":150}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"][0]["steps"][0]["direction"], "forward");
+    assert_eq!(body["nodes"][0]["name"], "Ada");
+    assert_eq!(body["nodes"][0]["kind"], "person");
+}
+
+/// A graph read refuses a parameter it does not take instead of answering an
+/// unfiltered page as if the filter applied.
+#[tokio::test]
+async fn graph_reads_refuse_unknown_parameters_unprocessable() {
+    for (method, uri, body) in [
+        ("GET", "/v1/graph?limit=10&as_of=5", None),
+        ("GET", "/v1/entities?limit=10&knd=person", None),
+        (
+            "GET",
+            "/v1/entities/07070707-0707-0707-0707-070707070707/relations?as_of=5",
+            None,
+        ),
+        (
+            "POST",
+            "/v1/entities/07070707-0707-0707-0707-070707070707/traverse",
+            Some(r#"{"max_depth":2,"as_of":5}"#),
+        ),
+    ] {
+        let state = mock_state().await;
+        let (status, problem) = send(state, method, uri, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {problem}");
+        assert_eq!(problem["code"], "validation.failed", "{uri}: {problem}");
+    }
 }
 
 #[tokio::test]

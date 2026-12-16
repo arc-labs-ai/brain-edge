@@ -53,6 +53,11 @@ where
 }
 
 /// A query string, refused in this API's error envelope.
+///
+/// A query that names a parameter the route does not take is refused `422`,
+/// as a JSON body naming an unknown field is: the request is well formed but
+/// asks for something the route does not do. Any other refusal keeps the
+/// status axum chose.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ApiQuery<T>(pub T);
 
@@ -68,7 +73,13 @@ where
             .await
             .map(|Query(v)| Self(v))
             .map_err(|e: QueryRejection| {
-                ApiError::invalid_input(e.status(), format!("invalid query string: {}", cause(&e)))
+                let detail = cause(&e);
+                let status = if detail.contains("unknown field `") {
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    e.status()
+                };
+                ApiError::invalid_input(status, format!("invalid query string: {detail}"))
             })
     }
 }
@@ -204,6 +215,40 @@ mod extract_tests {
             .await
             .unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Filter {
+        #[serde(default)]
+        limit: Option<u32>,
+    }
+
+    async fn query(q: &str) -> Result<Filter, StatusCode> {
+        let req = HttpRequest::builder()
+            .uri(format!("/?{q}"))
+            .body(Body::empty())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        ApiQuery::<Filter>::from_request_parts(&mut parts, &())
+            .await
+            .map(|ApiQuery(f)| f)
+            .map_err(|e| e.into_response().status())
+    }
+
+    /// A parameter the route does not take is refused 422, like an unknown
+    /// body field; a value that does not parse stays a 400.
+    #[tokio::test]
+    async fn an_unknown_query_parameter_is_refused_unprocessable() {
+        assert_eq!(query("limit=5").await.unwrap().limit, Some(5));
+        assert_eq!(
+            query("limit=5&as_of=9").await.unwrap_err(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            query("limit=many").await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     /// The whole point: a refusal a client can parse.

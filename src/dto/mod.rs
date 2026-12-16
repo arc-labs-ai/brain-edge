@@ -48,6 +48,38 @@ use brain_db_sdk::wire::types::WireMemoryId;
 
 pub use decimal::DecimalU64;
 
+/// The validity filter of a relation or graph read, from its three optional
+/// parameters: `as_of_unix_nanos` keeps edges valid at that instant;
+/// `valid_from_unix_nanos` / `valid_to_unix_nanos` keep edges whose validity
+/// overlaps `[valid_from, valid_to)`; none of them keeps every edge.
+///
+/// # Errors
+/// `as_of_unix_nanos` with a window bound, or a window whose `valid_from` is
+/// not before its `valid_to`.
+pub fn validity_filter(
+    as_of: Option<u64>,
+    valid_from: Option<u64>,
+    valid_to: Option<u64>,
+) -> Result<brain_db_sdk::wire::types::ValidityFilterWire, String> {
+    use brain_db_sdk::wire::types::ValidityFilterWire;
+    match (as_of, valid_from, valid_to) {
+        (None, None, None) => Ok(ValidityFilterWire::Any),
+        (Some(at_unix_nanos), None, None) => Ok(ValidityFilterWire::AsOf { at_unix_nanos }),
+        (Some(_), ..) => Err(
+            "as_of_unix_nanos selects one instant; send it without valid_from_unix_nanos / \
+             valid_to_unix_nanos"
+                .into(),
+        ),
+        (None, Some(from), Some(to)) if from >= to => {
+            Err("valid_from_unix_nanos must be before valid_to_unix_nanos".into())
+        }
+        (None, from, to) => Ok(ValidityFilterWire::Window {
+            from_unix_nanos: from,
+            to_unix_nanos: to,
+        }),
+    }
+}
+
 /// Parse a comma-separated list, skipping empty items.
 pub fn csv<T, F>(raw: Option<&String>, parse: F) -> Result<Option<Vec<T>>, String>
 where

@@ -12,7 +12,7 @@ use brain_db_sdk::wire::types::{
     RelationIdentity, RelationListFromRequest, RelationListFromResponseFrame,
     RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
     RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse, RelationView,
-    TypedRelationIdentity,
+    TypedRelationIdentity, ValidityFilterWire,
 };
 use serde::{Deserialize, Serialize};
 
@@ -238,8 +238,9 @@ pub enum RelationSide {
 }
 
 /// `GET /v1/entities/{id}/relations` query parameters. The anchor entity comes
-/// from the path id.
+/// from the path id. A parameter this route does not take is refused (`422`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListRelationsQuery {
     /// `from`/outgoing (default) or `to`/incoming.
     #[serde(default)]
@@ -247,6 +248,20 @@ pub struct ListRelationsQuery {
     /// Relation-type filter; omitted → any type.
     #[serde(default, rename = "type")]
     pub relation_type: String,
+    /// Open-label filter: keeps edges whose open label has this wording, case
+    /// and punctuation aside (`moved to` matches `Moved-To`); omitted → any.
+    #[serde(default)]
+    pub label: String,
+    /// Keep only relations valid at this instant.
+    #[serde(default)]
+    pub as_of_unix_nanos: Option<u64>,
+    /// Keep only relations whose validity overlaps `[valid_from, valid_to)`;
+    /// either bound may be omitted.
+    #[serde(default)]
+    pub valid_from_unix_nanos: Option<u64>,
+    /// End of the validity window (exclusive).
+    #[serde(default)]
+    pub valid_to_unix_nanos: Option<u64>,
     /// Include superseded relations (default `false`).
     #[serde(default)]
     pub include_superseded: bool,
@@ -289,16 +304,25 @@ impl ListRelationsQuery {
         }
     }
 
+    fn validity(&self) -> Result<ValidityFilterWire, String> {
+        super::validity_filter(
+            self.as_of_unix_nanos,
+            self.valid_from_unix_nanos,
+            self.valid_to_unix_nanos,
+        )
+    }
+
     /// Build the outgoing (`RELATION_LIST_FROM`) wire request from the path id.
     ///
     /// # Errors
-    /// The id is not a UUID, or the cursor is not hex.
+    /// The id is not a UUID, the cursor is not hex, or the validity
+    /// parameters conflict.
     pub fn to_from_request(&self, id: &str) -> Result<RelationListFromRequest, String> {
         Ok(RelationListFromRequest {
             from_entity: parse_uuid(id)?,
             relation_type_filter: self.relation_type.clone(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: self.label.clone(),
+            validity: self.validity()?,
             include_superseded: self.include_superseded,
             include_tombstoned: self.include_tombstoned,
             limit: self.limit()?,
@@ -310,13 +334,13 @@ impl ListRelationsQuery {
     /// Build the incoming (`RELATION_LIST_TO`) wire request from the path id.
     ///
     /// # Errors
-    /// The id is not a UUID, or the cursor is not hex.
+    /// As [`Self::to_from_request`].
     pub fn to_to_request(&self, id: &str) -> Result<RelationListToRequest, String> {
         Ok(RelationListToRequest {
             to_entity: parse_uuid(id)?,
             relation_type_filter: self.relation_type.clone(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
+            label_filter: self.label.clone(),
+            validity: self.validity()?,
             include_superseded: self.include_superseded,
             include_tombstoned: self.include_tombstoned,
             limit: self.limit()?,
@@ -496,6 +520,37 @@ mod relation_tests {
     }
 
     #[test]
+    fn a_list_carries_the_label_and_validity_filters_to_both_directions() {
+        let id = "00000000-0000-0000-0000-000000000005";
+        let q = ListRelationsQuery {
+            label: "moved to".into(),
+            valid_from_unix_nanos: Some(100),
+            ..Default::default()
+        };
+        let window = ValidityFilterWire::Window {
+            from_unix_nanos: Some(100),
+            to_unix_nanos: None,
+        };
+        let from = q.to_from_request(id).unwrap();
+        assert_eq!(
+            (from.label_filter.as_str(), from.validity),
+            ("moved to", window)
+        );
+        let to = q.to_to_request(id).unwrap();
+        assert_eq!(
+            (to.label_filter.as_str(), to.validity),
+            ("moved to", window)
+        );
+
+        let conflicting = ListRelationsQuery {
+            as_of_unix_nanos: Some(5),
+            valid_to_unix_nanos: Some(9),
+            ..Default::default()
+        };
+        assert!(conflicting.to_from_request(id).is_err());
+    }
+
+    #[test]
     fn from_and_to_requests_target_correct_endpoint() {
         let id = "00000000-0000-0000-0000-000000000005";
         let q = ListRelationsQuery {
@@ -505,6 +560,7 @@ mod relation_tests {
             include_tombstoned: false,
             limit: Some(MAX_LIST_LIMIT),
             cursor: Some("2a00ff".into()),
+            ..Default::default()
         };
         let from = q.to_from_request(id).unwrap();
         assert_eq!(from.from_entity[15], 5);
