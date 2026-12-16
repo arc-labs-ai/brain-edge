@@ -123,12 +123,28 @@ class CurrentEdgeDeclarations(unittest.TestCase):
     def test_routes_and_declaration_closure(self):
         self.assertEqual(self.manifest["unparsed"], [])
         routes = {(r["method"], r["path"], r["plane"]) for r in self.manifest["routes"]}
-        self.assertEqual(len(routes), 60)
+        self.assertEqual(len(routes), 68)
         self.assertEqual(len(self.manifest["routes"]), len(routes))
         self.assertIn(("POST", "/v1/memories/vector", "data"), routes)
         self.assertIn(("GET", "/v1/llm-credential", "credential"), routes)
         self.assertIn(("GET", "/v1/llm-credential/defaults", "credential"), routes)
+        self.assertIn(("POST", "/v1/memories/{id}/supersede", "data"), routes)
+        self.assertIn(("GET", "/v1/memories/{id}/history", "data"), routes)
         self.assertEqual(collect(SOURCE), self.manifest)
+
+    def test_response_helpers_name_their_json_dto(self):
+        responses = {
+            (r["method"], r["path"]): (r["response"], r.get("streaming"))
+            for r in self.manifest["routes"]
+        }
+        self.assertEqual(
+            responses[("POST", "/v1/memories/{id}/supersede")],
+            ("MemorySupersedeResponseDto", None),
+        )
+        self.assertEqual(
+            responses[("GET", "/v1/memories/{id}/related")],
+            ("MemoryRelatedPageDto", None),
+        )
 
     def test_memory_writes_describe_source_and_keep_blocked_keys_out_of_inputs(self):
         source = self.dtos["SourceContextDto"]
@@ -209,7 +225,7 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         self.assertEqual(relation["shape"], "CreateRelationBody")
         self.assertEqual(relation["serde"], {"flatten": True})
 
-    def test_borrowed_receipt_and_integer_enum_have_concrete_shapes(self):
+    def test_borrowed_receipts_and_status_failures_have_concrete_shapes(self):
         completed = named(self.enums["DetectReceiptDto"]["variants"])["Completed"]
         findings = named(completed["fields"])["findings"]["shape"]
         self.assertEqual(findings, "ReceiptRows<DetectedSpanView>")
@@ -223,9 +239,17 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             named(self.dtos[diagnostics]["fields"])["rows"]["shape"],
             "list(AdmissionDiagnostic)",
         )
-        stage = self.enums["LifecycleStage"]
-        self.assertEqual(stage["shape"], "int")
-        self.assertEqual(named(stage["variants"])["Extraction"]["value"], 0)
+        failure = named(self.dtos["SpaceStatusFailureDto"]["fields"])
+        self.assertEqual(failure["stage"]["shape"], "string")
+        self.assertEqual(failure["cause"]["shape"], "string")
+
+    def test_borrowed_generic_enum_is_specialised_per_use(self):
+        row = named(self.dtos["MemoryListItemDto"]["fields"])
+        self.assertEqual(row["counts"]["shape"], "Known<MemoryRowCounts>")
+        known = named(self.enums["Known<MemoryRowCounts>"]["variants"])
+        self.assertEqual(named(known["Exact"]["fields"])["value"]["shape"], "MemoryRowCounts")
+        self.assertEqual(named(known["Unknown"]["fields"])["reason"]["shape"], "UnknownReason")
+        self.assertNotIn("Known", self.enums)
 
 
 if __name__ == "__main__":

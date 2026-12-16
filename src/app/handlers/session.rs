@@ -1,16 +1,18 @@
-//! Session-lifecycle handlers: provision / list / erase.
-//!
-//! Scoped to the caller's effective space like the space verbs, but a session
-//! has an id of its own, so create and delete name one.
+//! Session handlers in the caller's effective space.
 
+use axum::Json;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use brain_db_sdk::wire::types::SessionGetRequest;
 
 use crate::app::extract::{ApiJson, ApiQuery};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
+use crate::dto::DecimalU64;
 use crate::dto::session::{
     CreateSessionBody, DeleteSessionQuery, ListSessionsQuery, ListSessionsResponseDto,
-    SessionErasedDto, SessionProvisionDto, delete_session_request,
+    SessionDetailDto, SessionErasedDto, SessionProvisionDto, delete_session_request,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -58,6 +60,34 @@ pub async fn list(
     let out = client.list_sessions(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
     Ok(metadata.json(ListSessionsResponseDto::for_identity(&ident, resp)))
+}
+
+/// `GET /v1/sessions/{id}` — read one session in the caller's space (`SESSION_GET`).
+pub async fn get(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) =
+        path.map_err(|_| ApiError::invalid_field("id", "must be a decimal session id"))?;
+    let session_id = id
+        .parse::<DecimalU64>()
+        .map_err(|_| ApiError::invalid_field("id", "must be a decimal session id"))?
+        .get();
+    let ident = state.resolve(&headers).await?;
+    let mut req = SessionGetRequest {
+        session_id,
+        act_as: None,
+    };
+    ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
+
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (session, metadata) = split_answer(client.session_get(&req, &options).await)?;
+    let mut response = Json(SessionDetailDto::from(session)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }
 
 /// `DELETE /v1/sessions/{id}` — erase a session (`SESSION_DELETE`).

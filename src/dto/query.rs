@@ -17,6 +17,7 @@
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, StatementKindWire, TimeRangeWire,
@@ -73,11 +74,12 @@ pub struct QueryBody {
     /// Only these predicates.
     #[serde(default)]
     pub predicates: Vec<String>,
-    /// Only these sessions. At most `MAX_SESSION_FILTER` (1024) of them —
+    /// Session IDs as canonical decimal strings. `"0"` = the default session.
+    /// At most `MAX_SESSION_FILTER` (1024) of them —
     /// Brain refuses a longer list, so a caller that wants a wider read drops
     /// the filter rather than enumerating every session.
     #[serde(default)]
-    pub sessions: Vec<u64>,
+    pub sessions: Vec<DecimalU64>,
     /// Restrict to a time window.
     #[serde(default)]
     pub time_range: Option<TimeRangeDto>,
@@ -163,7 +165,9 @@ impl QueryBody {
                 .map(|k| kind_byte(k))
                 .collect::<Result<Vec<_>, _>>()?,
             predicate_filter: self.predicates,
-            session_filter: super::session_filter(self.sessions)?,
+            session_filter: super::session_filter(
+                self.sessions.into_iter().map(DecimalU64::get).collect(),
+            )?,
             time_filter: self.time_range.map(|t| TimeRangeWire {
                 from_unix_ms: t.from_unix_ms,
                 to_unix_ms: t.to_unix_ms,
@@ -250,11 +254,25 @@ mod query_tests {
     }
 
     #[test]
+    fn query_maps_decimal_session_ids() {
+        let body: QueryBody = serde_json::from_str(r#"{"text":"query","sessions":["8"]}"#).unwrap();
+        assert_eq!(body.to_request().unwrap().session_filter, Some(vec![8]));
+    }
+
+    #[test]
+    fn query_refuses_invalid_session_ids() {
+        for sessions in ["[8]", r#"["08"]"#] {
+            let json = format!(r#"{{"text":"query","sessions":{sessions}}}"#);
+            assert!(serde_json::from_str::<QueryBody>(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
     fn a_session_filter_past_the_cap_is_refused_before_the_round_trip() {
         use super::super::MAX_SESSION_FILTER;
 
         let req = QueryBody {
-            sessions: vec![1; MAX_SESSION_FILTER],
+            sessions: vec![DecimalU64::from(1); MAX_SESSION_FILTER],
             ..body("who works at Arc")
         }
         .to_request()
@@ -262,7 +280,7 @@ mod query_tests {
         assert_eq!(req.session_filter.unwrap().len(), MAX_SESSION_FILTER);
 
         let err = QueryBody {
-            sessions: vec![1; MAX_SESSION_FILTER + 1],
+            sessions: vec![DecimalU64::from(1); MAX_SESSION_FILTER + 1],
             ..body("who works at Arc")
         }
         .to_request()

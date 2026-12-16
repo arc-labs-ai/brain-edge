@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use axum::http::HeaderMap;
 use brain_db_sdk::BrainClient;
+use brain_db_sdk::wire::types::ClientRequestId;
 
 use crate::config::{EdgeConfig, ProviderDefaultModels};
 use crate::error::ApiError;
@@ -102,6 +103,14 @@ impl EdgeState {
     /// Propagates the resolver's `503` when its slug store cannot answer.
     pub async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
         self.inner.resolver.space_slug(ident).await
+    }
+
+    /// The write's `client_request_id` the host supplies for this request, via
+    /// the injected resolver. `Some` replaces any body value on encode and
+    /// supersede; `None` leaves the body's value in force.
+    #[must_use]
+    pub fn client_request_id(&self, headers: &HeaderMap) -> Option<ClientRequestId> {
+        self.inner.resolver.client_request_id(headers)
     }
 
     /// A Brain client authenticated as `credential`, from the [`BrainPool`]'s

@@ -10,7 +10,7 @@ pub use scoped::Scoped;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderName, header};
-use brain_db_sdk::wire::types::ActAs;
+use brain_db_sdk::wire::types::{ActAs, ClientRequestId};
 use brain_db_sdk::{ConnectionInfo, derive_space_id};
 
 use crate::error::ApiError;
@@ -223,6 +223,14 @@ pub trait CredentialResolver: Send + Sync + 'static {
     async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
         let _ = ident;
         Ok(None)
+    }
+
+    /// Supply the host's request ID for an encode or supersede write.
+    ///
+    /// After body validation, `Some` replaces any body `client_request_id`.
+    /// With `None`, the body's value is forwarded.
+    fn client_request_id(&self, _headers: &HeaderMap) -> Option<ClientRequestId> {
+        None
     }
 }
 

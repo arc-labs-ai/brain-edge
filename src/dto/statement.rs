@@ -14,6 +14,7 @@
 // one written below.
 #![allow(missing_docs)]
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
     ClaimStateWire, EvidenceRefWire, StatementCreateRequest, StatementCreateResponse,
     StatementGetRequest, StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
@@ -183,6 +184,8 @@ pub struct StatementDetailDto {
     pub predicate: String,
     /// The object.
     pub object: StatementObjectDto,
+    /// Evidence memory IDs as decimal strings.
+    pub evidence: Vec<String>,
     /// Confidence in `[0,1]`.
     pub confidence: f32,
     /// The claim's stored state: `current`, `superseded`, `contested`,
@@ -304,12 +307,14 @@ impl From<RetireReasonDto> for u8 {
 
 impl From<StatementView> for StatementDetailDto {
     fn from(v: StatementView) -> Self {
+        let EvidenceRefWire::Inline(evidence) = v.evidence;
         Self {
             statement_id: uuid_string(&v.statement_id),
             kind: statement_kind_str(v.kind),
             subject: uuid_string(&v.subject),
             predicate: v.predicate,
             object: StatementObjectDto::from(v.object),
+            evidence: evidence.iter().map(mem_id_decimal).collect(),
             confidence: v.confidence,
             state: claim_state_str(v.state),
             event_at_unix_nanos: v.event_at_unix_nanos,
@@ -676,9 +681,10 @@ pub struct CreateStatementBody {
     /// Schema version to write against. `0` = current.
     #[serde(default)]
     pub schema_version: u32,
-    /// Session to attribute it to. `0` = the default session.
+    /// Session to attribute it to as a canonical decimal string.
+    /// `"0"` = the default session.
     #[serde(default)]
-    pub session_id: u64,
+    pub session_id: DecimalU64,
     /// Memory ids this claim rests on (128-bit decimal strings).
     #[serde(default)]
     pub evidence: Vec<String>,
@@ -739,7 +745,7 @@ impl CreateStatementBody {
             valid_to_unix_nanos: self.valid_to_unix_nanos,
             event_at_unix_nanos: self.event_at_unix_nanos,
             schema_version: self.schema_version,
-            session_id: self.session_id,
+            session_id: self.session_id.get(),
 
             act_as: None,
         })
@@ -979,6 +985,33 @@ impl StatementHistoryResponseDto {
 mod statement_authoring_tests {
     use super::*;
 
+    #[test]
+    fn create_maps_a_canonical_decimal_session_id() {
+        let body_json = |id: &str| {
+            format!(
+                r#"{{"kind":"fact","subject":"{SUBJ}","predicate":"works_at","object":{{"kind":"memory","id":"5"}},"session_id":{id}}}"#
+            )
+        };
+        let body: CreateStatementBody =
+            serde_json::from_str(&body_json(r#""9007199254740993""#)).unwrap();
+        let req = body.to_request().unwrap();
+        assert_eq!(req.session_id, 9_007_199_254_740_993);
+        assert!(req.act_as.is_none());
+    }
+
+    #[test]
+    fn create_refuses_invalid_session_ids() {
+        for id in ["7", r#""07""#] {
+            let json = format!(
+                r#"{{"kind":"fact","subject":"{SUBJ}","predicate":"works_at","object":{{"kind":"memory","id":"5"}},"session_id":{id}}}"#
+            );
+            assert!(
+                serde_json::from_str::<CreateStatementBody>(&json).is_err(),
+                "{json}"
+            );
+        }
+    }
+
     const SUBJ: &str = "019faf38-50c7-7820-9048-980d79a1aa27";
     const SID: &str = "019faf38-50f1-7202-a06f-fc1813453d61";
 
@@ -998,7 +1031,7 @@ mod statement_authoring_tests {
             valid_to_unix_nanos: 0,
             extractor_id: 0,
             schema_version: 0,
-            session_id: 0,
+            session_id: DecimalU64::default(),
             evidence: Vec::new(),
         }
     }
@@ -1210,9 +1243,8 @@ mod statement_authoring_tests {
         assert!(page.items.is_empty());
     }
 
-    #[test]
-    fn list_frames_split_into_views_and_the_tail_cursor() {
-        let view = StatementView {
+    fn statement_view(evidence: Vec<[u8; 16]>) -> StatementView {
+        StatementView {
             statement_id: [1u8; 16],
             kind: StatementKindWire::Fact,
             subject: [2u8; 16],
@@ -1220,7 +1252,7 @@ mod statement_authoring_tests {
             predicate: "p".into(),
             object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
             confidence: 1.0,
-            evidence: EvidenceRefWire::Inline(vec![]),
+            evidence: EvidenceRefWire::Inline(evidence),
             extractor_id: 0,
             extracted_at_unix_nanos: 0,
             schema_version: 0,
@@ -1237,7 +1269,28 @@ mod statement_authoring_tests {
             flags: 0,
             is_stateful: false,
             state: ClaimStateWire::Current,
-        };
+        }
+    }
+
+    #[test]
+    fn statement_detail_carries_evidence() {
+        let empty = StatementDetailDto::from(statement_view(vec![]));
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["evidence"],
+            serde_json::json!([])
+        );
+
+        let populated =
+            StatementDetailDto::from(statement_view(vec![42u128.to_be_bytes(), [255; 16]]));
+        assert_eq!(
+            serde_json::to_value(populated).unwrap()["evidence"],
+            serde_json::json!(["42", "340282366920938463463374607431768211455"])
+        );
+    }
+
+    #[test]
+    fn list_frames_split_into_views_and_the_tail_cursor() {
+        let view = statement_view(vec![]);
         let frame = |cursor: Vec<u8>, is_final: bool| StatementListResponseFrame {
             items: vec![view.clone()],
             next_cursor: cursor,

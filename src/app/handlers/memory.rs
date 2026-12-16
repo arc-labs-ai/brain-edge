@@ -2,29 +2,35 @@
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::Json;
-use std::time::Duration;
+use axum::response::{IntoResponse, Json, Response};
+use serde::Serialize;
 
-use brain_db_sdk::wire::types::SpaceListRequest;
-use brain_db_sdk::{BrainClient, CallOptions, EncodeBuilder, ForgetBuilder, RecallBuilder};
-use tracing::debug;
+use brain_db_sdk::wire::types::{
+    ClientRequestId, MemoryGetRequest, MemoryInspectInclude, MemorySupersedeRequest,
+    ReextractRequest, RestoreRequest,
+};
+use brain_db_sdk::{EncodeBuilder, ForgetBuilder, RecallBuilder};
 
 use crate::app::extract::{ApiJson, ApiQuery};
-use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
+use crate::app::telemetry::{
+    Metadata, ReceiptJson, call_options, call_options_with_client_request_id, split_answer,
+};
+use crate::dto::DecimalU64;
 use crate::dto::memory::{
     EncodeBody, EncodeResponseDto, EncodeVectorBody, ForgetBody, ForgetResponseDto,
-    MaterializeProceduralBody, MaterializeProceduralResponseDto, MemoryInspectDto,
-    MemoryInspectQuery, MemoryListPageDto, MemoryListQuery, RecallBody, RecallResponseDto,
+    MaterializeProceduralBody, MaterializeProceduralResponseDto, MemoryDetailDto,
+    MemoryHistoryPageDto, MemoryHistoryQuery, MemoryInspectDto, MemoryInspectQuery,
+    MemoryListPageDto, MemoryListQuery, MemoryReextractResponseDto, MemoryRelatedPageDto,
+    MemoryRelatedQuery, MemoryRestoreResponseDto, MemorySimilarPageDto, MemorySimilarQuery,
+    MemorySupersedeBody, MemorySupersedeResponseDto, RecallBody, RecallResponseDto,
+    SourceContextDto,
 };
 use crate::dto::parse_memory_id;
 use crate::error::ApiError;
-use crate::port::ResolvedCredential;
-use crate::port::space_names::{SpaceNames, foreign_spaces};
+use crate::port::space_names::SpaceNames;
 use crate::state::EdgeState;
 
-/// Bound on the space-name lookup a namespace-scoped recall makes; past it the
-/// recall answers with those spaces unnamed.
-const SPACE_NAMES_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RECALL_RESULTS: u32 = 1_000;
 
 /// `POST /v1/memories` — store a memory.
 pub async fn encode(
@@ -34,24 +40,149 @@ pub async fn encode(
 ) -> Result<ReceiptJson<EncodeResponseDto>, ApiError> {
     let ident = state.resolve(&headers).await?;
     ident.require_encode_subject()?;
+    let client_request_id = write_client_request_id(&state, &headers, body.client_request_id)?;
     let client = state.client_for(&ident.credential).await?;
 
-    let mut builder = EncodeBuilder::new(body.text)
-        .wait(body.wait.into())
-        .allow_duplicates(body.allow_duplicates);
-    if let Some(source_context) = body.source_context {
-        builder = builder.source_context(source_context.into());
-    }
-    if let Some(sess) = body.session {
-        builder = builder.session(sess);
-    }
-    let mut req = builder.build();
+    let mut req = memory_write_builder(
+        body.text,
+        body.session.map(DecimalU64::get),
+        body.source_context,
+    )
+    .wait(body.wait.into())
+    .allow_duplicates(body.allow_duplicates)
+    .build();
     ident.scope(&mut req);
-    let options = call_options(&headers, &ident, client.connection())?;
+    let options = call_options_with_client_request_id(
+        &headers,
+        &ident,
+        client.connection(),
+        client_request_id,
+    )?;
     let out = client.encode(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
     let spaces = SpaceNames::of(&ident, client.connection());
     Ok(metadata.json(EncodeResponseDto::new(resp, spaces.own_id().to_owned())))
+}
+
+/// The `client_request_id` a write forwards to Brain.
+///
+/// A malformed body value is refused with `400` on every host. A valid or
+/// absent body value is then replaced by the host's id when the resolver
+/// supplies one.
+fn write_client_request_id(
+    state: &EdgeState,
+    headers: &HeaderMap,
+    raw: Option<String>,
+) -> Result<Option<ClientRequestId>, ApiError> {
+    let body = raw
+        .map(ClientRequestId::try_from)
+        .transpose()
+        .map_err(|error| ApiError::invalid_field("client_request_id", &error.to_string()))?;
+    Ok(state.client_request_id(headers).or(body))
+}
+
+fn memory_write_builder(
+    text: String,
+    session: Option<u64>,
+    source_context: Option<SourceContextDto>,
+) -> EncodeBuilder {
+    let mut builder = EncodeBuilder::new(text);
+    if let Some(source_context) = source_context {
+        builder = builder.source_context(source_context.into());
+    }
+    if let Some(session) = session {
+        builder = builder.session(session);
+    }
+    builder
+}
+
+/// `POST /v1/memories/{id}/supersede` — replace a memory atomically.
+pub async fn supersede(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<MemorySupersedeBody>,
+) -> Result<Response, ApiError> {
+    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let ident = state.resolve(&headers).await?;
+    ident.require_encode_subject()?;
+    let client_request_id = write_client_request_id(&state, &headers, body.client_request_id)?;
+    let replacement = memory_write_builder(
+        body.text,
+        body.session.map(DecimalU64::get),
+        body.source_context,
+    )
+    .build();
+    let mut request = MemorySupersedeRequest {
+        memory_id,
+        text: replacement.text,
+        session_id: replacement.session_id,
+        source_context: replacement.source_context,
+        act_as: None,
+    };
+    ident.scope(&mut request);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options_with_client_request_id(
+        &headers,
+        &ident,
+        client.connection(),
+        client_request_id,
+    )?;
+    let (response, metadata) = split_answer(client.memory_supersede(&request, &options).await)?;
+    Ok(lifecycle_response(
+        MemorySupersedeResponseDto::from(response),
+        &metadata,
+    ))
+}
+
+/// `POST /v1/memories/{id}/restore` — restore a softly forgotten memory.
+pub async fn restore(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let ident = state.resolve(&headers).await?;
+    ident.require_encode_subject()?;
+    let mut request = RestoreRequest {
+        memory_id,
+        act_as: None,
+    };
+    ident.scope(&mut request);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (response, metadata) = split_answer(client.restore(&request, &options).await)?;
+    Ok(lifecycle_response(
+        MemoryRestoreResponseDto::from(response),
+        &metadata,
+    ))
+}
+
+/// `POST /v1/memories/{id}/reextract` — retry extraction for one memory.
+pub async fn reextract(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let ident = state.resolve(&headers).await?;
+    ident.require_encode_subject()?;
+    let mut request = ReextractRequest::new(memory_id);
+    ident.scope(&mut request);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (response, metadata) = split_answer(client.reextract(&request, &options).await)?;
+    Ok(lifecycle_response(
+        MemoryReextractResponseDto::from(response),
+        &metadata,
+    ))
+}
+
+fn lifecycle_response<T: Serialize>(value: T, metadata: &Metadata) -> Response {
+    let mut response = Json(value).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    response
 }
 
 /// `POST /v1/recall` — recall memories for a cue.
@@ -60,7 +191,10 @@ pub async fn recall(
     headers: HeaderMap,
     ApiJson(body): ApiJson<RecallBody>,
 ) -> Result<ReceiptJson<RecallResponseDto>, ApiError> {
-    let kind_filter = body.kind_filter().map_err(ApiError::bad_request)?;
+    let invalid_filter = |(field, message): (&str, &str)| ApiError::invalid_field(field, message);
+    let kinds = body.kinds().map_err(invalid_filter)?;
+    let entity = body.entity().map_err(invalid_filter)?;
+    let memory_state = body.state().map_err(invalid_filter)?;
     let claims_cursor = body.claims_cursor().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
@@ -70,22 +204,24 @@ pub async fn recall(
         .include_graph(body.include_graph.unwrap_or(true))
         .include_text(body.include_text.unwrap_or(true));
     if let Some(max) = body.max_results {
-        builder = builder.max_results(max);
+        builder = builder.max_results(max.min(MAX_RECALL_RESULTS));
     }
     if let Some(subject) = body.subject {
         builder = builder.subject(subject);
-    }
-    if let Some(scope) = body.scope {
-        builder = builder.scope(scope.into());
     }
     let mut req = builder.trace(body.include_trace.unwrap_or(false)).build();
     req.confidence_threshold = body
         .confidence_threshold
         .unwrap_or(req.confidence_threshold);
-    req.session_filter = body.session_filter;
+    req.session_filter = body
+        .session_filter
+        .map(|sessions| sessions.into_iter().map(DecimalU64::get).collect());
     req.age_bound_unix_nanos = body.age_bound_unix_nanos;
     req.as_of_record_time_unix_nanos = body.as_of_record_time_unix_nanos;
-    req.kind_filter = kind_filter;
+    req.kinds = kinds;
+    req.speaker = body.speaker;
+    req.entity = entity;
+    req.state = memory_state;
     req.salience_floor = body.salience_floor.unwrap_or(req.salience_floor);
     req.want = body.want.map(Into::into);
     req.resolved_cell = body
@@ -98,10 +234,7 @@ pub async fn recall(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.recall_frames(&req, &options).await;
     let (frames, metadata) = split_answer(out)?;
-    let mut spaces = SpaceNames::of(&ident, client.connection());
-    if foreign_spaces(&frames, spaces.own_storage_id()) {
-        spaces = with_namespace_names(spaces, &client, &ident).await;
-    }
+    let spaces = SpaceNames::of(&ident, client.connection());
     Ok(metadata.json(RecallResponseDto::from_frames(
         frames,
         &spaces,
@@ -109,67 +242,114 @@ pub async fn recall(
     )))
 }
 
-/// `spaces` with the other spaces of the request's namespace named, from one
-/// space listing made as the request's identity.
-///
-/// A listing Brain refuses, or one that does not answer within
-/// [`SPACE_NAMES_TIMEOUT`], leaves those spaces unnamed: the recall itself
-/// already succeeded.
-async fn with_namespace_names(
-    spaces: SpaceNames,
-    client: &BrainClient,
-    ident: &ResolvedCredential,
-) -> SpaceNames {
-    let request = SpaceListRequest {
-        limit: 0,
-        act_as: ident.act_as.clone(),
-    };
-    let listing = tokio::time::timeout(
-        SPACE_NAMES_TIMEOUT,
-        client.list_spaces(&request, &CallOptions::default()),
-    )
-    .await;
-    match listing {
-        Ok(Ok(listed)) => spaces.with_listed(
-            ident.namespace(client.connection()),
-            listed.value.spaces.iter().map(|s| s.space.as_str()),
-        ),
-        Ok(Err(error)) => {
-            debug!(%error, "space names for a namespace recall were refused");
-            spaces
-        }
-        Err(_) => {
-            debug!("space names for a namespace recall timed out");
-            spaces
-        }
-    }
-}
-
-/// `GET /v1/memories` — paginated enumeration of the caller's memories.
-/// Not RECALL: no cue, no ranking. Walks the tenant timeline newest-first and
-/// returns a page plus an opaque keyset cursor.
+/// `GET /v1/memories` — filter the caller's space in creation order.
 pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<MemoryListQuery>,
-) -> Result<ReceiptJson<MemoryListPageDto>, ApiError> {
-    let mut req = query.to_request().map_err(ApiError::bad_request)?;
+) -> Result<Response, ApiError> {
+    let mut req = query
+        .into_request()
+        .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
     let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.memory_list_frames(&req, &options).await;
-    let (frames, metadata) = split_answer(out)?;
+    let out = client.memory_list(&req, &options).await;
+    let (page, metadata) = split_answer(out)?;
     let spaces = SpaceNames::of(&ident, client.connection());
-    Ok(metadata.json(MemoryListPageDto::from_frames(frames, spaces.own_id())))
+    let mut response = Json(MemoryListPageDto::new(page, spaces.own_id())).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }
 
-/// `GET /v1/memories/{id}/inspect` — one memory's durable write-artifact
-/// bundle (embedding vector, stored record, analyzed keyword terms, extracted
-/// graph) + its text. An id that does not exist under the caller's scope is a
-/// `404`, mapped from Brain's `MemoryNotFound` like every other single-resource
-/// read here.
+/// `GET /v1/memories/{id}` — fetch canonical detail in the caller's space.
+pub async fn detail(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<ReceiptJson<MemoryDetailDto>, ApiError> {
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
+    }
+    let memory_id = parse_memory_id(&id)
+        .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+    let ident = state.resolve(&headers).await?;
+    let mut req = MemoryGetRequest {
+        memory_id,
+        act_as: None,
+    };
+    ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
+
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (detail, metadata) = split_answer(client.memory_get(&req, &options).await)?;
+    let spaces = SpaceNames::of(&ident, client.connection());
+    Ok(metadata.json(MemoryDetailDto::new(detail, spaces.own_id().to_owned())))
+}
+
+/// `GET /v1/memories/{id}/history` — read memory changes in chronological order.
+pub async fn history(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<MemoryHistoryQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request(&id)?;
+    let ident = state.resolve(&headers).await?;
+    ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (page, metadata) = split_answer(client.memory_history(&req, &options).await)?;
+    let mut response = Json(MemoryHistoryPageDto::from(page)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
+}
+
+/// `GET /v1/memories/{id}/similar` — rank live peers in the caller's space.
+pub async fn similar(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<MemorySimilarQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request(&id)?;
+    let ident = state.resolve(&headers).await?;
+    ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (page, metadata) = split_answer(client.memory_similar(&req, &options).await)?;
+    let spaces = SpaceNames::of(&ident, client.connection());
+    let mut response = Json(MemorySimilarPageDto::new(page, spaces.own_id())).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
+}
+
+/// `GET /v1/memories/{id}/related` — read related memories grouped by relationship.
+pub async fn related(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiQuery(query): ApiQuery<MemoryRelatedQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request(&id)?;
+    let ident = state.resolve(&headers).await?;
+    ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (page, metadata) = split_answer(client.memory_related(&req, &options).await)?;
+    let spaces = SpaceNames::of(&ident, client.connection());
+    let mut response = Json(MemoryRelatedPageDto::new(page, spaces.own_id())).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
+}
+
+/// `GET /v1/memories/{id}/inspect` — read one memory's bounded anatomy.
 pub async fn inspect(
     State(state): State<EdgeState>,
     headers: HeaderMap,
@@ -177,11 +357,11 @@ pub async fn inspect(
     ApiQuery(query): ApiQuery<MemoryInspectQuery>,
 ) -> Result<ReceiptJson<MemoryInspectDto>, ApiError> {
     let wire_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
-    let ident = state.resolve(&headers).await?;
     let mut req = query.into_request(wire_id)?;
-    let client = state.client_for(&ident.credential).await?;
-
+    let include_vector = req.include.contains(&MemoryInspectInclude::Vector);
+    let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);
+    let client = state.client_for(&ident.credential).await?;
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.memory_inspect(&req, &options).await;
     let (resp, metadata) = split_answer(out).map_err(|error| {
@@ -191,7 +371,7 @@ pub async fn inspect(
             error
         }
     })?;
-    Ok(metadata.json(MemoryInspectDto::from(resp)))
+    Ok(metadata.json(MemoryInspectDto::new(resp, include_vector)))
 }
 
 /// `DELETE /v1/memories` — forget a memory.
@@ -199,7 +379,7 @@ pub async fn forget(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<ForgetBody>,
-) -> Result<ReceiptJson<ForgetResponseDto>, ApiError> {
+) -> Result<Response, ApiError> {
     let id = body.parse_id().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
     let client = state.client_for(&ident.credential).await?;
@@ -213,7 +393,7 @@ pub async fn forget(
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.forget(&req, &options).await;
     let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(ForgetResponseDto::from(resp)))
+    Ok(lifecycle_response(ForgetResponseDto::from(resp), &metadata))
 }
 
 /// `POST /v1/memories/vector` — store a memory with a caller-supplied

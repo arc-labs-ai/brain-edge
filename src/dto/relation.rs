@@ -5,6 +5,7 @@
 //! Typed relation and entity IDs are canonical UUID strings. Open projections
 //! are identified by their source assertion and projection ordinal.
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, GenericRelationIdentity, GenericRelationSlot, Modality, OpenRelationLabel,
     Polarity, Recurrence, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
@@ -558,9 +559,10 @@ pub struct CreateRelationBody {
     /// Which extractor to attribute it to. `0` = written directly.
     #[serde(default)]
     pub extractor_id: u32,
-    /// Session to attribute it to. `0` = the default session.
+    /// Session to attribute it to as a canonical decimal string.
+    /// `"0"` = the default session.
     #[serde(default)]
-    pub session_id: u64,
+    pub session_id: DecimalU64,
     /// Memory ids this edge rests on (128-bit decimal strings). In a space
     /// created with `SPACE_CREATE`, 1–8 ids, each naming an active memory.
     #[serde(default)]
@@ -621,7 +623,7 @@ impl CreateRelationBody {
             confidence: self.confidence,
             valid_from_unix_nanos: self.valid_from_unix_nanos,
             valid_to_unix_nanos: self.valid_to_unix_nanos,
-            session_id: self.session_id,
+            session_id: self.session_id.get(),
 
             act_as: None,
         })
@@ -736,6 +738,33 @@ mod relation_authoring_tests {
     use super::*;
     use brain_db_sdk::wire::types::TypedRelationView;
 
+    #[test]
+    fn create_maps_a_canonical_decimal_session_id() {
+        let body_json = |id: &str| {
+            format!(
+                r#"{{"relation_type":"works_at","from_entity":"{FROM}","to_entity":"{TO}","session_id":{id}}}"#
+            )
+        };
+        let body: CreateRelationBody =
+            serde_json::from_str(&body_json(r#""9007199254740993""#)).unwrap();
+        let req = body.to_request().unwrap();
+        assert_eq!(req.session_id, 9_007_199_254_740_993);
+        assert!(req.act_as.is_none());
+    }
+
+    #[test]
+    fn create_refuses_invalid_session_ids() {
+        for id in ["7", r#""07""#] {
+            let json = format!(
+                r#"{{"relation_type":"works_at","from_entity":"{FROM}","to_entity":"{TO}","session_id":{id}}}"#
+            );
+            assert!(
+                serde_json::from_str::<CreateRelationBody>(&json).is_err(),
+                "{json}"
+            );
+        }
+    }
+
     const FROM: &str = "019faf38-50c7-7820-9048-980d79a1aa27";
     const TO: &str = "019faf38-50c7-7820-9048-980d79a1aa28";
     const RID: &str = "019faf38-50f1-7202-a06f-fc0f4a810aad";
@@ -750,7 +779,7 @@ mod relation_authoring_tests {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             extractor_id: 0,
-            session_id: 0,
+            session_id: DecimalU64::default(),
             evidence: Vec::new(),
             properties: None,
         }

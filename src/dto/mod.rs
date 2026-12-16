@@ -27,6 +27,7 @@
 //!   absent cursor means there is no further page.
 //! - **Timestamps** are integers named for their unit, `<name>_unix_nanos`.
 
+mod decimal;
 pub mod entity;
 pub mod graph;
 pub mod identity;
@@ -44,6 +45,8 @@ pub mod statement;
 pub mod subscribe;
 
 use brain_db_sdk::wire::types::WireMemoryId;
+
+pub use decimal::DecimalU64;
 
 /// Parse a comma-separated list, skipping empty items.
 pub fn csv<T, F>(raw: Option<&String>, parse: F) -> Result<Option<Vec<T>>, String>

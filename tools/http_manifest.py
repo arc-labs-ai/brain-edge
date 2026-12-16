@@ -121,20 +121,19 @@ def parse_routes(text: str) -> list[dict]:
 #   -> Result<Json<R>, ApiError>                     a plain JSON response
 #   -> Result<(StatusCode, Json<R>), ApiError>       201-vs-200 on an idempotent create
 #   -> Result<Sse<SseStream<R>>, ApiError>           a Server-Sent Events stream
-#   -> Result<Response, ApiError>                    an opaque byte passthrough
+#   -> Result<Response, ApiError>                    a JSON DTO or an opaque byte passthrough
 #
 # `Json` may be written qualified (`axum::response::Json<R>`), which is how
 # `llm_proxy::resolve` writes it — that route was reported unparsed purely
 # because the path prefix was not allowed for, and it carries an ordinary
 # JSON DTO like any other.
 #
-# The `Response` arm is the broker's proxy to OpenAI and Anthropic. Those
-# bodies are those providers' shapes, not ours, so there is no DTO to record
-# — but "this route is a passthrough" is a fact about the contract, while
-# "the parser could not read this" is a defect. Recording it as the former
-# keeps `unparsed` meaningful: contract/SOURCE.txt makes a non-empty
-# unparsed list the signal that the manifest is not to be trusted, and three
-# permanent entries would have retired that signal by making it always true.
+# A bare `Response` names its JSON DTO at the construction site, either
+# directly (`Json(Dto::from(..))`) or through a local wrapper that renders its
+# argument with `Json(arg).into_response()`. A `Response` that constructs no
+# JSON value is the broker's proxy to OpenAI and Anthropic: those bodies are
+# the providers' shapes, not ours, so the route is recorded as a passthrough
+# rather than left unparsed.
 SIGNATURE = re.compile(
     r"\s*\((?P<args>.*?)\)\s*->\s*Result<\s*"
     r"(?:"
@@ -142,7 +141,7 @@ SIGNATURE = re.compile(
     r"|(?:\(\s*HeaderMap\s*,\s*)?(?:Extension<[^>]*>\s*,\s*)?"
     r"Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*,?\s*\)?"
     r"|(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_json>\w+)>"
-    r"|(?P<passthrough>Response)\s*,"
+    r"|(?P<raw_response>Response)\s*,\s*ApiError>\s*\{"
     r")",
     re.S,
 )
@@ -160,9 +159,46 @@ HANDLER_SPLIT = re.compile(r"pub async fn (\w+)")
 JSON_ARG = re.compile(r"(?:Api)?Json\((?:\w+)\):\s*(?:Api)?Json<(\w+)>")
 QUERY_ARG = re.compile(r"(?:Api)?Query\((?:\w+)\):\s*(?:Api)?Query<(\w+)>")
 
+JSON_VALUE = re.compile(r"\bJson\s*\(")
+RESPONSE_HELPER = re.compile(
+    r"^fn (\w+)<[^>]+>\(\s*(\w+)\s*:[^)]*\)\s*->\s*Response\s*\{",
+    re.M,
+)
+DTO_VALUE = re.compile(r"\s*(?:\w+::)*([A-Z]\w*)\s*(?:\{|::\s*\w+\s*\()")
+
+
+def block_body(text: str, start: int) -> str:
+    """The body of the block whose `{` ends just before `start`."""
+    body, _ = group(text[start - 1:])
+    return body
+
+
+def json_response_type(body: str, constructors: re.Pattern, handler: str) -> str | None:
+    types = set()
+    for constructor in constructors.finditer(body):
+        dto = DTO_VALUE.match(body, constructor.end())
+        if dto is None:
+            raise ValueError(f"{handler}: cannot resolve JSON response DTO")
+        types.add(dto[1])
+    if len(types) > 1:
+        raise ValueError(f"{handler}: multiple JSON response DTOs: {', '.join(sorted(types))}")
+    return next(iter(types), None)
+
 
 def parse_handlers(text: str, module: str) -> dict[str, dict]:
     out: dict[str, dict] = {}
+    text = strip_line_comments(text)
+    wrappers = [
+        re.escape(helper[1])
+        for helper in RESPONSE_HELPER.finditer(text)
+        if re.search(
+            rf"{JSON_VALUE.pattern}\s*{re.escape(helper[2])}\s*\)\s*\.into_response\(",
+            block_body(text, helper.end()),
+        )
+    ]
+    constructors = re.compile("|".join([JSON_VALUE.pattern] + [
+        rf"\bOk\s*\(\s*(?:\w+::)*{wrapper}\s*\(" for wrapper in wrappers
+    ]))
     marks = list(HANDLER_SPLIT.finditer(text))
     for i, m in enumerate(marks):
         # Everything up to the next `pub async fn`, so a match can never
@@ -180,18 +216,23 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
             "query": query.group(1) if query else None,
             "response": sse or sig.group("resp_created") or sig.group("resp_json"),
         }
-        if sig.group("passthrough"):
-            # No DTO either way: the request body is whatever the provider
-            # takes and the response is whatever it returns.
-            entry["request_body"] = None
-            entry["streaming"] = "passthrough"
+        handler = f"{module}::{m.group(1)}"
+        if sig.group("raw_response"):
+            entry["response"] = json_response_type(
+                block_body(text, sig.end()), constructors, handler
+            )
+            if entry["response"] is None:
+                # No DTO either way: the request body is whatever the provider
+                # takes and the response is whatever it returns.
+                entry["request_body"] = None
+                entry["streaming"] = "passthrough"
         if sse:
             # A streaming route is not a JSON route that happens to be slow:
             # the client needs a reader, `response` is the type of EACH frame
             # rather than of the body, and the body never ends on its own. The
             # SDK checkers have to be able to tell the two apart.
             entry["streaming"] = "sse"
-        out[f"{module}::{m.group(1)}"] = entry
+        out[handler] = entry
     return out
 
 
@@ -311,7 +352,7 @@ def rust_shape(ty: str) -> str:
     path = RUST_PATH.fullmatch(ty)
     if path:
         ty = path[1]
-    if ty in ("String", "str", "&str", "&'static str"):
+    if ty in ("DecimalU64", "String", "str", "&str", "&'static str"):
         return "string"
     if ty == "bool":
         return ty
@@ -453,7 +494,7 @@ def parse_declarations(text: str) -> tuple[dict, dict, dict, list[str]]:
             serde = serde_attrs(attrs)
             header = text[end:].lstrip()
             params = []
-            if kind == "struct" and header.startswith("<"):
+            if header.startswith("<"):
                 raw, header = group(header)
                 params = parts(raw)
                 if not params or len(params) != len(set(params)) or any(
@@ -468,6 +509,8 @@ def parse_declarations(text: str) -> tuple[dict, dict, dict, list[str]]:
                 raise ValueError("duplicate declaration")
             if kind == "enum" and header.startswith("{"):
                 enums[name] = {"variants": variants(body, serde), "serde": serde}
+                if params:
+                    enums[name]["parameters"] = params
             elif kind == "struct" and header.startswith("{") and not serde.get("transparent"):
                 dtos[name] = fields(body)
                 if serde:
@@ -509,7 +552,8 @@ def load_borrowed(path: Path) -> tuple[dict, dict]:
     dtos, enums = data["dtos"], data["enums"]
     if set(dtos) & set(enums):
         raise ValueError("a borrowed declaration is both a DTO and an enum")
-    for group, members_key, extra in ((dtos, "fields", {"parameters"}), (enums, "variants", {"shape"})):
+    for group, members_key, extra in ((dtos, "fields", {"parameters"}),
+                                      (enums, "variants", {"shape", "parameters"})):
         for name, entry in group.items():
             if (not re.fullmatch(IDENT, name) or name in SCALARS or not isinstance(entry, dict)
                     or set(entry) - (extra | {members_key, "serde", "source"})
@@ -556,7 +600,11 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
     borrowed = borrowed_dtos | borrowed_enums
     for name in sorted(set(borrowed) & (local.keys() | aliases.keys())):
         unparsed.append(f"borrowed declaration `{name}` conflicts with a local declaration")
-    templates = {name: dtos.pop(name) for name, entry in local.items() if entry.get("parameters")}
+    enum_templates = {name for name, entry in enums.items() if entry.get("parameters")}
+    templates = {
+        name: (enums if name in enum_templates else dtos).pop(name)
+        for name, entry in local.items() if entry.get("parameters")
+    }
     definitions = borrowed | templates
     seen = set()
 
@@ -603,7 +651,8 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
             seen.add(concrete)
             result = deepcopy(entry)
             result.pop("parameters", None)
-            target = dtos if name in borrowed_dtos or name in templates else enums
+            is_enum = name in borrowed_enums or name in enum_templates
+            target = enums if is_enum else dtos
             target[concrete] = result
             walk(concrete, result, dict(zip(params, args)), expanding | {name})
         return concrete

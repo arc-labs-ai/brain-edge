@@ -1,25 +1,19 @@
 //! Session-lifecycle request/response DTOs — the public JSON contract for the
-//! `/v1/sessions` verbs (provision, list, erase).
+//! `/v1/sessions` operations.
 //!
-//! A session is a conversation-scoped grouping inside a space
-//! (`SESSION_CREATE` / `SESSION_LIST` / `SESSION_DELETE`, opcodes `0x0073`–
-//! `0x0075`). Like the space verbs, these run against the caller's effective
-//! space, resolved from `act_as`; unlike them, a session has an id of its own,
-//! so create and delete name one.
+//! A session groups memories inside the caller's effective space.
 //!
-//! A session id is a `u64` on the wire and a JSON number here — NOT a UUID.
-//! It is the same id `EncodeBody.session` already carries, so a memory and the
-//! session it was written into share one representation.
-//!
-//! Each response names its space as `GET /v1/whoami` does: `space_id` is the
-//! id the deployment names the space by. Brain's storage id never appears.
+//! Session ids are `u64` on the native wire. The single-session resource
+//! uses a decimal string for its id and a JSON number for its memory count.
+//! Collection and mutation responses name the space as `GET /v1/whoami` does.
 
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
     SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
-    SessionListRequest, SessionListResponse,
+    SessionListRequest, SessionListResponse, SessionView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +28,9 @@ pub struct CreateSessionBody {
     /// The session id to provision. Client-chosen so a caller can make its
     /// own conversation id the session id rather than keeping a mapping; the
     /// op is idempotent on it.
-    pub session_id: u64,
+    /// Canonical decimal string; `"0"` = the default session.
+    #[serde(default)]
+    pub session_id: DecimalU64,
     /// Optional human label.
     #[serde(default)]
     pub title: Option<String>,
@@ -45,7 +41,7 @@ impl CreateSessionBody {
     #[must_use]
     pub fn to_request(&self) -> SessionCreateRequest {
         SessionCreateRequest {
-            session_id: self.session_id,
+            session_id: self.session_id.get(),
             title: self.title.clone(),
 
             act_as: None,
@@ -93,7 +89,8 @@ pub fn delete_session_request(id: u64, query: &DeleteSessionQuery) -> SessionDel
 pub struct SessionProvisionDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    pub session_id: u64,
+    /// Session ID as a decimal string.
+    pub session_id: String,
     /// Whether THIS call created it; the op is idempotent.
     pub created: bool,
     pub created_at_unix_nanos: u64,
@@ -107,7 +104,7 @@ impl SessionProvisionDto {
     pub fn for_identity(ident: &ResolvedCredential, r: SessionCreateResponse) -> Self {
         Self {
             space_id: ident.public_space_id(&uuid_string(&r.space_id)),
-            session_id: r.session_id,
+            session_id: r.session_id.to_string(),
             created: r.created,
             created_at_unix_nanos: r.created_at_unix_nanos,
             last_active_unix_nanos: r.last_active_unix_nanos,
@@ -117,8 +114,31 @@ impl SessionProvisionDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SessionDetailDto {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub memory_count: u32,
+    pub created_at: u64,
+    pub last_active: u64,
+}
+
+impl From<SessionView> for SessionDetailDto {
+    fn from(session: SessionView) -> Self {
+        Self {
+            session_id: session.session_id.to_string(),
+            title: session.title,
+            memory_count: session.memory_count,
+            created_at: session.created_at_unix_nanos,
+            last_active: session.last_active_unix_nanos,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct SessionSummaryDto {
-    pub session_id: u64,
+    /// Session ID as a decimal string.
+    pub session_id: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
     pub title: Option<String>,
@@ -142,7 +162,7 @@ impl ListSessionsResponseDto {
                 .sessions
                 .into_iter()
                 .map(|s| SessionSummaryDto {
-                    session_id: s.session_id,
+                    session_id: s.session_id.to_string(),
                     created_at_unix_nanos: s.created_at_unix_nanos,
                     last_active_unix_nanos: s.last_active_unix_nanos,
                     title: s.title,
@@ -157,7 +177,8 @@ impl ListSessionsResponseDto {
 pub struct SessionErasedDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    pub session_id: u64,
+    /// Session ID as a decimal string.
+    pub session_id: String,
     /// `false` when the session had no row — already erased, or never written
     /// to.
     pub existed: bool,
@@ -170,7 +191,7 @@ impl SessionErasedDto {
     pub fn for_identity(ident: &ResolvedCredential, r: SessionDeleteResponse) -> Self {
         Self {
             space_id: ident.public_space_id(&uuid_string(&r.space_id)),
-            session_id: r.session_id,
+            session_id: r.session_id.to_string(),
             existed: r.existed,
             memories_forgotten: r.memories_forgotten,
         }
@@ -182,15 +203,25 @@ mod session_tests {
     use super::*;
 
     #[test]
-    fn create_takes_the_caller_s_own_id_verbatim() {
-        let req = CreateSessionBody {
-            session_id: 42,
-            title: Some("  planning  ".into()),
-        }
-        .to_request();
-        assert_eq!(req.session_id, 42, "client-chosen, so it is not remapped");
-        assert_eq!(req.title.as_deref(), Some("  planning  "));
+    fn create_maps_a_canonical_decimal_session_id() {
+        let body_json = |id: &str| format!(r#"{{"title":"  planning  ","session_id":{id}}}"#);
+        let body: CreateSessionBody =
+            serde_json::from_str(&body_json(r#""9007199254740993""#)).unwrap();
+        let req = body.to_request();
+        assert_eq!(req.session_id, 9_007_199_254_740_993);
         assert!(req.act_as.is_none());
+        assert_eq!(req.title.as_deref(), Some("  planning  "));
+    }
+
+    #[test]
+    fn create_refuses_invalid_session_ids() {
+        for id in ["7", r#""07""#] {
+            let json = format!(r#"{{"title":"  planning  ","session_id":{id}}}"#);
+            assert!(
+                serde_json::from_str::<CreateSessionBody>(&json).is_err(),
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -231,7 +262,7 @@ mod session_tests {
     }
 
     #[test]
-    fn a_session_id_is_a_number_not_a_uuid() {
+    fn a_session_id_is_a_decimal_string() {
         let dto = SessionProvisionDto::for_identity(
             &self_host(),
             SessionCreateResponse {
@@ -243,10 +274,8 @@ mod session_tests {
                 memory_count: 0,
             },
         );
-        // The same representation `EncodeBody.session` carries, so a memory
-        // and the session it was written into share one id form.
         let json = serde_json::to_value(&dto).unwrap();
-        assert_eq!(json["session_id"], serde_json::json!(9));
+        assert_eq!(json["session_id"], "9");
         assert!(
             json["space_id"].as_str().unwrap().contains('-'),
             "a space id IS a uuid, unlike the session id beside it"
