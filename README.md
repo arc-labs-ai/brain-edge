@@ -427,8 +427,11 @@ and `graph` sizes.
 Space status returns counts as JSON numbers and `settled` as a boolean.
 `accepted_write_lsn`, `settled_through_lsn` and each failure's `write_lsn` are
 decimal strings. `first_failure` and `latest_failure` are null or
-`{ write_lsn, member, stage, cause }`. `member` is numeric. Stage and cause
-names use snake_case, such as `statement_indexing` and `retry_exhausted`.
+`{ write_lsn, member, stage, cause, at_unix_nanos, memory_id }`. `member` is
+numeric. Stage and cause names use snake_case, such as `statement_indexing`
+and `retry_exhausted`. `at_unix_nanos` is the failure time as a JSON number
+in nanoseconds since the Unix epoch. `memory_id` is a decimal string. Each
+field is explicitly null when its value is unavailable.
 
 #### Scope and errors for memory, session and space reads
 

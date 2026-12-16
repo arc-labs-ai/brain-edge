@@ -516,6 +516,8 @@ pub struct SpaceStatusFailureDto {
     pub member: u32,
     pub stage: &'static str,
     pub cause: &'static str,
+    pub at_unix_nanos: Option<u64>,
+    pub memory_id: Option<String>,
 }
 
 impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
@@ -538,6 +540,8 @@ impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
                 LifecycleFailureCause::PublicationFailed => "publication_failed",
                 LifecycleFailureCause::InvalidData => "invalid_data",
             },
+            at_unix_nanos: value.at_unix_nanos,
+            memory_id: value.memory_id.map(|id| id.to_string()),
         }
     }
 }
