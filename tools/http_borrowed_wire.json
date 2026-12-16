@@ -342,6 +342,12 @@
         },
         {
           "name": "UnresolvedTimeAnchor"
+        },
+        {
+          "name": "SlotQuoteNotFound"
+        },
+        {
+          "name": "SlotQuoteAmbiguous"
         }
       ]
     },
@@ -981,8 +987,8 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "9dc8a17aede887398482fe77cecb34ec080a2710",
-      "sha256": "97173ebf430eb17fe436d6036d2be69560317b991dc71d82b24a6edcb54e12b9"
+      "revision": "38e8c4feec6e5dcadd4b8a6a0d887ac03c799903",
+      "sha256": "41a80a916c5fd8117f705afe76966ce3861bc82e36322ffff2bcf3a1598b1e5f"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
