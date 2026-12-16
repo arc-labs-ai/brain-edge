@@ -832,6 +832,7 @@ fn statement_recall_hit() -> MemoryResult {
             ordinal: 2,
             source: MatchedQuestionSourceWire::Hyde,
             text: "How do I enable dark mode?".into(),
+            answer_range: brain_db_sdk::wire::types::InspectTextRangeWire { start: 0, end: 9 },
         }),
         matched_statements: vec![
             MatchedStatement {
@@ -3443,7 +3444,10 @@ async fn memories_recall_forwards_filters_and_projects_question() {
 
     let first = &body["memories"][0];
     let second = &body["memories"][1];
-    let question = json!({"ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?"});
+    let question = json!({
+        "ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?",
+        "answer_range": {"start": 0, "end": 9}
+    });
     assert_eq!(first["memory_id"], "170");
     assert_eq!(first["session_id"], WIDE_SESSION_DECIMAL);
     assert_eq!(first.get("session_ordinal"), Some(&serde_json::Value::Null));
@@ -8304,6 +8308,21 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["trace"]["resolution"]["outcome"], "not_declared");
     assert_eq!(body["trace"]["embed"]["query_hedge_fired"], false);
     assert_eq!(body["trace"]["embed"]["query_hedge_won"], false);
+    assert_eq!(
+        body["trace"]["retrievers"]
+            .as_array()
+            .expect("retrievers")
+            .iter()
+            .map(|retriever| (retriever["name"].clone(), retriever["lane"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("lexical"), json!("memory_lexical")),
+            (json!("semantic"), json!("semantic")),
+            (json!("statement"), json!("statement_lexical")),
+            (json!("statement"), json!("hype")),
+        ],
+        "every traced retriever names its lane, so the answered-question lane is visible"
+    );
     // The hit lives in a space that is not the request's own and that no
     // name Brain lists derives, so its space is unnamed rather than Brain's
     // storage id.
@@ -8314,7 +8333,10 @@ async fn passthrough_recall_keeps_every_field() {
             "confidence": 0.8, "salience_now": 0.5, "kind": "semantic", "score": 4.25,
             "lifecycle": {"state": "current"}, "pipeline": {"state": "settled"},
             "counts": {"state": "unknown", "reason": "unavailable"}, "session_ordinal": null,
-            "matched_question": {"ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?"},
+            "matched_question": {
+                "ordinal": 2, "source": "hyde", "text": "How do I enable dark mode?",
+                "answer_range": {"start": 0, "end": 9}
+            },
             "space_id": null, "session_id": WIDE_SESSION_DECIMAL,
             "ingested_at": "1",
             "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
@@ -8359,7 +8381,13 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
     serde_json::from_value(json!({
         "occurrence": {"seeds": 2, "admissions": 1, "visited": 9, "cap": "peers"},
         "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1},
-        "retrievers": [], "space_reads": [],
+        "retrievers": [
+            {"name": 1, "lane": "memory_lexical", "status": 0, "status_detail": "", "latency_ms": 0.5, "candidate_count": 1, "candidates": []},
+            {"name": 0, "lane": "semantic", "status": 0, "status_detail": "", "latency_ms": 0.25, "candidate_count": 1, "candidates": []},
+            {"name": 3, "lane": "statement_lexical", "status": 0, "status_detail": "limit=834", "latency_ms": 0.0, "candidate_count": 1, "candidates": []},
+            {"name": 3, "lane": "hype", "status": 0, "status_detail": "limit=83", "latency_ms": 0.0, "candidate_count": 1, "candidates": []}
+        ],
+        "space_reads": [],
         "filter_chain": {
             "before": 2, "after_type": 2, "after_temporal": 2, "after_confidence": 2,
             "after_tombstone": 2, "after_supersession": 2, "after_as_of": 2, "after_limit": 2,

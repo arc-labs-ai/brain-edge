@@ -245,6 +245,11 @@
           "name": "text",
           "serde": {},
           "shape": "string"
+        },
+        {
+          "name": "answer_range",
+          "serde": {},
+          "shape": "InspectTextRangeWire"
         }
       ],
       "serde": {
@@ -1280,6 +1285,46 @@
         }
       ]
     },
+    "RecallTraceLane": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "variants": [
+        {
+          "name": "Semantic"
+        },
+        {
+          "name": "MemoryLexical"
+        },
+        {
+          "name": "StatementLexical"
+        },
+        {
+          "name": "StatementVector"
+        },
+        {
+          "name": "Hype"
+        },
+        {
+          "name": "StatementSubject"
+        },
+        {
+          "name": "ReverseIndex"
+        },
+        {
+          "name": "TypedGraph"
+        },
+        {
+          "name": "OccurrenceWalk"
+        },
+        {
+          "name": "Coverage"
+        },
+        {
+          "name": "Hydration"
+        }
+      ]
+    },
     "Recurrence": {
       "serde": {
         "rename_all": "snake_case"
@@ -1401,8 +1446,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "fe90349ea407630e69282146d755a5d10eb7ff97",
-    "sha256": "b3fc73370f54308e82cbfe88addc35b046963c61216e0f70a448b1ac422519b0"
+    "revision": "c715df43b00e51813a09d024cf8ba0039dfa2448",
+    "sha256": "6f225e4bd5e736b54aa03c52670b5058dc6eab22d8e30441cdb0b16785d5a2fc"
   },
   "sources": {
     "assertion": {

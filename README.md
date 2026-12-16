@@ -160,8 +160,11 @@ Each hit carries:
   the hit (`semantic`, `lexical`, `graph`, `statement`).
 - `matched_statements` is an array of `{ text, subject, event_at_unix_nanos }`
   with nullable event times. It is empty when no statements matched.
-  `matched_question` is null or `{ ordinal, source, text }` with a numeric
-  ordinal and source `hyde` or `turn`.
+  `matched_question` is null or `{ ordinal, source, text, answer_range }`: the
+  stored answered question that brought the hit into the recall, its numeric
+  ordinal among the memory's stored questions, source `hyde` or `turn`, and
+  `answer_range: { start, end }`, the byte range of the memory text that
+  answers it.
 - `exchange` contains one to three turns in session order, each with
   `memory_id` (decimal string), `text`, `ingested_at` (decimal string),
   optional `created_at` and `assertion`, nullable `creator` and `matched`.
@@ -171,7 +174,10 @@ Each hit carries:
 With `include_trace: true`, the returned trace contains `matched_questions`
 with one `{ memory_id, question }` entry for each hit with a matched question.
 The ID is a decimal string and `question` is the hit's `matched_question`
-object. The trace also includes `retrievers`, `space_reads`, `filter_chain`,
+object. Each `retrievers` entry names its retriever family (`name`) and its
+`lane` (`memory_lexical`, `semantic`, `statement_lexical`,
+`statement_vector`, `hype`, `typed_graph`, …); the answered-question lane is
+`hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
 `diagnostics` and `occurrence: { seeds, admissions, visited, cap }`. The
 `visited` count includes rejected entries. `cap` is the first traversal cap

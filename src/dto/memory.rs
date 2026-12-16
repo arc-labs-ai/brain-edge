@@ -3444,6 +3444,7 @@ impl RecallTraceDto {
                 .into_iter()
                 .map(|r| RecallTraceRetrieverDto {
                     name: r.name.into(),
+                    lane: r.lane,
                     status: retriever_status(r.status),
                     status_detail: r.status_detail,
                     latency_ms: r.latency_ms,
@@ -3585,6 +3586,9 @@ impl From<RecallTraceAssembly> for RecallTraceAssemblyDto {
 #[derive(Debug, Serialize)]
 pub struct RecallTraceRetrieverDto {
     pub name: RetrieverNameDto,
+    /// The lane this entry reports: several statement lanes share the
+    /// `statement` name, and `hype` is the answered-question lane.
+    pub lane: brain_db_sdk::wire::types::RecallTraceLane,
     pub status: RetrieverStatusDto,
     pub status_detail: String,
     pub latency_ms: f64,
