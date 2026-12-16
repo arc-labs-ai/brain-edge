@@ -12,12 +12,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use brain_db_sdk::wire::types::{
     AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
-    AssertionPredicateView, AssertionTimeAnchorView, AssertionTimeBound, AssertionTimeView,
-    AssertionValueView, Attachment, AttributionAgent, AttributionBasis, AttributionView, Audience,
-    Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity, PromotedAssertion,
-    PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit, QuantityValue,
-    QuantityView, QuestionView, Recurrence, SegmentSource, Source, SourceContext, Span,
-    StructuralSlot, TimePoint, TimePrecision, Zone,
+    AssertionPredicateView, AssertionProperty, AssertionTimeAnchorView, AssertionTimeBound,
+    AssertionTimeView, AssertionValueView, Attachment, AttributionAgent, AttributionBasis,
+    AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
+    PromotedAssertion, PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit,
+    QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, SegmentSource, Source,
+    SourceContext, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -2403,6 +2403,9 @@ pub struct InspectEntityDto {
     pub id: String,
     pub name: Option<String>,
     pub type_qname: String,
+    /// The entity's open kind (`person`, `organization`, `place`, `thing` or
+    /// a user detection label); `null` when no labelled evidence named it.
+    pub kind: Option<String>,
     pub aliases: Vec<String>,
 }
 
@@ -2412,6 +2415,7 @@ impl From<InspectEntityWire> for InspectEntityDto {
             id: uuid_string(&row.id),
             name: row.name,
             type_qname: row.type_qname,
+            kind: row.kind,
             aliases: row.aliases,
         }
     }
@@ -2625,6 +2629,10 @@ pub struct AssertionInspectRowDto {
     pub polarity: Polarity,
     pub modality: Modality,
     pub recurrence: Recurrence,
+    /// The property of the subject whose value the object states, with
+    /// `values` `one` (a later value replaces an earlier one) or `many`
+    /// (values accumulate); `null` when the assertion states none.
+    pub property: Option<AssertionProperty>,
     pub attribution: Vec<AttributionDto>,
     pub links: Vec<AssertionLinkDto>,
     pub nested: bool,
@@ -2651,6 +2659,7 @@ impl From<&AssertionInspectRow> for AssertionInspectRowDto {
             polarity: row.polarity,
             modality: row.modality,
             recurrence: row.recurrence,
+            property: row.property.clone(),
             attribution: row.attribution().iter().cloned().map(Into::into).collect(),
             links: row.links().iter().copied().map(Into::into).collect(),
             nested: row.nested,
@@ -2803,6 +2812,7 @@ impl From<AssertionTimeView> for AssertionTimeDto {
                 .map(|explanation| AssertionTimeExplanationDto {
                     precision: explanation.precision,
                     anchor: explanation.anchor,
+                    reference: explanation.reference,
                 }),
         }
     }
@@ -2812,6 +2822,11 @@ impl From<AssertionTimeView> for AssertionTimeDto {
 struct AssertionTimeExplanationDto {
     precision: Box<str>,
     anchor: Option<Box<str>>,
+    /// The clock relative expressions resolved against: `said_at` (the
+    /// source's said-at) or `ingested_at` (Brain's ingestion time, when the
+    /// source states none); `null` when the cited segments state different
+    /// said-at times.
+    reference: Option<ReferenceBasis>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3537,19 +3552,23 @@ impl From<RecallTraceFilterChain> for RecallTraceFilterChainDto {
     fn from(f: RecallTraceFilterChain) -> Self {
         Self {
             before: f.before,
+            after_salience: f.after_salience,
             after_type: f.after_type,
             after_temporal: f.after_temporal,
             after_confidence: f.after_confidence,
             after_tombstone: f.after_tombstone,
             after_supersession: f.after_supersession,
             after_as_of: f.after_as_of,
+            after_summary: f.after_summary,
             after_limit: f.after_limit,
+            dropped_by_salience: trace_items(f.dropped_by_salience),
             dropped_by_type: memory_ids(f.dropped_by_type),
             dropped_by_temporal: memory_ids(f.dropped_by_temporal),
             dropped_by_confidence: memory_ids(f.dropped_by_confidence),
             dropped_by_tombstone: memory_ids(f.dropped_by_tombstone),
             dropped_by_supersession: trace_items(f.dropped_by_supersession),
             dropped_by_as_of: trace_items(f.dropped_by_as_of),
+            dropped_by_summary: trace_items(f.dropped_by_summary),
             dropped_by_limit: trace_items(f.dropped_by_limit),
         }
     }
@@ -3689,22 +3708,32 @@ fn read_strategy(s: RecallTraceReadStrategy) -> ReadStrategyDto {
 }
 
 /// How the candidate set narrowed, step by step, and what each step dropped.
+/// `before` counts every fused candidate; each one is either returned or
+/// named in exactly one `dropped_by_*` list (each list holds at most 64 ids,
+/// the counts are exact).
 #[derive(Debug, Serialize)]
 pub struct RecallTraceFilterChainDto {
     pub before: u32,
+    /// Candidates whose salience at the read time reaches the recall's floor.
+    pub after_salience: u32,
     pub after_type: u32,
     pub after_temporal: u32,
     pub after_confidence: u32,
     pub after_tombstone: u32,
     pub after_supersession: u32,
     pub after_as_of: u32,
+    /// Candidates left once every consolidated memory whose sources all rank
+    /// ahead of it is withheld.
+    pub after_summary: u32,
     pub after_limit: u32,
+    pub dropped_by_salience: Vec<TraceItemDto>,
     pub dropped_by_type: Vec<String>,
     pub dropped_by_temporal: Vec<String>,
     pub dropped_by_confidence: Vec<String>,
     pub dropped_by_tombstone: Vec<String>,
     pub dropped_by_supersession: Vec<TraceItemDto>,
     pub dropped_by_as_of: Vec<TraceItemDto>,
+    pub dropped_by_summary: Vec<TraceItemDto>,
     pub dropped_by_limit: Vec<TraceItemDto>,
 }
 
@@ -4843,20 +4872,30 @@ mod recall_trace_tests {
                 retrievers: Vec::new(),
                 space_reads: Vec::new(),
                 filter_chain: RecallTraceFilterChain {
-                    before: 9,
-                    after_type: 9,
-                    after_temporal: 9,
-                    after_confidence: 9,
-                    after_tombstone: 9,
-                    after_supersession: 4,
-                    after_as_of: 4,
+                    before: 11,
+                    after_salience: 10,
+                    after_type: 10,
+                    after_temporal: 10,
+                    after_confidence: 10,
+                    after_tombstone: 10,
+                    after_supersession: 5,
+                    after_as_of: 5,
+                    after_summary: 4,
                     after_limit: 4,
+                    dropped_by_salience: vec![RecallTraceDroppedId {
+                        kind: RankedItemKindWire::Memory,
+                        id: 3,
+                    }],
                     dropped_by_type: Vec::new(),
                     dropped_by_temporal: Vec::new(),
                     dropped_by_confidence: Vec::new(),
                     dropped_by_tombstone: Vec::new(),
                     dropped_by_supersession: Vec::new(),
                     dropped_by_as_of: Vec::new(),
+                    dropped_by_summary: vec![RecallTraceDroppedId {
+                        kind: RankedItemKindWire::Memory,
+                        id: 5,
+                    }],
                     dropped_by_limit: Vec::new(),
                 },
                 rerank: None,
@@ -4924,6 +4963,16 @@ mod recall_trace_tests {
         );
         assert_eq!(json["embed"]["query_hedge_fired"], true);
         assert_eq!(json["embed"]["query_hedge_won"], true);
+        assert_eq!(json["filter_chain"]["after_salience"], 10);
+        assert_eq!(json["filter_chain"]["after_summary"], 4);
+        assert_eq!(
+            json["filter_chain"]["dropped_by_salience"],
+            serde_json::json!([{"kind": "memory", "id": "3"}])
+        );
+        assert_eq!(
+            json["filter_chain"]["dropped_by_summary"],
+            serde_json::json!([{"kind": "memory", "id": "5"}])
+        );
     }
 
     /// A hedge that never fired still reports both flags, as `false`.

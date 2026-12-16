@@ -179,7 +179,14 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `statement_vector`, `hype`, `typed_graph`, …); the answered-question lane is
 `hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
-`diagnostics` and `occurrence: { seeds, admissions, visited, cap }`. The
+`diagnostics` and `occurrence: { seeds, admissions, visited, cap }`.
+`filter_chain.before` counts every fused candidate, and the `after_*` counts
+follow the steps in order: `salience` (the recall's salience floor), `type`,
+`temporal`, `confidence`, `tombstone`, `supersession`, `as_of`, `summary`
+(a consolidated memory withheld because every source it derives from ranks
+ahead of it) and `limit`. Every fused candidate is either returned or named in
+exactly one `dropped_by_*` list; each list holds at most 64 ids and the counts
+are exact. The
 `visited` count includes rejected entries. `cap` is the first traversal cap
 hit, or null. A space read reports `coverage: "unavailable"` when Brain has
 no resident coverage measurement.
@@ -207,8 +214,9 @@ decimal string `ingested_at`, optional `created_at`, `lifecycle`, `salience_now`
 optional `client_request_id` (the caller-supplied request ID) and `key_id`
 (the authenticated Brain principal's key UUID).
 
-`counts` is `{ state: "exact", value: { statements, entities, relations, links_in, links_out } }`
-or `{ state: "unknown", reason }`.
+`counts` is `{ state: "exact", value: { statements, entities, people, relations, links_in, links_out } }`
+or `{ state: "unknown", reason }`. `people` counts the entities of the
+built-in Person type or of the `person` kind and is included in `entities`.
 `pipeline` is `{ state: "settled" }`, `{ state: "processing", stage? }`,
 `{ state: "failed", stage, cause }` or `{ state: "unknown", reason }`, with
 snake_case stage and cause names. Similar rows share this shape.
@@ -233,6 +241,19 @@ pass it back under the collection's name (`assertions`, `detect_findings`,
 `compose_used`, `compose_unused`, `compose_outcomes`, `admit_outcomes`,
 `admit_downgrades`, `admit_diagnostics`) to resume that collection. `limit` or
 a cursor without `trace=true` is `400 request.invalid`.
+An assertion row's `property` is `null` or `{ name, values }`: the property of
+the subject whose value the object states, with `values` `one` (a later value
+replaces an earlier one) or `many` (values accumulate). A time's optional
+`explanation` carries `precision`, `anchor` and `reference`: `said_at` or
+`ingested_at`, the clock relative expressions resolved against, or `null` when
+the cited segments state different said-at times. Time values are EDTF and
+include time of day (`2026-03-02T09:30`, with `Z` or an offset, and in
+intervals) and yearless dates (`XXXX-03-02`). Entity sections carry each
+entity's open `kind` (nullable). A compose refusal names its `reason` and the
+candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
+`time_precision_mismatch`, `time_duration_mismatch`,
+`time_actual_after_created_at`, `time_unsplit_range`,
+`time_year_from_reference`), not compose refusals.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
@@ -348,9 +369,9 @@ relation and statement ids are **UUID strings**.
 | Method | Path                             | Body / query                                                                 | Returns |
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
 | `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `request.invalid` with a problem detail naming `aliases` |
-| `GET`  | `/v1/entities`                   | `type_id?`, `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100) | `{ entities: [...], count }` |
+| `GET`  | `/v1/entities`                   | `type_id?` (omitted or `0` = every type), `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100), `cursor?` | `{ entities: [...], count, next_cursor? }` — keyset-paged in ascending `(entity_type_id, entity_id)` order; `next_cursor` is an opaque hex token bound to the caller's space, omitted when the listing is exhausted |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
-| `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
+| `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, kind, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `kind` is the open, coarse kind (`person`, `organization`, `place`, `thing` or a user detection label) of the labelled evidence that created the entity, `null` without one; `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
 | `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, max_depth? (≤5, default 3), max_nodes? (≤1000, default 100), include_superseded? }` | `{ paths: [{ steps: [...] }], total_paths, truncated }` |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
@@ -374,11 +395,18 @@ relation and statement ids are **UUID strings**.
 For relation writes, `relation_type` can name an active schema declaration or
 supply the wording of an open relation. When that wording has no matching
 declaration, Brain requires its `definition` and records it as
-`brain:related_to`. Relation detail, lists, traversal and graph export use
-`label.typed` for a stored relation, with `open_label: { text, definition }`
-when it carries open wording. Assertion-projected edges use `label.generic`
-with `slot`, `base_form`, `definition` and `lang`, and identify the projection
-by `assertion_id` and `ordinal`.
+`brain:related_to`. `brain:related_to` is symmetric: an open edge keeps the
+endpoint order its label reads, is traversable from either endpoint, and the
+same label in the other direction is a separate relation. Relation detail,
+lists, traversal and graph export use `label.typed` for a stored relation,
+with `open_label: { text, definition, role? }` when it carries open wording.
+An assertion-projected `related_to` edge adds `role: { slot, name? }`, the part
+its target plays in the assertion; an authored edge has none. Assertion-projected
+generic edges use `label.generic` with `slot`, optional `role`, `base_form`,
+`definition` and `lang`, and identify the projection by `assertion_id` and
+`ordinal`. `slot` is one of `object`, `recipient`, `participant`, `origin`,
+`destination`, `location` and `qualifier`; a role's name is a qualifier's
+label (always present for `qualifier`) or the bound schema role.
 
 `include_memory_edges` requires `include_memories`; asking for it alone returns
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be

@@ -221,6 +221,7 @@ fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: seeded_wire_id(0x07),
         entity_type_id: 1,
+        kind: Some("person".into()),
         canonical_name: Some("Alice".into()),
         normalized_name: Some("alice".into()),
         aliases: vec!["A.".into()],
@@ -251,6 +252,7 @@ fn open_relation_identity() -> TypedRelationIdentity {
         open_label: Some(OpenRelationLabel {
             text: "worked alongside".into(),
             definition: "collaborated with on assigned work".into(),
+            role: None,
         }),
     }
 }
@@ -264,6 +266,7 @@ fn generic_relation_identity() -> GenericRelationIdentity {
         },
         ordinal: 0,
         slot: GenericRelationSlot::Participant,
+        role: None,
         base_form: "work alongside".into(),
         definition: "collaborate with on assigned work".into(),
         lang: "en".into(),
@@ -956,14 +959,39 @@ fn cited_rack_quantity(
     }
 }
 
+/// The open predicate an assertion cites at `start..end` of the utterance.
+fn cited_open_predicate(
+    start: u32,
+    end: u32,
+    base_form: &str,
+    definition: &str,
+) -> brain_db_sdk::wire::types::AssertionPredicateView {
+    brain_db_sdk::wire::types::AssertionPredicateView {
+        base_form: base_form.into(),
+        definition: definition.into(),
+        text: Some(ASSERTION_UTTERANCE[start as usize..end as usize].into()),
+        span: Some(brain_db_sdk::wire::types::Span { start, end }),
+        lang: "en".into(),
+        resolution: brain_db_sdk::wire::types::PredicateResolution::Open,
+    }
+}
+
+/// The property a recheck states: one rack count at a time.
+fn rack_count_property() -> brain_db_sdk::wire::types::AssertionProperty {
+    brain_db_sdk::wire::types::AssertionProperty {
+        name: "rack count".into(),
+        values: brain_db_sdk::wire::types::PropertyValues::One,
+    }
+}
+
 fn asserted_event_row(
     event: brain_db_sdk::wire::types::PromotedAssertion,
 ) -> brain_db_sdk::wire::types::AssertionInspectRow {
     use brain_db_sdk::wire::types::{
         AssertionFallbackView, AssertionFillerView, AssertionId, AssertionKind, AssertionLinkView,
-        AssertionPredicateView, AssertionTimeBound, AssertionTimeExplanation, AssertionTimeView,
-        AssertionValueView, AttributionView, Citation, LinkKind, PredicateResolution, Recurrence,
-        Span, StructuralSlot,
+        AssertionPredicateView, AssertionProperty, AssertionTimeBound, AssertionTimeExplanation,
+        AssertionTimeView, AssertionValueView, AttributionView, Citation, LinkKind, Recurrence,
+        ReferenceBasis, Span, StructuralSlot,
     };
 
     #[derive(serde::Serialize)]
@@ -980,6 +1008,8 @@ fn asserted_event_row(
         polarity: Polarity,
         modality: Modality,
         recurrence: Recurrence,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        property: Option<AssertionProperty>,
         attribution: [AttributionView; 0],
         links: Vec<AssertionLinkView>,
         nested: bool,
@@ -1007,17 +1037,7 @@ fn asserted_event_row(
             end: time_span.end,
         },
         kind: AssertionKind::Event,
-        predicate: AssertionPredicateView {
-            base_form: base_form.into(),
-            definition: definition.into(),
-            text: Some(ASSERTION_UTTERANCE[start as usize..predicate_end as usize].into()),
-            span: Some(Span {
-                start,
-                end: predicate_end,
-            }),
-            lang: "en".into(),
-            resolution: PredicateResolution::Open,
-        },
+        predicate: cited_open_predicate(start, predicate_end, base_form, definition),
         roles: [],
         circumstances: [
             quantity,
@@ -1035,6 +1055,7 @@ fn asserted_event_row(
                     explanation: time.anchor.as_ref().map(|_| AssertionTimeExplanation {
                         precision: "Thursday identifies a day".into(),
                         anchor: Some("Two days after the first check".into()),
+                        reference: Some(ReferenceBasis::SaidAt),
                     }),
                     anchor: time.anchor,
                 })),
@@ -1048,6 +1069,7 @@ fn asserted_event_row(
         polarity: Polarity::Positive,
         modality: Modality::Actual,
         recurrence: Recurrence::Single,
+        property: target.map(|_| rack_count_property()),
         attribution: [],
         links: target
             .map(|target| AssertionLinkView {
@@ -1097,10 +1119,13 @@ fn traced_assertions(
     empty: bool,
     request: &MemoryInspectRequest,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
+    use brain_db_sdk::wire::types::AdmissionDiagnosticKind::{
+        StringifiedFieldRepaired, TimeInvalidEdtf, UnresolvedTimeAnchor,
+    };
     use brain_db_sdk::wire::types::{
-        AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
-        AdmitReceiptRowView, AdmitReceiptView, AssertionInspectView, ComposeDisposition,
-        ComposeReason, ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal, DetectFailure,
+        AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRowView,
+        AdmitReceiptView, AssertionInspectView, ComposeDisposition, ComposeReason,
+        ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal, DetectFailure,
         DetectReceiptView, InspectPage, InspectReceiptView,
     };
 
@@ -1130,8 +1155,8 @@ fn traced_assertions(
                         ordinal,
                         outcome: if ordinal == 2 {
                             ComposeDisposition::Rejected(ComposeRefusal {
-                                reason: ComposeReason::InvalidEdtf,
-                                path: "facts[1].time.value".parse().unwrap(),
+                                reason: ComposeReason::NounPhraseDecomposition,
+                                path: "facts[1].roles[0].quote".parse().unwrap(),
                             })
                         } else {
                             ComposeDisposition::Decoded
@@ -1150,7 +1175,7 @@ fn traced_assertions(
                         ordinal,
                         disposition: if ordinal == 2 {
                             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
-                                ComposeReason::InvalidEdtf,
+                                ComposeReason::NounPhraseDecomposition,
                             ))
                         } else {
                             assertions.get(ordinal as usize).map_or(
@@ -1168,20 +1193,13 @@ fn traced_assertions(
             diagnostics: InspectPage::new(
                 (0..returned)
                     .map(|ordinal| {
-                        if ordinal < 2 {
-                            AdmissionDiagnostic::new(
-                                2,
-                                AdmissionDiagnosticKind::StringifiedFieldRepaired,
-                                Some("facts[1].time".parse().unwrap()),
-                            )
-                        } else {
-                            AdmissionDiagnostic::new(
-                                ordinal,
-                                AdmissionDiagnosticKind::UnresolvedTimeAnchor,
-                                None,
-                            )
-                        }
-                        .unwrap()
+                        let (fact, kind, path) = match ordinal {
+                            0 | 1 => (2, StringifiedFieldRepaired, Some("facts[1].time")),
+                            2 => (2, TimeInvalidEdtf, Some("facts[1].time.value")),
+                            _ => (ordinal, UnresolvedTimeAnchor, None),
+                        };
+                        AdmissionDiagnostic::new(fact, kind, path.map(|p| p.parse().unwrap()))
+                            .unwrap()
                     })
                     .collect(),
                 total,
@@ -1941,6 +1959,7 @@ fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
             id: seeded_wire_id(2),
             name: Some("Ada".into()),
             type_qname: "brain:Person".into(),
+            kind: Some("person".into()),
             aliases: vec!["Ada Lovelace".into()],
         })),
         relations: request.as_of.map(|_| {
@@ -4262,7 +4281,10 @@ fn assert_inspected_assertions(
     let time = json!({
         "text": "Thursday", "span": {"start": 43, "end": 51}, "value": "2022-11-10",
         "precision": "day", "zone": "floating", "approximate": false, "anchor": anchor,
-        "explanation": {"precision": "Thursday identifies a day", "anchor": "Two days after the first check"}
+        "explanation": {
+            "precision": "Thursday identifies a day", "anchor": "Two days after the first check",
+            "reference": "said_at"
+        }
     });
     let quantity = json!({
         "value": {"value": "2"}, "unit": {"text": "racks", "code": null},
@@ -4271,6 +4293,12 @@ fn assert_inspected_assertions(
         "spans": {"value": {"start": 35, "end": 36}, "unit": {"start": 37, "end": 42}, "of": null}
     });
     assert_eq!(earlier["time"]["value"], "2022-11-08");
+    assert!(
+        earlier
+            .get("property")
+            .is_some_and(serde_json::Value::is_null),
+        "{earlier}"
+    );
     let total = &earlier["circumstances"][0]["value"]["quantity"];
     assert_eq!(total["value"], json!({"value": "5"}));
     assert!(total["subset_of"].is_null(), "{total}");
@@ -4292,6 +4320,7 @@ fn assert_inspected_assertions(
                 {"slot": "time", "value": {"time": time}, "citation": {"span": {"start": 43, "end": 51}}}
             ],
             "polarity": "positive", "modality": "actual", "recurrence": "single",
+            "property": {"name": "rack count", "values": "one"},
             "attribution": [], "links": [{"kind": "part_of", "target": target}],
             "nested": true, "fallback": "open", "time": time
         })
@@ -4393,18 +4422,22 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     assert_eq!(
         receipt["compose"]["completed"]["outcomes"]["rows"][2],
         json!({"ordinal": 2, "outcome": {"rejected": {
-            "reason": "invalid_edtf", "path": "facts[1].time.value"
+            "reason": "noun_phrase_decomposition", "path": "facts[1].roles[0].quote"
         }}})
     );
     assert_eq!(
         receipt["admit"]["completed"]["outcomes"]["rows"][2],
-        json!({"ordinal": 2, "disposition": {"dropped": {"compose_rejected": "invalid_edtf"}}})
+        json!({"ordinal": 2, "disposition": {"dropped": {"compose_rejected": "noun_phrase_decomposition"}}})
     );
     let diagnostics = &receipt["admit"]["completed"]["diagnostics"];
     let repaired =
         json!({"ordinal": 2, "kind": "stringified_field_repaired", "path": "facts[1].time"});
     assert_eq!(diagnostics["rows"][0], repaired);
     assert_eq!(diagnostics["rows"][1], repaired);
+    assert_eq!(
+        diagnostics["rows"][2],
+        json!({"ordinal": 2, "kind": "time_invalid_edtf", "path": "facts[1].time.value"})
+    );
     assert_eq!(diagnostics["total"], 65);
     assert!(diagnostics["next"].is_string());
     assert_eq!(
@@ -8389,11 +8422,13 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
         ],
         "space_reads": [],
         "filter_chain": {
-            "before": 2, "after_type": 2, "after_temporal": 2, "after_confidence": 2,
-            "after_tombstone": 2, "after_supersession": 2, "after_as_of": 2, "after_limit": 2,
-            "dropped_by_type": [], "dropped_by_temporal": [], "dropped_by_confidence": [],
-            "dropped_by_tombstone": [], "dropped_by_supersession": [],
-            "dropped_by_as_of": [], "dropped_by_limit": []
+            "before": 2, "after_salience": 2, "after_type": 2, "after_temporal": 2,
+            "after_confidence": 2, "after_tombstone": 2, "after_supersession": 2,
+            "after_as_of": 2, "after_summary": 2, "after_limit": 2,
+            "dropped_by_salience": [], "dropped_by_type": [], "dropped_by_temporal": [],
+            "dropped_by_confidence": [], "dropped_by_tombstone": [],
+            "dropped_by_supersession": [], "dropped_by_as_of": [],
+            "dropped_by_summary": [], "dropped_by_limit": []
         },
         "rerank": null, "total_latency_ms": 1.5, "fusion": null,
         "assembly": {

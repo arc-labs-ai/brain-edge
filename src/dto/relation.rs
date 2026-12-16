@@ -55,6 +55,10 @@ enum RelationLabelDto {
     },
     Generic {
         slot: GenericRelationSlot,
+        /// The role's name when one names it: a qualifier's label (always
+        /// present for `qualifier`) or the bound schema role.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
         base_form: String,
         definition: String,
         lang: String,
@@ -80,6 +84,7 @@ impl From<GenericRelationIdentity> for RelationIdentityDto {
         Self {
             label: RelationLabelDto::Generic {
                 slot: identity.slot,
+                role: identity.role,
                 base_form: identity.base_form,
                 definition: identity.definition,
                 lang: identity.lang,
@@ -527,6 +532,74 @@ mod relation_tests {
         assert!(req.follow_supersession);
         assert_eq!(req.relation_id[15], 1);
         assert!(get_request_from("bad", &q).is_err());
+    }
+
+    /// "Ana is the lead at Vega": the projected edge to Vega names the
+    /// qualifier role it fills, on both the typed `related_to` edge and the
+    /// generic edge; an authored edge carries no role.
+    #[test]
+    fn a_projected_edge_names_the_role_its_target_fills() {
+        use brain_db_sdk::wire::types::{AssertionId, RelationRole};
+
+        let assertion_id = AssertionId {
+            memory_id: 7,
+            generation: 1,
+            ordinal: 2,
+        };
+        let typed = RelationIdentityDto::from(TypedRelationIdentity {
+            relation_id: [0x02u8; 16],
+            relation_type: "brain:related_to".into(),
+            assertion_id: Some(assertion_id),
+            open_label: Some(OpenRelationLabel {
+                text: "is the lead at".into(),
+                definition: "holds a leading position in an organization".into(),
+                role: Some(RelationRole {
+                    slot: GenericRelationSlot::Qualifier,
+                    name: Some("organization".into()),
+                }),
+            }),
+        });
+        let typed = serde_json::to_value(typed).unwrap();
+        assert_eq!(
+            typed["label"]["typed"]["open_label"]["role"],
+            serde_json::json!({"slot": "qualifier", "name": "organization"})
+        );
+
+        let generic = |slot, role: Option<&str>| {
+            serde_json::to_value(RelationIdentityDto::from(GenericRelationIdentity {
+                assertion_id,
+                ordinal: 0,
+                slot,
+                role: role.map(Into::into),
+                base_form: "move".into(),
+                definition: "change residence".into(),
+                lang: "en".into(),
+            }))
+            .unwrap()
+        };
+        let qualifier = generic(GenericRelationSlot::Qualifier, Some("organization"));
+        assert_eq!(qualifier["label"]["generic"]["slot"], "qualifier");
+        assert_eq!(qualifier["label"]["generic"]["role"], "organization");
+        let origin = generic(GenericRelationSlot::Origin, None);
+        assert_eq!(origin["label"]["generic"]["slot"], "origin");
+        assert!(origin["label"]["generic"].get("role").is_none());
+
+        let authored = RelationIdentityDto::from(TypedRelationIdentity {
+            relation_id: [0x03u8; 16],
+            relation_type: "brain:related_to".into(),
+            assertion_id: None,
+            open_label: Some(OpenRelationLabel {
+                text: "worked alongside".into(),
+                definition: "collaborated with on assigned work".into(),
+                role: None,
+            }),
+        });
+        let authored = serde_json::to_value(authored).unwrap();
+        assert!(
+            authored["label"]["typed"]["open_label"]
+                .get("role")
+                .is_none()
+        );
     }
 }
 

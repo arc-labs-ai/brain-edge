@@ -63,6 +63,24 @@
       },
       "source": "assertion"
     },
+    "AssertionProperty": {
+      "fields": [
+        {
+          "name": "name",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "values",
+          "serde": {},
+          "shape": "PropertyValues"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
     "Attachment": {
       "fields": [
         {
@@ -341,6 +359,14 @@
           "name": "definition",
           "serde": {},
           "shape": "string"
+        },
+        {
+          "name": "role",
+          "serde": {
+            "default": true,
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(RelationRole)"
         }
       ],
       "serde": {
@@ -412,6 +438,27 @@
       "parameters": [
         "T"
       ]
+    },
+    "RelationRole": {
+      "fields": [
+        {
+          "name": "slot",
+          "serde": {},
+          "shape": "GenericRelationSlot"
+        },
+        {
+          "name": "name",
+          "serde": {
+            "default": true,
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(string)"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "relation"
     },
     "SlotDowngradeView": {
       "fields": [
@@ -518,6 +565,24 @@
         },
         {
           "name": "SlotQuoteAmbiguous"
+        },
+        {
+          "name": "TimeInvalidEdtf"
+        },
+        {
+          "name": "TimePrecisionMismatch"
+        },
+        {
+          "name": "TimeDurationMismatch"
+        },
+        {
+          "name": "TimeActualAfterCreatedAt"
+        },
+        {
+          "name": "TimeUnsplitRange"
+        },
+        {
+          "name": "TimeYearFromReference"
         }
       ]
     },
@@ -746,21 +811,6 @@
           "name": "InvalidSource"
         },
         {
-          "name": "InvalidFactTime"
-        },
-        {
-          "name": "InvalidEdtf"
-        },
-        {
-          "name": "DurationRangeMismatch"
-        },
-        {
-          "name": "ActualAfterCreatedAt"
-        },
-        {
-          "name": "UnsplitTimeRange"
-        },
-        {
           "name": "InvalidSchema"
         },
         {
@@ -789,6 +839,9 @@
         },
         {
           "name": "DuplicateIdentity"
+        },
+        {
+          "name": "NounPhraseDecomposition"
         }
       ]
     },
@@ -852,6 +905,12 @@
         },
         {
           "name": "Location"
+        },
+        {
+          "name": "Origin"
+        },
+        {
+          "name": "Qualifier"
         }
       ]
     },
@@ -1243,6 +1302,20 @@
         }
       ]
     },
+    "PropertyValues": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "One"
+        },
+        {
+          "name": "Many"
+        }
+      ]
+    },
     "QuantityValue": {
       "serde": {
         "rename_all": "snake_case"
@@ -1336,6 +1409,20 @@
         },
         {
           "name": "Recurring"
+        }
+      ]
+    },
+    "ReferenceBasis": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "SaidAt"
+        },
+        {
+          "name": "IngestedAt"
         }
       ]
     },
@@ -1446,24 +1533,24 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "c715df43b00e51813a09d024cf8ba0039dfa2448",
-    "sha256": "6f225e4bd5e736b54aa03c52670b5058dc6eab22d8e30441cdb0b16785d5a2fc"
+    "revision": "1f4e441ce9588ac8ee462be46ef7988b1c09f0a5",
+    "sha256": "a5df4984347d684c3c3ace0bb330b5e4309ee70b1e9a11eeffeb354ef95ade64"
   },
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "38e8c4feec6e5dcadd4b8a6a0d887ac03c799903",
-      "sha256": "41a80a916c5fd8117f705afe76966ce3861bc82e36322ffff2bcf3a1598b1e5f"
+      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
+      "sha256": "d3d72bcb6532630347216ed41efb7c6a35dbadb2665b51bde7358d8596e15761"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
-      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
-      "sha256": "9157452216eb24c03d4ebd4d97f4712454402db5c096d5b4197e9cf74821ea50"
+      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
+      "sha256": "e76f65bb68ea83fa7fdf8b8ecee0e12ca2abe6680c1523ffe1a4934e5d875980"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "010484ea405b0d72b3ae1194fbab313d4caf5895",
-      "sha256": "060add811fb0f76288455b14a4a790df47cdb0e5f5892b756bd7097669fcae92"
+      "revision": "2c5f3e76a1b17b58e372868982d0ed6416ca1350",
+      "sha256": "29412ee995ebf01bff6bd7e09c5b57f9f6d4f4048a8650e231ead297b85ea5ad"
     }
   }
 }

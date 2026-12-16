@@ -212,6 +212,11 @@ pub struct EntityDetailDto {
     pub entity_id: String,
     /// Registered type id (`0` = none/unknown).
     pub entity_type_id: u32,
+    /// The entity's open, coarse kind — `person`, `organization`, `place`,
+    /// `thing` or a user detection label — taken from the labelled evidence
+    /// that created it. Not a declared type; `null` when no labelled
+    /// evidence created the entity.
+    pub kind: Option<String>,
     /// Canonical display name, or `null` when no readable spelling is left.
     ///
     /// An entity row holds no name of its own: the spelling lives on the
@@ -271,6 +276,7 @@ impl From<EntityView> for EntityDetailDto {
         Self {
             entity_id: uuid_string(&v.entity_id),
             entity_type_id: v.entity_type_id,
+            kind: v.kind,
             canonical_name: v.canonical_name,
             aliases: v.aliases,
             attributes: (!v.attributes_blob.is_empty()).then(|| hex_encode(&v.attributes_blob)),
@@ -309,20 +315,15 @@ pub fn get_request_from_id(id: &str) -> Result<EntityGetRequest, String> {
     })
 }
 
-/// `GET /v1/entities` query parameters.
+/// `GET /v1/entities` query parameters. Every filter is optional and an
+/// omitted one does not filter; the page size defaults to 100.
 ///
-/// `type_id` is REQUIRED in practice: Brain rejects ENTITY_LIST without a type
-/// filter with `entity_type_id filter is required for ENTITY_LIST`
-/// (HTTP 400). It is `#[serde(default)]` here so the 400 comes from Brain with
-/// its own wording rather than from a deserialisation failure, but a caller
-/// that omits it gets an error, not an unfiltered list.
-///
-/// The rest are genuinely optional and fall back to "no filter" (and a default
-/// page size).
+/// The listing is keyset-paged in ascending `(entity_type_id, entity_id)`
+/// order. The cursor is bound to the caller's space: one minted for another
+/// space is refused. Repeat the filters unchanged on every page.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListEntitiesQuery {
-    /// Entity type to list. Required — see the note on the struct; `0`/omitted
-    /// is rejected by Brain rather than meaning "no type filter".
+    /// Entity type to list; `0`/omitted lists every type of the space.
     #[serde(default)]
     pub type_id: u32,
     /// Empty/omitted = no name-prefix filter.
@@ -339,9 +340,8 @@ pub struct ListEntitiesQuery {
     pub include_merged: bool,
     /// Page size; omitted → 100, clamped to `1..=1000`.
     pub limit: Option<u32>,
-    /// Opaque keyset cursor (hex) from a previous page's `next_cursor`. The
-    /// cursor is bound to the filters above, so they must be repeated
-    /// unchanged on every page.
+    /// Opaque keyset cursor (hex) from a previous page's `next_cursor`,
+    /// bound to the caller's space.
     #[serde(default)]
     pub cursor: Option<String>,
 }
@@ -592,6 +592,7 @@ mod entity_tests {
         let view = EntityView {
             entity_id: survivor,
             entity_type_id: 1,
+            kind: Some("person".into()),
             canonical_name: Some("Ada Lovelace".into()),
             normalized_name: Some("ada lovelace".into()),
             aliases: vec![],
@@ -627,6 +628,7 @@ mod entity_tests {
         let view = EntityView {
             entity_id: survivor,
             entity_type_id: 1,
+            kind: Some("person".into()),
             canonical_name: Some("Ada Lovelace".into()),
             normalized_name: Some("ada lovelace".into()),
             aliases: vec![],
@@ -748,6 +750,19 @@ mod entity_tests {
     }
 
     #[test]
+    fn a_list_without_a_type_filter_lists_every_type() {
+        let every = ListEntitiesQuery::default().to_request().unwrap();
+        assert_eq!(every.entity_type_id, 0);
+        let one = ListEntitiesQuery {
+            type_id: 7,
+            ..Default::default()
+        }
+        .to_request()
+        .unwrap();
+        assert_eq!(one.entity_type_id, 7);
+    }
+
+    #[test]
     fn list_query_carries_the_cursor_and_rejects_junk() {
         let resumed = ListEntitiesQuery {
             cursor: Some("2a00ff".into()),
@@ -784,6 +799,7 @@ mod entity_tests {
                 entity: EntityView {
                     entity_id: [tag; 16],
                     entity_type_id: 1,
+                    kind: Some("person".into()),
                     canonical_name: Some("Ada".into()),
                     normalized_name: Some("ada".into()),
                     aliases: vec![],
@@ -1152,6 +1168,7 @@ mod entity_authoring_tests {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
+            kind: Some("person".into()),
             canonical_name: Some("Ada".into()),
             normalized_name: Some("ada".into()),
             aliases: vec![],
@@ -1168,6 +1185,31 @@ mod entity_authoring_tests {
         assert_eq!(dto.attributes.as_deref(), Some("dead"));
     }
 
+    #[test]
+    fn an_entity_carries_its_open_kind_and_null_without_labelled_evidence() {
+        let view = |kind: Option<String>| brain_db_sdk::wire::types::EntityView {
+            entity_id: [1u8; 16],
+            entity_type_id: 0,
+            kind,
+            canonical_name: Some("Vega".into()),
+            normalized_name: Some("vega".into()),
+            aliases: vec![],
+            attributes_blob: vec![],
+            mention_count: 1,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(1),
+            merged_into: [0u8; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let labelled =
+            serde_json::to_value(EntityDetailDto::from(view(Some("organization".into())))).unwrap();
+        assert_eq!(labelled["kind"], "organization");
+        let unlabelled = serde_json::to_value(EntityDetailDto::from(view(None))).unwrap();
+        assert!(unlabelled.as_object().unwrap().contains_key("kind"));
+        assert!(unlabelled["kind"].is_null());
+    }
+
     /// An erased name is a present field with no value. Omitting the key
     /// would say the response does not carry the concept, and the CBOR tier
     /// keeps the key too — spelling absence two ways would make every client
@@ -1177,6 +1219,7 @@ mod entity_authoring_tests {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
+            kind: Some("person".into()),
             canonical_name: None,
             normalized_name: None,
             aliases: vec!["Lovelace".into()],
@@ -1211,6 +1254,7 @@ mod entity_authoring_tests {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
+            kind: Some("person".into()),
             canonical_name: Some("Ada".into()),
             normalized_name: Some("ada".into()),
             aliases: vec![],
