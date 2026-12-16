@@ -6705,6 +6705,37 @@ async fn space_status_keeps_null_failures() {
     assert_eq!(actor.space, NAMED_KEY_SPACE);
     assert_eq!(actor.subject, "");
     assert_eq!(actor.grant, 0);
+
+    let failure = SpaceStatusFailure {
+        write_lsn: JOURNAL_START,
+        member: 1,
+        stage: LifecycleStage::Extraction,
+        cause: LifecycleFailureCause::InvalidData,
+        at_unix_nanos: None,
+        memory_id: None,
+    };
+    let (addr, _) = spawn_scripted_mock(Script {
+        space_status: Some(SpaceStatusResponse {
+            failed_writes: 1,
+            first_failure: Some(failure.clone()),
+            latest_failure: Some(failure),
+            ..settlement_snapshot()
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, body) = send(state, "GET", "/v1/spaces/notes/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for field in ["first_failure", "latest_failure"] {
+        for detail in ["at_unix_nanos", "memory_id"] {
+            assert_eq!(
+                body[field].get(detail),
+                Some(&serde_json::Value::Null),
+                "{field}.{detail}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -6724,12 +6755,16 @@ async fn space_status_names_failure_enums() {
                 member: 1,
                 stage: LifecycleStage::EntityResolution,
                 cause: LifecycleFailureCause::PermanentProviderFailure,
+                at_unix_nanos: Some(1_700_000_000_000_000_001),
+                memory_id: Some(42),
             }),
             latest_failure: Some(SpaceStatusFailure {
                 write_lsn: u64::MAX,
                 member: 2,
                 stage: LifecycleStage::TemporalEdges,
                 cause: LifecycleFailureCause::RetryExhausted,
+                at_unix_nanos: Some(1_700_000_000_000_000_002),
+                memory_id: Some(u128::MAX),
             }),
             ..settlement_snapshot()
         }),
@@ -6748,6 +6783,8 @@ async fn space_status_names_failure_enums() {
             "member": 1,
             "stage": "entity_resolution",
             "cause": "permanent_provider_failure",
+            "at_unix_nanos": 1_700_000_000_000_000_001_u64,
+            "memory_id": "42",
         })
     );
     assert_eq!(
@@ -6757,6 +6794,8 @@ async fn space_status_names_failure_enums() {
             "member": 2,
             "stage": "temporal_edges",
             "cause": "retry_exhausted",
+            "at_unix_nanos": 1_700_000_000_000_000_002_u64,
+            "memory_id": u128::MAX.to_string(),
         })
     );
 
@@ -6792,6 +6831,8 @@ async fn space_status_names_failure_enums() {
             member: 1,
             stage,
             cause,
+            at_unix_nanos: None,
+            memory_id: None,
         };
         let (addr, _) = spawn_scripted_mock(Script {
             space_status: Some(SpaceStatusResponse {
