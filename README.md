@@ -803,7 +803,7 @@ These status/code pairs are worth knowing before the first write:
 | Status | `code` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
-| `502` | `engine.operator_intervention` | The space's storage failed its repair check (`engine_code` `shard_storage_faulted`). Every call in it, the first included, is refused until an operator restarts its shard. No `Retry-After`; do not retry |
+| `502` | `engine.operator_intervention` | The space's storage failed its repair check (`engine_code` `unrecoverable_internal`). Every call in it, the first included, is refused until an operator restarts its shard. No `Retry-After`; do not retry |
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |
