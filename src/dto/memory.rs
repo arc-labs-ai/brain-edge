@@ -1024,6 +1024,8 @@ pub struct MatchedStatementDto {
     pub subject: String,
     /// The statement's event time, or `null` when it has none.
     pub event_at_unix_nanos: Option<u64>,
+    /// Whether the statement affirms or denies what `text` renders.
+    pub polarity: Polarity,
 }
 
 impl From<MatchedStatement> for MatchedStatementDto {
@@ -1032,6 +1034,7 @@ impl From<MatchedStatement> for MatchedStatementDto {
             text: statement.text,
             subject: statement.subject,
             event_at_unix_nanos: statement.event_at_unix_nanos,
+            polarity: statement.polarity,
         }
     }
 }
@@ -1146,6 +1149,9 @@ pub struct RecallClaimDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_entity_id: Option<String>,
     pub state: ClaimStateDto,
+    /// `negative`: the subject does not hold the value. A denied claim is
+    /// never a member of a `singular`, `set` or `contested` answer.
+    pub polarity: Polarity,
     pub tier: TrustTierDto,
     pub confidence: f32,
     pub valid_from_unix_nanos: u64,
@@ -1160,6 +1166,7 @@ impl From<ClaimView> for RecallClaimDto {
             object_label: claim.object_label,
             object_entity_id: claim.object_entity_id.as_ref().map(uuid_string),
             state: claim.state.into(),
+            polarity: claim.polarity,
             tier: TrustTierDto::from_byte(claim.tier),
             confidence: claim.confidence,
             valid_from_unix_nanos: claim.valid_from_unix_nanos,
@@ -1250,6 +1257,8 @@ pub struct RecallStatementDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_entity_id: Option<String>,
     pub confidence: f32,
+    /// `negative`: the subject does not hold the object.
+    pub polarity: Polarity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_at_unix_nanos: Option<u64>,
 }
@@ -1263,6 +1272,7 @@ impl From<WireEnrichedStatement> for RecallStatementDto {
             object_label: s.object_label,
             object_entity_id: s.object_entity_id.as_ref().map(uuid_string),
             confidence: s.confidence,
+            polarity: s.polarity,
             event_at_unix_nanos: s.event_at_unix_nanos,
         }
     }
@@ -2440,6 +2450,8 @@ pub struct InspectRelationDto {
     pub valid_from: u64,
     pub valid_to: Option<u64>,
     pub state: InspectRelationStateWire,
+    /// `negative`: the source denies the relation.
+    pub polarity: Polarity,
 }
 
 impl From<InspectRelationWire> for InspectRelationDto {
@@ -2452,6 +2464,7 @@ impl From<InspectRelationWire> for InspectRelationDto {
             valid_from: row.valid_from,
             valid_to: row.valid_to,
             state: row.state,
+            polarity: row.polarity,
         }
     }
 }
@@ -3420,9 +3433,84 @@ pub struct RecallTraceMatchedQuestionDto {
 #[derive(Debug, Serialize)]
 pub struct RecallTraceOccurrenceDto {
     pub seeds: usize,
+    /// Reached memories no direct lane found, admitted below every lane
+    /// candidate.
     pub admissions: usize,
+    /// Distinct memories the walk and the hop reached, lane-found ones
+    /// included.
+    pub reached: usize,
     pub visited: usize,
     pub cap: Option<RecallTraceOccurrenceCapDto>,
+    pub hop: RecallTraceHopDto,
+}
+
+/// The second hop: seed memory, bridge entity, target memory.
+#[derive(Debug, Serialize)]
+pub struct RecallTraceHopDto {
+    /// Index reads spent; never more than the hop's fixed bound.
+    pub reads: usize,
+    /// Bridges skipped because more memories mention them than one bridge
+    /// may reach.
+    pub hubs_skipped: usize,
+    /// Steps refused because the target's text does not witness a spelling
+    /// consistent with the seed's.
+    pub steps_rejected_by_witness: usize,
+    /// One path per reached memory, strongest first.
+    pub paths: Vec<RecallTraceHopPathDto>,
+}
+
+/// How one memory was reached: `seed -[r1]-> entity -[r2]-> target`.
+/// Memory ids are decimal strings; statement and entity ids are UUIDs.
+#[derive(Debug, Serialize)]
+pub struct RecallTraceHopPathDto {
+    pub seed: String,
+    /// The seed's statement binding the entity; `null` when the seed binds
+    /// it by mention only.
+    pub r1: Option<String>,
+    pub entity: String,
+    /// The target's statement binding the entity; `null` when the target is
+    /// reached through a mention or a witnessed spelling.
+    pub r2: Option<String>,
+    pub target: String,
+    /// The seed's fused score times the cue's similarity to the target's
+    /// evidence.
+    pub path_score: f64,
+    /// Edges from the seed: always 2.
+    pub depth: u8,
+    /// `false` when a direct lane had already found the target.
+    pub admitted: bool,
+}
+
+impl From<brain_db_sdk::wire::types::RecallTraceOccurrence> for RecallTraceOccurrenceDto {
+    fn from(o: brain_db_sdk::wire::types::RecallTraceOccurrence) -> Self {
+        Self {
+            seeds: o.seeds,
+            admissions: o.admissions,
+            reached: o.reached,
+            visited: o.visited,
+            cap: o.cap.map(Into::into),
+            hop: RecallTraceHopDto {
+                reads: o.hop.reads,
+                hubs_skipped: o.hop.hubs_skipped,
+                steps_rejected_by_witness: o.hop.steps_rejected_by_witness,
+                paths: o
+                    .hop
+                    .paths
+                    .into_iter()
+                    .map(|p| RecallTraceHopPathDto {
+                        seed: p.seed.to_string(),
+                        r1: p.r1.as_ref().map(uuid_string),
+                        entity: uuid_string(&p.entity),
+                        r2: p.r2.as_ref().map(uuid_string),
+                        target: p.target.to_string(),
+                        path_score: p.path_score,
+                        depth: p.depth,
+                        admitted: p.admitted,
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -3457,12 +3545,7 @@ impl RecallTraceDto {
     pub fn new(t: RecallTrace, spaces: &SpaceNames) -> Self {
         Self {
             matched_questions: Vec::new(),
-            occurrence: RecallTraceOccurrenceDto {
-                seeds: t.occurrence.seeds,
-                admissions: t.occurrence.admissions,
-                visited: t.occurrence.visited,
-                cap: t.occurrence.cap.map(Into::into),
-            },
+            occurrence: t.occurrence.into(),
             diagnostics: t.diagnostics.into(),
             retrievers: t
                 .retrievers
@@ -4182,6 +4265,7 @@ mod memory_tests {
             object_label: "x".into(),
             object_entity_id: None,
             state: ClaimStateWire::Unspecified,
+            polarity: Polarity::Negative,
             tier: 3,
             confidence: 0.5,
             valid_from_unix_nanos: 0,
@@ -4195,6 +4279,7 @@ mod memory_tests {
         assert_eq!(json["empty_reason"], "not_in_force");
         assert_eq!(json["emptied_by_state"], "retracted");
         assert_eq!(json["claims_next_cursor"], "0aff");
+        assert_eq!(json["claims"][0]["polarity"], "negative");
         assert_eq!(json["claims"][0]["state"], "unspecified");
         assert_eq!(json["claims"][0]["tier"], "curated");
         let hit = &json["memories"][0];
@@ -4377,6 +4462,7 @@ mod memory_tests {
                 object_label: Some("the cart".to_string()),
                 object_entity_id: Some([0x33; 16]),
                 confidence: 0.82,
+                polarity: Polarity::Negative,
                 event_at_unix_nanos: Some(99),
             }],
             relations: vec![WireEnrichedRelation {
@@ -4401,6 +4487,8 @@ mod memory_tests {
             Some("33333333-3333-3333-3333-333333333333")
         );
         assert_eq!(dto.relations[0].to_name.as_deref(), Some("Mira"));
+        let json = serde_json::to_value(&dto.statements[0]).expect("serialize");
+        assert_eq!(json["polarity"], "negative");
     }
 
     /// A literal object carries no entity id, and the key is absent rather
@@ -4416,6 +4504,7 @@ mod memory_tests {
                 object_label: Some("Lina".to_string()),
                 object_entity_id: None,
                 confidence: 0.4,
+                polarity: Polarity::Positive,
                 event_at_unix_nanos: None,
             }],
             relations: Vec::new(),

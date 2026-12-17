@@ -827,6 +827,9 @@
         },
         {
           "name": "NounPhraseDecomposition"
+        },
+        {
+          "name": "UnsourcedDenial"
         }
       ]
     },
@@ -1524,17 +1527,17 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
-      "sha256": "ae3a52ebbb4e8aefb2f48663469f9a6813602d3026b1fe63c7c9e70e8582458b"
+      "revision": "71ee8e66e2f4c6f252d88177fe7f82ffb09dbd26",
+      "sha256": "c65d3dd6cd2fe592c4d39efb4deb76634a868c63a04b9c4aaa9dc6cd6de5ecfc"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
-      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
-      "sha256": "2626aef6193a2255ed48bf2d5373e101afef0edfe97ca286f1771ff2235ed228"
+      "revision": "71ee8e66e2f4c6f252d88177fe7f82ffb09dbd26",
+      "sha256": "304bead505921bfa0dd2abf0e838eece679ebfee64aba0695357b35273589c28"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
+      "revision": "71ee8e66e2f4c6f252d88177fe7f82ffb09dbd26",
       "sha256": "31a5868bc2a27e27085de06af76eb3a0e130f2761e9a99e81c3462d3e8b7b543"
     }
   }

@@ -926,6 +926,9 @@ impl ApiError {
                 field: None,
             },
         };
+        // An operator-intervention refusal never clears on its own, so it
+        // never carries a retry hint.
+        let hint = hint.filter(|_| mapped.code != "engine.operator_intervention");
         let mapped = mapped.with_retry_after_ms(hint);
         match (err.server_request_id(), err.receipt()) {
             (Some(id), Some(receipt)) => mapped.with_receipt(id, receipt.clone()),
@@ -1478,6 +1481,23 @@ mod tests {
                 "{category:?}: a 5xx must withhold, a 4xx must not"
             );
         }
+    }
+
+    #[test]
+    fn a_faulted_space_is_a_502_without_a_retry_hint_from_the_first_call() {
+        let err = ApiError::from_brain(&BrainError::from_server(ErrorResponse {
+            code: ErrorCodeWire::ShardStorageFaulted,
+            category: ErrorCategoryWire::OperatorIntervention,
+            message: "this space's storage failed its repair check".to_string(),
+            details: None,
+            retry_after_ms: Some(1_000),
+        }));
+        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "engine.operator_intervention");
+        assert_eq!(err.engine_code, Some("shard_storage_faulted"));
+        assert_eq!(err.retry_after_ms, None);
+        let response = err.into_response();
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
     }
 
     #[test]

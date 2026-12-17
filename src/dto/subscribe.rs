@@ -14,8 +14,8 @@
 use brain_db_sdk::wire::types::{
     EdgeEventPayload, EdgeKindWire, EventType, ForgetMode, ForgottenEvent, GraphEventPayload,
     LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation, LifecycleStage,
-    LifecycleState, RestoredEvent, StageKind, StageOutcome, StagePayload, SubscribeRequest,
-    SubscriptionCursor, SubscriptionEvent, SubscriptionFilter, SupersededEvent,
+    LifecycleState, Polarity, RestoredEvent, StageKind, StageOutcome, StagePayload,
+    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionFilter, SupersededEvent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -237,6 +237,8 @@ pub enum GraphEventDto {
         subject: String,
         predicate: String,
         confidence: f32,
+        /// `negative`: the source denies the statement.
+        polarity: Polarity,
     },
     StatementSuperseded {
         old_statement_id: String,
@@ -311,6 +313,7 @@ impl From<GraphEventPayload> for GraphEventDto {
                 subject: uuid_string(&e.subject),
                 predicate: e.predicate,
                 confidence: e.confidence,
+                polarity: e.polarity,
             },
             GraphEventPayload::StatementSuperseded(e) => Self::StatementSuperseded {
                 old_statement_id: uuid_string(&e.old_statement_id),
@@ -1019,9 +1022,11 @@ mod subscribe_tests {
             subject: [4u8; 16],
             predicate: "brain:prefers".into(),
             confidence: 0.9,
+            polarity: Polarity::Negative,
         }));
         let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
         assert_eq!(json["graph"]["kind"], "preference");
+        assert_eq!(json["graph"]["polarity"], "negative");
         assert_eq!(statement_kind_name(0), "unknown");
         assert_eq!(statement_kind_name(9), "custom");
     }

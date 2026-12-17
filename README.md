@@ -159,8 +159,8 @@ Each hit carries:
   otherwise. `similarity_score` is the semantic lane's cosine, or 0 for hits
   found outside that lane. `contributing_retrievers` names the lanes that found
   the hit (`semantic`, `lexical`, `graph`, `statement`).
-- `matched_statements` is an array of `{ text, subject, event_at_unix_nanos }`
-  with nullable event times. It is empty when no statements matched.
+- `matched_statements` is an array of
+  `{ text, subject, event_at_unix_nanos, polarity }` with nullable event times. It is empty when no statements matched.
   `matched_question` is null or `{ ordinal, source, text, answer_range }`: the
   stored answered question that brought the hit into the recall, its numeric
   ordinal among the memory's stored questions, source `hyde` or `turn`, and
@@ -180,7 +180,16 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `statement_vector`, `hype`, `typed_graph`, …); the answered-question lane is
 `hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
-`diagnostics` and `occurrence: { seeds, admissions, visited, cap }`.
+`diagnostics` and `occurrence: { seeds, admissions, reached, visited, cap, hop }`.
+`reached` counts the distinct memories the occurrence walk and the second hop
+reached, lane-found ones included; `admissions` counts the reached memories no
+direct lane found, admitted below every lane candidate. `hop` is
+`{ reads, hubs_skipped, steps_rejected_by_witness, paths }`, each path
+`{ seed, r1, entity, r2, target, path_score, depth, admitted }`, strongest
+first: `seed` and `target` are decimal memory ID strings, `entity` the bridge
+entity's UUID, `r1`/`r2` the statements binding it (UUIDs, `null` when the seed
+or target binds it by mention or a witnessed spelling only), `depth` is always
+2, and `admitted` is false when a direct lane had already found the target.
 `filter_chain.before` counts every fused candidate, and the `after_*` counts
 follow the steps in order: `salience` (the recall's salience floor), `type`,
 `temporal`, `confidence`, `tombstone`, `supersession`, `as_of`, `summary`
@@ -263,7 +272,14 @@ replaced value: composed `positive`, it is kept `negative` with the diagnostic
 carries `symmetric`, true when the relation holds the same with its
 participants swapped (`friend`, `married to`). Inspect `statements` items and
 statement reads carry `polarity`: `negative` is a value the subject does not
-hold (denied or replaced), never the value it has.
+hold (denied or replaced), never the value it has. Recall `claims` items,
+`matched_statements` items and graph-enrichment `statements` items, inspect
+`relations` items, `GET /v1/graph` edge `statement` objects and
+`statement_created` change events carry `polarity` too. A `negative` claim is
+never a member of a `singular`, `set` or `contested` answer, and a cell
+holding only denials answers empty. The compose refusal `unsourced_denial` at
+`facts[i].polarity` refuses a `negative` fact of a consolidated memory whose
+values no source statement denies.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
@@ -404,7 +420,7 @@ relation and statement ids are **UUID strings**.
 | `POST` | `/v1/relations`                  | `{ relation_type, definition?, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — `session_id` is a canonical decimal string. In a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
 | `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
 | `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
-| `GET`  | `/v1/graph`                      | `limit?` (≤500 rows, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export: at most `limit` rows per page and no row on two pages. Entity nodes carry `entity_kind` and `type_qname` (null for open types); `relation` edges carry the relation identity; every fact is its own `fact` edge labelled with its readable predicate and carrying `statement { statement_id, predicate, state }`; contested claims are included with their state; a fact whose object is its own subject is a statement node, never a self-loop |
+| `GET`  | `/v1/graph`                      | `limit?` (≤500 rows, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export: at most `limit` rows per page and no row on two pages. Entity nodes carry `entity_kind` and `type_qname` (null for open types); `relation` edges carry the relation identity; every fact is its own `fact` edge labelled with its readable predicate and carrying `statement { statement_id, predicate, state, polarity }`; contested claims are included with their state; a fact whose object is its own subject is a statement node, never a self-loop |
 
 `GET /v1/entities`, `GET /v1/entities/{id}/relations`, `POST /v1/entities/{id}/traverse`
 and `GET /v1/graph` refuse a query parameter or body field they do not take with
@@ -787,6 +803,7 @@ These status/code pairs are worth knowing before the first write:
 | Status | `code` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
+| `502` | `engine.operator_intervention` | The space's storage failed its repair check (`engine_code` `shard_storage_faulted`). Every call in it, the first included, is refused until an operator restarts its shard. No `Retry-After`; do not retry |
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |

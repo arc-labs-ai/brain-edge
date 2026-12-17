@@ -303,6 +303,9 @@ pub struct GraphStatementDto {
     pub statement_id: String,
     pub predicate: String,
     pub state: ClaimStateDto,
+    /// `negative`: the source denies the claim; it is never a value of its
+    /// subject.
+    pub polarity: Polarity,
 }
 
 impl From<GraphStatementRef> for GraphStatementDto {
@@ -311,6 +314,7 @@ impl From<GraphStatementRef> for GraphStatementDto {
             statement_id: uuid_string(&s.statement_id),
             predicate: s.predicate,
             state: s.state.into(),
+            polarity: s.polarity,
         }
     }
 }
@@ -525,6 +529,7 @@ mod graph_tests {
                 statement_id: [0x05; 16],
                 predicate: "brain:works_at--0a1b2c3d4e5f6071".into(),
                 state: ClaimStateWire::Current,
+                polarity: Polarity::Negative,
             }),
             relation: None,
             polarity: None,
@@ -538,6 +543,7 @@ mod graph_tests {
             "brain:works_at--0a1b2c3d4e5f6071"
         );
         assert_eq!(json["statement"]["state"], "current");
+        assert_eq!(json["statement"]["polarity"], "negative");
         assert!(
             json["statement"]["statement_id"]
                 .as_str()

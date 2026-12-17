@@ -884,11 +884,13 @@ fn statement_recall_hit() -> MemoryResult {
                 text: "Settings uses dark mode".into(),
                 subject: "Settings".into(),
                 event_at_unix_nanos: Some(1_000_000_001),
+                polarity: brain_db_sdk::wire::types::Polarity::Positive,
             },
             MatchedStatement {
                 text: "Dark mode reduces glare".into(),
                 subject: "Dark mode".into(),
                 event_at_unix_nanos: None,
+                polarity: brain_db_sdk::wire::types::Polarity::Negative,
             },
         ],
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
@@ -2011,6 +2013,7 @@ fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
                 valid_from: 100,
                 valid_to: Some(150),
                 state: InspectRelationStateWire::Superseded,
+                polarity: brain_db_sdk::wire::types::Polarity::Negative,
             })
         }),
         questions: Some(section(InspectQuestionWire {
@@ -5156,6 +5159,10 @@ async fn memories_inspect_refuses_bounds_and_forwards_as_of() {
         100
     );
     assert_eq!(body["sections"]["relations"]["items"][0]["valid_to"], 150);
+    assert_eq!(
+        body["sections"]["relations"]["items"][0]["polarity"],
+        "negative"
+    );
     assert_eq!(script.opcodes(), [Opcode::MemoryInspectReq.as_u16()]);
     let request = sent::<MemoryInspectRequest>(&script, Opcode::MemoryInspectReq);
     assert_eq!(request.memory_id, 42);
@@ -8496,7 +8503,18 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
     assert_eq!(
         body["trace"]["occurrence"],
-        json!({"seeds": 2, "admissions": 1, "visited": 9, "cap": "peers"})
+        json!({
+            "seeds": 2, "admissions": 1, "reached": 3, "visited": 9, "cap": "peers",
+            "hop": {
+                "reads": 4, "hubs_skipped": 1, "steps_rejected_by_witness": 2,
+                "paths": [{
+                    "seed": "170", "r1": null,
+                    "entity": "11111111-1111-1111-1111-111111111111",
+                    "r2": "22222222-2222-2222-2222-222222222222",
+                    "target": "171", "path_score": 0.5, "depth": 2, "admitted": true
+                }]
+            }
+        })
     );
     assert_eq!(
         body["trace"]["diagnostics"]["graph_seed_ids"],
@@ -8542,8 +8560,8 @@ async fn passthrough_recall_keeps_every_field() {
             "ingested_at": "1",
             "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
             "matched_statements": [
-                {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64},
-                {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null}
+                {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64, "polarity": "positive"},
+                {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null, "polarity": "negative"}
             ],
             "exchange": [{
                 "memory_id": "170", "text": "first hit",
@@ -8580,7 +8598,16 @@ async fn recall_text_opt_out_keeps_exchange_identity() {
 
 fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
     serde_json::from_value(json!({
-        "occurrence": {"seeds": 2, "admissions": 1, "visited": 9, "cap": "peers"},
+        "occurrence": {
+            "seeds": 2, "admissions": 1, "reached": 3, "visited": 9, "cap": "peers",
+            "hop": {
+                "reads": 4, "hubs_skipped": 1, "steps_rejected_by_witness": 2,
+                "paths": [{
+                    "seed": 170, "r1": null, "entity": vec![17_u8; 16], "r2": vec![34_u8; 16],
+                    "target": 171, "path_score": 0.5, "depth": 2, "admitted": true
+                }]
+            }
+        },
         "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1},
         "retrievers": [
             {"name": 1, "lane": "memory_lexical", "status": 0, "status_detail": "", "latency_ms": 0.5, "candidate_count": 1, "candidates": []},
