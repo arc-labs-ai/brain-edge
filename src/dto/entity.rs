@@ -85,7 +85,9 @@ pub struct ResolveEntityResponseDto {
     /// The resolved (or created) entity id as a UUID; `null` when unresolved or
     /// ambiguous.
     pub entity_id: Option<String>,
-    /// Ranked candidate entity ids (UUIDs) when `ambiguous`; empty otherwise.
+    /// The entities the name may refer to (UUIDs) when `ambiguous`, which may
+    /// be one: a short form made only of common words (`warehouse` for
+    /// `warehouse B`) names a candidate, not a match. Empty otherwise.
     pub candidate_ids: Vec<String>,
 }
 
@@ -97,9 +99,12 @@ pub enum ResolutionTierDto {
     None,
     /// The canonical name or an alias matched exactly.
     Exact,
-    /// The name is a short form of exactly one entity's name or alias (its
-    /// words a strict subset: `Acme` for `Acme Corp`, confidence 0.9), else
-    /// a trigram fuzzy match on the name. A short form of several entities is
+    /// The name is a short form of exactly one entity's name or alias that
+    /// keeps a word written as a name (its words a strict subset: `Acme` for
+    /// `Acme Corp`, confidence 0.9), or an exact name once its leading words
+    /// most of the space's memories use are set aside (`the patient` for
+    /// `Patient`, confidence 0.9), else a trigram fuzzy match on the name. A
+    /// short form of several entities, or one made only of common words, is
     /// `ambiguous`.
     Fuzzy,
     /// The nearest entity embedding.
@@ -456,6 +461,12 @@ pub struct TraverseBody {
     /// Include superseded relations (default `false`).
     #[serde(default)]
     pub include_superseded: bool,
+    /// Follow every relation whatever its polarity and modality (default
+    /// `false`). Without it the walk follows affirmed actual or habitual
+    /// relations, and affirmed intended or scheduled ones whose `valid_from`
+    /// has come by `as_of_unix_nanos` when given, else by the time of the read.
+    #[serde(default)]
+    pub include_qualified: bool,
 }
 
 /// The traversal-direction wire byte (`0` = outgoing, `1` = incoming, `2` = both).
@@ -502,6 +513,7 @@ impl TraverseBody {
                 self.valid_to_unix_nanos,
             )?,
             include_superseded: self.include_superseded,
+            include_qualified: self.include_qualified,
             act_as: None,
         })
     }
@@ -916,6 +928,16 @@ mod entity_tests {
 
         let done = ListEntitiesResponseDto::from_frames(vec![frame(3, Vec::new(), true)]);
         assert!(done.next_cursor.is_none());
+    }
+
+    #[test]
+    fn a_traversal_follows_only_affirmed_relations_unless_every_qualification_is_asked_for() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let omitted: TraverseBody = serde_json::from_str("{}").unwrap();
+        assert!(!omitted.to_request(id).unwrap().include_qualified);
+        let asked: TraverseBody = serde_json::from_str(r#"{"include_qualified":true}"#).unwrap();
+        assert!(asked.to_request(id).unwrap().include_qualified);
+        assert!(serde_json::from_str::<TraverseBody>(r#"{"include_qualified":"yes"}"#).is_err());
     }
 
     #[test]

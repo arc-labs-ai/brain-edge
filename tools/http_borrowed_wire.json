@@ -56,6 +56,11 @@
           "name": "resolution",
           "serde": {},
           "shape": "PredicateResolution"
+        },
+        {
+          "name": "symmetric",
+          "serde": {},
+          "shape": "bool"
         }
       ],
       "serde": {
@@ -560,6 +565,9 @@
         },
         {
           "name": "UngroundedValue"
+        },
+        {
+          "name": "ReplacedValueDenied"
         }
       ]
     },
@@ -1510,24 +1518,24 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "599e24b494131d565da653a130bb978dbd922b02",
-    "sha256": "6bb3d1e65ed17b28356fe552bfb8bb3b4b2675ea49ca005f3f9a185ee78c98a9"
+    "revision": "15dda133e082df68dc12a37a9d21a4a68b5d9c31",
+    "sha256": "5fe836960e350440d86760263c8726f2ed00805afc1f8f23f8f77853b5127d69"
   },
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
-      "sha256": "21073dc822f5427eed5996e8403eb7f9795a8fed517bad4577a0b6e67afb9ad3"
+      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
+      "sha256": "ae3a52ebbb4e8aefb2f48663469f9a6813602d3026b1fe63c7c9e70e8582458b"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
-      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
-      "sha256": "e76f65bb68ea83fa7fdf8b8ecee0e12ca2abe6680c1523ffe1a4934e5d875980"
+      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
+      "sha256": "2626aef6193a2255ed48bf2d5373e101afef0edfe97ca286f1771ff2235ed228"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "b530f72308e6c2f0be3882cd47ddddedc6c7b187",
-      "sha256": "e252f6bba429499214af9c6d8b89aa80940f50bdc5a6c4d2883856645c19ceb7"
+      "revision": "33b96c75399f06298c44208e6b2a178c7f7fcec4",
+      "sha256": "31a5868bc2a27e27085de06af76eb3a0e130f2761e9a99e81c3462d3e8b7b543"
     }
   }
 }

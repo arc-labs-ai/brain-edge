@@ -16,7 +16,7 @@
 
 use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
-    ClaimStateWire, EvidenceRefWire, StatementCreateRequest, StatementCreateResponse,
+    ClaimStateWire, EvidenceRefWire, Polarity, StatementCreateRequest, StatementCreateResponse,
     StatementGetRequest, StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
     StatementListRequest, StatementListResponseFrame, StatementObjectWire, StatementRetractRequest,
     StatementRetractResponse, StatementSupersedeRequest, StatementSupersedeResponse,
@@ -184,6 +184,10 @@ pub struct StatementDetailDto {
     pub predicate: String,
     /// The object.
     pub object: StatementObjectDto,
+    /// `positive` when the claim affirms its object; `negative` when it
+    /// denies it: a value the subject does not hold (a replaced or ruled-out
+    /// value), never to be read as the value the subject has.
+    pub polarity: Polarity,
     /// Evidence memory IDs as decimal strings.
     pub evidence: Vec<String>,
     /// Confidence in `[0,1]`.
@@ -314,6 +318,7 @@ impl From<StatementView> for StatementDetailDto {
             subject: uuid_string(&v.subject),
             predicate: v.predicate,
             object: StatementObjectDto::from(v.object),
+            polarity: v.polarity,
             evidence: evidence.iter().map(mem_id_decimal).collect(),
             confidence: v.confidence,
             state: claim_state_str(v.state),
@@ -1201,6 +1206,7 @@ mod statement_authoring_tests {
                     subject_pending_audit_id: [0u8; 16],
                     predicate: "p".into(),
                     object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+                    polarity: Polarity::Positive,
                     confidence: 1.0,
                     evidence: EvidenceRefWire::Inline(vec![]),
                     extractor_id: 0,
@@ -1251,6 +1257,7 @@ mod statement_authoring_tests {
             subject_pending_audit_id: [0u8; 16],
             predicate: "p".into(),
             object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+            polarity: Polarity::Positive,
             confidence: 1.0,
             evidence: EvidenceRefWire::Inline(evidence),
             extractor_id: 0,

@@ -257,6 +257,13 @@ candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
 `time_year_from_reference`), not compose refusals. A participant value given
 without a quote that names nothing the memory or its source says is left out
 with the admission diagnostic `ungrounded_value` at `facts[i].roles[j].value`.
+A fact another affirmed fact links to with `corrects` or `instead_of` is the
+replaced value: composed `positive`, it is kept `negative` with the diagnostic
+`replaced_value_denied` at `facts[i].polarity`. An assertion's `predicate`
+carries `symmetric`, true when the relation holds the same with its
+participants swapped (`friend`, `married to`). Inspect `statements` items and
+statement reads carry `polarity`: `negative` is a value the subject does not
+hold (denied or replaced), never the value it has.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
@@ -379,11 +386,11 @@ relation and statement ids are **UUID strings**.
 | `GET`  | `/v1/entities`                   | `type_id?` (omitted or `0` = every type), `kind?` (an open kind; omitted = every kind), `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100), `cursor?` | `{ entities: [...], count, next_cursor? }` — keyset-paged in ascending `(entity_type_id, entity_id)` order; `next_cursor` is an opaque hex token bound to the caller's space, omitted when the listing is exhausted |
 | `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, kind, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `entity_type_id` is the declared type `GET /v1/entity-types` lists, `null` for an entity of open type; `kind` is the open, coarse kind (`person`, `organization`, `place`, `thing` or a user detection label) of the labelled evidence that created the entity, `null` without one; `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
-| `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge, and carry the relation's identity and evidence; a directed relation is walked only `forward` on an outgoing walk and only `reverse` on an incoming one, a symmetric one either way; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
+| `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded?, include_qualified? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge, and carry the relation's identity and evidence; a directed relation is walked only `forward` on an outgoing walk and only `reverse` on an incoming one, a symmetric one either way; without `include_qualified` (default `false`) the walk follows `positive` relations of `actual` modality and `positive` `intended` or `scheduled` ones whose `valid_from` has come by `as_of_unix_nanos`, else by the time of the read; with it, every relation whatever its polarity and modality, each step reporting its `polarity`, `modality` and `recurrence`; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `label?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` — `label` matches an open label's wording (case and punctuation aside); the validity parameters keep edges valid at an instant or overlapping `[valid_from, valid_to)` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
-| `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain, with `evidence` as an array of decimal memory ID strings |
+| `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain, with `evidence` as an array of decimal memory ID strings and `polarity` `positive`\|`negative` |
 | `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name }`                                     | the updated entity — retains the replaced canonical spelling as an alias. Refused in a created space ¹ |
 | `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
@@ -441,9 +448,16 @@ resolved time, a stated property value from when it was stated until replaced.
 label (always present for `qualifier`) or the bound schema role.
 
 `POST /v1/entities/resolve` reports `tier` `fuzzy` with confidence 0.9 when the
-candidate is a short form of exactly one entity's name or alias — its words a
-strict subset, such as `Acme` for `Acme Corp` or `Chen` for `Maria Chen`; a short
-form of several entities is `ambiguous` with up to 8 `candidate_ids`.
+candidate is a short form of exactly one entity's name or alias that keeps a
+word written as a name — its words a strict subset, such as `Acme` for
+`Acme Corp`, `T-12` for `Sensor T-12` or `Chen` for `Maria Chen`. A short form
+of several entities, or one made only of common words (lowercase, no digit:
+`warehouse` for `warehouse B`), is `ambiguous` with up to 8 `candidate_ids`,
+which may be one, and a null `entity_id`: `ambiguous` means the candidate names
+no one entity on its own. When nothing names the candidate as written, its
+leading words that at least half of the space's memories use are set aside
+(`the patient` → `patient`): an exact name or alias of the rest resolves at
+`fuzzy` with confidence 0.9, a looser match is `ambiguous`.
 
 `include_memory_edges` requires `include_memories`; asking for it alone returns
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be

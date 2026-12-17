@@ -2368,6 +2368,9 @@ pub struct InspectStatementDto {
     pub subject: String,
     pub predicate: String,
     pub object: StatementObjectDto,
+    /// `negative` for a value the memory denies or replaces: the subject does
+    /// not hold it.
+    pub polarity: Polarity,
     pub kind: &'static str,
     pub confidence: f32,
     pub state: ClaimStateDto,
@@ -2393,6 +2396,7 @@ impl From<InspectStatementWire> for InspectStatementDto {
             subject: uuid_string(&row.subject),
             predicate: row.predicate,
             object: row.object.into(),
+            polarity: row.polarity,
             kind,
             confidence: row.confidence,
             state: row.state.into(),

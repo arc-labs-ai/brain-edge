@@ -391,6 +391,7 @@ fn sample_statement_view() -> StatementView {
         subject_pending_audit_id: [0; 16],
         predicate: "brain:works_at".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("Acme".into())),
+        polarity: brain_db_sdk::wire::types::Polarity::Negative,
         confidence: 0.95,
         evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 0,
@@ -1014,6 +1015,7 @@ fn cited_open_predicate(
         span: Some(brain_db_sdk::wire::types::Span { start, end }),
         lang: "en".into(),
         resolution: brain_db_sdk::wire::types::PredicateResolution::Open,
+        symmetric: false,
     }
 }
 
@@ -1161,7 +1163,7 @@ fn traced_assertions(
     request: &MemoryInspectRequest,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
     use brain_db_sdk::wire::types::AdmissionDiagnosticKind::{
-        StringifiedFieldRepaired, TimeInvalidEdtf, UnresolvedTimeAnchor,
+        ReplacedValueDenied, StringifiedFieldRepaired, TimeInvalidEdtf, UnresolvedTimeAnchor,
     };
     use brain_db_sdk::wire::types::{
         AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRowView,
@@ -1237,6 +1239,7 @@ fn traced_assertions(
                         let (fact, kind, path) = match ordinal {
                             0 | 1 => (2, StringifiedFieldRepaired, Some("facts[1].time")),
                             2 => (2, TimeInvalidEdtf, Some("facts[1].time.value")),
+                            3 => (3, ReplacedValueDenied, Some("facts[0].polarity")),
                             _ => (ordinal, UnresolvedTimeAnchor, None),
                         };
                         AdmissionDiagnostic::new(fact, kind, path.map(|p| p.parse().unwrap()))
@@ -2058,6 +2061,7 @@ fn inspect_statement_fixture(
         subject: seeded_wire_id(2),
         predicate: "visited".into(),
         object: StatementObjectWire::EntityRef(seeded_wire_id(3)),
+        polarity: brain_db_sdk::wire::types::Polarity::Negative,
         kind: StatementKindWire::Event,
         confidence: 0.75,
         state: if as_of.is_some() {
@@ -4387,7 +4391,8 @@ fn assert_inspected_assertions(
             "kind": "event",
             "predicate": {
                 "base_form": "recheck", "definition": "examine again for faults", "text": "rechecked",
-                "span": {"start": 25, "end": 34}, "lang": "en", "resolution": "open"
+                "span": {"start": 25, "end": 34}, "lang": "en", "resolution": "open",
+                "symmetric": false
             },
             "roles": [],
             "circumstances": [
@@ -4512,6 +4517,10 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     assert_eq!(
         diagnostics["rows"][2],
         json!({"ordinal": 2, "kind": "time_invalid_edtf", "path": "facts[1].time.value"})
+    );
+    assert_eq!(
+        diagnostics["rows"][3],
+        json!({"ordinal": 3, "kind": "replaced_value_denied", "path": "facts[0].polarity"})
     );
     assert_eq!(diagnostics["total"], 65);
     assert!(diagnostics["next"].is_string());
@@ -5071,6 +5080,7 @@ async fn memories_inspect_projects_sections_vector_and_pending() {
     let statement = &sections["statements"]["items"][0];
     assert_eq!(statement["id"], "01010101-0101-0101-0101-010101010101");
     assert_eq!(statement["kind"], "event");
+    assert_eq!(statement["polarity"], "negative");
     assert_eq!(statement["state"], "current");
     assert_eq!(statement["templated_questions"][0], "Where did Ada go?");
     assert!(statement.get("occurrence").is_none(), "{statement}");
@@ -5389,6 +5399,34 @@ async fn relation_traversal_reports_walk_direction_and_named_nodes() {
     assert_eq!(body["nodes"][0]["kind"], "person");
 }
 
+/// `include_qualified` is an optional boolean: asked for, the walk is
+/// answered; given any other type, it is refused rather than read as `false`.
+#[tokio::test]
+async fn relation_traversal_takes_include_qualified_as_a_boolean_only() {
+    let uri = "/v1/entities/07070707-0707-0707-0707-070707070707/traverse";
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        uri,
+        Some(r#"{"include_qualified":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["paths"][0]["steps"][0]["modality"].is_string(),
+        "{body}"
+    );
+    let (status, problem) = send(
+        mock_state().await,
+        "POST",
+        uri,
+        Some(r#"{"include_qualified":"yes"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "validation.failed", "{problem}");
+}
+
 /// A graph read refuses a parameter it does not take instead of answering an
 /// unfiltered page as if the filter applied.
 #[tokio::test]
@@ -5424,6 +5462,7 @@ async fn statement_list_returns_page_with_count() {
     assert_eq!(stmts[0]["predicate"], "brain:works_at");
     assert_eq!(stmts[0]["object"]["kind"], "value");
     assert_eq!(stmts[0]["object"]["value"]["value"], "Acme");
+    assert_eq!(stmts[0]["polarity"], "negative");
 }
 
 #[tokio::test]
@@ -5440,6 +5479,7 @@ async fn statement_get_returns_detail() {
     assert_eq!(body["statement_id"], "20202020-2020-2020-2020-202020202020");
     assert_eq!(body["kind"], "fact");
     assert_eq!(body["predicate"], "brain:works_at");
+    assert_eq!(body["polarity"], "negative");
     assert_eq!(body["tombstone_reason"], "none");
 }
 
