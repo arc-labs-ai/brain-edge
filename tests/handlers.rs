@@ -9166,6 +9166,7 @@ fn settlement_journal_frames() -> [(
                 LifecycleState::Completed {
                     obligation,
                     count: 3,
+                    extracted: None,
                 },
             ),
             0,
