@@ -442,6 +442,16 @@ validity filter is either `as_of_unix_nanos` or a `valid_from_unix_nanos` /
 `valid_to_unix_nanos` window; both together, or a window whose start is not before
 its end, is `400`.
 
+Statement detail, list and history rows carry `event_time`: when an event
+happened as its source states it, in its single ISO 8601 / EDTF form
+(`"T10:05"`, `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
+instant; `null` for a claim that is no event or states no time. A literal
+object is `{ "kind": "value", "value": { "type", "value" } }`, where `type` is
+`text`, `integer`, `float`, `bool`, `unix_nanos`, `blob` or `time`; a `time`
+value is a stated time in the same form (`{ "type": "time", "value": "T09:30" }`).
+A recall `claims` row with a literal object carries the same typed value as
+`object_value`, so a caller compares values by type, never by `object_label`.
+
 For relation writes, `relation_type` can name an active schema declaration or
 supply the wording of an open relation. When that wording has no matching
 declaration, Brain requires its `definition` and records it as
