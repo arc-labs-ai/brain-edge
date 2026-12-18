@@ -400,7 +400,7 @@ relation and statement ids are **UUID strings**.
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
 | `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `request.invalid` with a problem detail naming `aliases` |
 | `GET`  | `/v1/entities`                   | `type_id?` (omitted or `0` = every type), `kind?` (an open kind; omitted = every kind), `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100), `cursor?` | `{ entities: [...], count, next_cursor? }` — keyset-paged in ascending `(entity_type_id, entity_id)` order; `next_cursor` is an opaque hex token bound to the caller's space, omitted when the listing is exhausted |
-| `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids }` |
+| `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids, short_form }` — `short_form` marks a match on part of a name (`Acme` of `Acme Corp`), whose confidence is 0.9 × the share of the name's words kept |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, kind, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `entity_type_id` is the declared type `GET /v1/entity-types` lists, `null` for an entity of open type; `kind` is the open, coarse kind (`person`, `organization`, `place`, `thing` or a user detection label) of the labelled evidence that created the entity, `null` without one; `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
 | `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded?, include_qualified? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge, and carry the relation's identity and evidence; a directed relation is walked only `forward` on an outgoing walk and only `reverse` on an incoming one, a symmetric one either way; without `include_qualified` (default `false`) the walk follows `positive` relations of `actual` modality and `positive` `intended` or `scheduled` ones whose `valid_from` has come by `as_of_unix_nanos`, else by the time of the read; with it, every relation whatever its polarity and modality, each step reporting its `polarity`, `modality` and `recurrence`; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `label?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` — `label` matches an open label's wording (case and punctuation aside); the validity parameters keep edges valid at an instant or overlapping `[valid_from, valid_to)` |
@@ -453,12 +453,18 @@ relation, and `sources` lists the first 32 of them in evidence order, each
 projected the relation, `null` for a directly written one.
 
 Every relation row has one shape: the identity, `polarity`, `modality`,
-`recurrence`, `from_entity`, `to_entity` and `record` — `confidence`,
+`recurrence`, `from_entity`, `from_name`, `from_kind`, `to_entity`, `to_name`,
+`to_kind` and `record` — `confidence`,
 `valid_from_unix_nanos`, `valid_to_unix_nanos`, `properties`, `version`,
 `superseded_by`, `supersedes`, `chain_root`, `extractor_id`,
 `extracted_at_unix_nanos`, `tombstoned_at_unix_nanos` and `tombstoned`. A
 projected relation's validity is its statement's: a state holds over its
 resolved time, a stated property value from when it was stated until replaced.
+`from_name`/`to_name` are each endpoint's canonical name and
+`from_kind`/`to_kind` its open kind, read by Brain with the row (`null` when
+unknown). A statement row likewise carries `subject_name`, `subject_kind`,
+`object_name` and `object_kind` (`null` for a non-entity subject or object).
+Every statement route refuses a query parameter it does not take with `422`.
 `slot` is one of `object`, `recipient`, `participant`, `origin`,
 `destination`, `location` and `qualifier`; a role's name is a qualifier's
 label (always present for `qualifier`) or the bound schema role.

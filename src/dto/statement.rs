@@ -180,10 +180,22 @@ pub struct StatementDetailDto {
     pub kind: String,
     /// The subject entity (UUID).
     pub subject: String,
+    /// The subject entity's canonical name, read with the statement; `null`
+    /// when the subject is not an entity or no readable mention names it.
+    pub subject_name: Option<String>,
+    /// The subject entity's open kind (`person`, `organization`, `place`,
+    /// `thing` or a detection label); `null` when it has none.
+    pub subject_kind: Option<String>,
     /// The predicate.
     pub predicate: String,
     /// The object.
     pub object: StatementObjectDto,
+    /// The object entity's canonical name, read with the statement; `null`
+    /// when the object is not an entity or no readable mention names it.
+    pub object_name: Option<String>,
+    /// The object entity's open kind; `null` when the object is not an
+    /// entity or the entity has none.
+    pub object_kind: Option<String>,
     /// `positive` when the claim affirms its object; `negative` when it
     /// denies it: a value the subject does not hold (a replaced or ruled-out
     /// value), never to be read as the value the subject has.
@@ -316,8 +328,12 @@ impl From<StatementView> for StatementDetailDto {
             statement_id: uuid_string(&v.statement_id),
             kind: statement_kind_str(v.kind),
             subject: uuid_string(&v.subject),
+            subject_name: v.subject_caption.name,
+            subject_kind: v.subject_caption.kind,
             predicate: v.predicate,
             object: StatementObjectDto::from(v.object),
+            object_name: v.object_caption.name,
+            object_kind: v.object_caption.kind,
             polarity: v.polarity,
             evidence: evidence.iter().map(mem_id_decimal).collect(),
             confidence: v.confidence,
@@ -347,6 +363,7 @@ fn optional_uuid(b: &[u8; 16]) -> Option<String> {
 
 /// `GET /v1/statements/{id}` query parameters.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetStatementQuery {
     /// Follow supersession to the current chain head (default `true`).
     #[serde(default = "default_follow_supersession")]
@@ -367,6 +384,7 @@ pub fn get_request_from(
 
 /// `GET /v1/statements` query parameters. All optional.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListStatementsQuery {
     /// Subject entity id (UUID) filter; omitted → any subject.
     #[serde(default)]
@@ -788,6 +806,7 @@ impl SupersedeStatementBody {
 
 /// `DELETE /v1/statements/{id}` and `POST /v1/statements/{id}/retract` query.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementRetireQuery {
     /// Why the row was retired; `user_request` when omitted.
     #[serde(default)]
@@ -911,6 +930,7 @@ impl From<StatementRetractResponse> for RetractStatementResponseDto {
 
 /// `GET /v1/statements/{id}/history` query.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementHistoryQuery {
     /// Include tombstoned versions. Off by default: the usual question is
     /// "how did this claim change", not "what was retired".
@@ -1206,6 +1226,8 @@ mod statement_authoring_tests {
                     subject_pending_audit_id: [0u8; 16],
                     predicate: "p".into(),
                     object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+                    subject_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+                    object_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
                     polarity: Polarity::Positive,
                     confidence: 1.0,
                     evidence: EvidenceRefWire::Inline(vec![]),
@@ -1257,6 +1279,8 @@ mod statement_authoring_tests {
             subject_pending_audit_id: [0u8; 16],
             predicate: "p".into(),
             object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+            subject_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+            object_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
             polarity: Polarity::Positive,
             confidence: 1.0,
             evidence: EvidenceRefWire::Inline(evidence),

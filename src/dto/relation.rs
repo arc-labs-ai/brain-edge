@@ -146,8 +146,19 @@ pub struct RelationDetailDto {
     pub recurrence: Recurrence,
     /// The `from` endpoint entity (UUID).
     pub from_entity: String,
+    /// The `from` entity's canonical name, read with the relation; `null`
+    /// when no readable mention names it.
+    pub from_name: Option<String>,
+    /// The `from` entity's open kind (`person`, `organization`, `place`,
+    /// `thing` or a detection label); `null` when it has none.
+    pub from_kind: Option<String>,
     /// The `to` endpoint entity (UUID).
     pub to_entity: String,
+    /// The `to` entity's canonical name, read with the relation; `null` when
+    /// no readable mention names it.
+    pub to_name: Option<String>,
+    /// The `to` entity's open kind; `null` when it has none.
+    pub to_kind: Option<String>,
     /// The relation's validity, version chain and lifecycle.
     record: RelationRecordDto,
 }
@@ -194,7 +205,11 @@ impl From<RelationView> for RelationDetailDto {
             modality: v.modality,
             recurrence: v.recurrence,
             from_entity: uuid_string(&v.from_entity),
+            from_name: v.from_caption.name,
+            from_kind: v.from_caption.kind,
             to_entity: uuid_string(&v.to_entity),
+            to_name: v.to_caption.name,
+            to_kind: v.to_caption.kind,
             record: RelationRecordDto {
                 confidence: v.confidence,
                 valid_from_unix_nanos: v.valid_from_unix_nanos,
@@ -444,6 +459,8 @@ mod relation_tests {
             recurrence: Recurrence::Single,
             from_entity: [0x02u8; 16],
             to_entity: [0x03u8; 16],
+            from_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+            to_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
             properties_blob: Vec::new(),
             extractor_id: 0,
             extracted_at_unix_nanos: 0,
@@ -487,6 +504,8 @@ mod relation_tests {
             [
                 "evidence",
                 "from_entity",
+                "from_kind",
+                "from_name",
                 "modality",
                 "open_label",
                 "polarity",
@@ -496,6 +515,8 @@ mod relation_tests {
                 "relation_type",
                 "symmetric",
                 "to_entity",
+                "to_kind",
+                "to_name",
             ]
         );
         assert!(row["open_label"].is_null());
@@ -1058,6 +1079,8 @@ mod relation_authoring_tests {
             recurrence: Recurrence::Single,
             from_entity: [2u8; 16],
             to_entity: [3u8; 16],
+            from_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+            to_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
             properties_blob: vec![0xbe, 0xef],
             extractor_id: 4,
             extracted_at_unix_nanos: 5,
