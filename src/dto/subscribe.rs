@@ -633,7 +633,9 @@ impl From<LifecycleState> for LifecycleStateDto {
             LifecycleState::Retrying { obligation } => Self::Retrying {
                 obligation: obligation.into(),
             },
-            LifecycleState::Completed { obligation, count } => Self::Completed {
+            LifecycleState::Completed {
+                obligation, count, ..
+            } => Self::Completed {
                 obligation: obligation.into(),
                 count,
             },
@@ -977,6 +979,7 @@ mod subscribe_tests {
                     token: 1,
                 },
                 count: 3,
+                extracted: None,
             },
         };
         let json = serde_json::to_value(LifecycleEventDto::from(event)).unwrap();
