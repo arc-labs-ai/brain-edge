@@ -243,7 +243,7 @@ fn declared_relation_identity() -> RelationIdentity {
         evidence: RelationEvidence {
             count: 1,
             sources: vec![RelationSource {
-                memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                memory_id: INSPECT_MEMORY_ID,
                 assertion_id: None,
             }],
         },
@@ -264,7 +264,7 @@ fn open_relation_identity() -> RelationIdentity {
         evidence: RelationEvidence {
             count: 1,
             sources: vec![RelationSource {
-                memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                memory_id: INSPECT_MEMORY_ID,
                 assertion_id: None,
             }],
         },
@@ -291,7 +291,7 @@ fn projected_relation_identity() -> RelationIdentity {
             count: 2,
             sources: vec![
                 RelationSource {
-                    memory_id: INSPECT_MEMORY_ID.to_be_bytes(),
+                    memory_id: INSPECT_MEMORY_ID,
                     assertion_id: Some(AssertionId {
                         memory_id: INSPECT_MEMORY_ID,
                         generation: DERIVATION_GENERATION,
@@ -299,7 +299,7 @@ fn projected_relation_identity() -> RelationIdentity {
                     }),
                 },
                 RelationSource {
-                    memory_id: (9u128 << 16).to_be_bytes(),
+                    memory_id: 9u128 << 16,
                     assertion_id: Some(AssertionId {
                         memory_id: 9 << 16,
                         generation: 1,

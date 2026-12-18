@@ -1011,7 +1011,7 @@ mod entity_tests {
                 evidence: RelationEvidence {
                     count: 1,
                     sources: vec![RelationSource {
-                        memory_id: 4u128.to_be_bytes(),
+                        memory_id: 4,
                         assertion_id: None,
                     }],
                 },

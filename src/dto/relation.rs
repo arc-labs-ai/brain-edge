@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::receipt::AssertionIdDto;
 use super::statement::RetireReasonDto;
-use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
+use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default page size for the list endpoint when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -100,7 +100,7 @@ struct RelationSourceDto {
 impl From<RelationSource> for RelationSourceDto {
     fn from(source: RelationSource) -> Self {
         Self {
-            memory_id: mem_id_decimal(&source.memory_id),
+            memory_id: source.memory_id.to_string(),
             assertion_id: source.assertion_id.map(AssertionIdDto::from),
         }
     }
@@ -434,7 +434,7 @@ mod relation_tests {
                 count: 3,
                 sources: vec![
                     RelationSource {
-                        memory_id: 7u128.to_be_bytes(),
+                        memory_id: 7,
                         assertion_id: Some(AssertionId {
                             memory_id: 7,
                             generation: 1,
@@ -442,7 +442,7 @@ mod relation_tests {
                         }),
                     },
                     RelationSource {
-                        memory_id: 9u128.to_be_bytes(),
+                        memory_id: 9,
                         assertion_id: None,
                     },
                 ],

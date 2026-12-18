@@ -259,7 +259,11 @@ replaces an earlier one) or `many` (values accumulate). A time's optional
 the cited segments state different said-at times. Time values are EDTF and
 include time of day (`2026-03-02T09:30`, with `Z` or an offset, and in
 intervals) and yearless dates (`XXXX-03-02`). Entity sections carry each
-entity's open `kind` (nullable). A compose refusal names its `reason` and the
+entity's open `kind` (nullable). A failed compose receipt names its cause:
+`deferred`, `deadline`, `provider` (a permanent provider refusal, such as a
+rejected key; terminal on the first failure), `unavailable` (a transient
+provider failure, retried until the stage ends `retry_exhausted`),
+`invalid_output` or `limit_exceeded`. A compose refusal names its `reason` and the
 candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
 `time_precision_mismatch`, `time_duration_mismatch`,
 `time_actual_after_created_at`, `time_unsplit_range`,
