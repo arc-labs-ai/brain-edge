@@ -105,6 +105,10 @@ pub enum StatementValueDto {
     UnixNanos { value: u64 },
     /// Opaque bytes, as a lowercase hex string.
     Blob { value: String },
+    /// A stated time in its single ISO 8601 / EDTF form: a time of day
+    /// (`"T09:30"`), a date (`"2026-12-21"`, `"XXXX-03-03"`), a date and time
+    /// or a period (`"T10:05/T10:19"`).
+    Time { value: String },
 }
 
 impl From<StatementValueWire> for StatementValueDto {
@@ -118,6 +122,7 @@ impl From<StatementValueWire> for StatementValueDto {
             StatementValueWire::Blob(b) => Self::Blob {
                 value: hex_encode(&b),
             },
+            StatementValueWire::Time(t) => Self::Time { value: t },
         }
     }
 }
@@ -218,6 +223,10 @@ pub struct StatementDetailDto {
     pub state: &'static str,
     /// When the content happened (unix nanos; `0` = unset).
     pub event_at_unix_nanos: u64,
+    /// When an event happened as its source states it (`"T10:05"`,
+    /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
+    /// instant; `null` for a claim that is no event or states no time.
+    pub event_time: Option<String>,
     /// Bi-temporal validity start (unix nanos).
     pub valid_from_unix_nanos: u64,
     /// Bi-temporal validity end (`0` = still valid).
@@ -339,6 +348,7 @@ impl From<StatementView> for StatementDetailDto {
             confidence: v.confidence,
             state: claim_state_str(v.state),
             event_at_unix_nanos: v.event_at_unix_nanos,
+            event_time: v.event_time,
             valid_from_unix_nanos: v.valid_from_unix_nanos,
             valid_to_unix_nanos: v.valid_to_unix_nanos,
             tombstoned: v.tombstoned,
@@ -639,6 +649,7 @@ impl TryFrom<StatementValueDto> for StatementValueWire {
             StatementValueDto::Blob { value } => {
                 Self::Blob(hex_decode(&value).map_err(|_| "a blob value must be hex".to_owned())?)
             }
+            StatementValueDto::Time { value } => Self::Time(value),
         })
     }
 }
@@ -1237,6 +1248,7 @@ mod statement_authoring_tests {
                     valid_from_unix_nanos: 0,
                     valid_to_unix_nanos: 0,
                     event_at_unix_nanos: 0,
+                    event_time: None,
                     version: 1,
                     superseded_by: [0u8; 16],
                     supersedes: [0u8; 16],
@@ -1290,6 +1302,7 @@ mod statement_authoring_tests {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             event_at_unix_nanos: 0,
+            event_time: None,
             version: 1,
             superseded_by: [0u8; 16],
             supersedes: [0u8; 16],

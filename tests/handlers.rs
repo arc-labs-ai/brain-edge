@@ -410,6 +410,7 @@ fn sample_statement_view() -> StatementView {
         valid_from_unix_nanos: 10,
         valid_to_unix_nanos: 0,
         event_at_unix_nanos: 5,
+        event_time: None,
         version: 1,
         superseded_by: [0; 16],
         supersedes: [0; 16],
