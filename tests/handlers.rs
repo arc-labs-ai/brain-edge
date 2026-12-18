@@ -317,6 +317,11 @@ fn relation_view(identity: RelationIdentity) -> RelationView {
         identity,
         from_entity: seeded_wire_id(0x11),
         to_entity: seeded_wire_id(0x12),
+        from_caption: brain_db_sdk::wire::types::EntityCaptionWire {
+            name: Some("Ada Lovelace".into()),
+            kind: Some("person".into()),
+        },
+        to_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
         polarity: Polarity::Negative,
         modality: Modality::Scheduled,
         recurrence: Recurrence::Single,
@@ -391,6 +396,11 @@ fn sample_statement_view() -> StatementView {
         subject_pending_audit_id: [0; 16],
         predicate: "brain:works_at".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("Acme".into())),
+        subject_caption: brain_db_sdk::wire::types::EntityCaptionWire {
+            name: Some("Ada Lovelace".into()),
+            kind: Some("person".into()),
+        },
+        object_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
         polarity: brain_db_sdk::wire::types::Polarity::Negative,
         confidence: 0.95,
         evidence: EvidenceRefWire::Inline(Vec::new()),
@@ -1502,6 +1512,7 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
                 resolved_entity: seeded_wire_id(0x07),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
+                short_form: false,
             },
         )
         .await;
@@ -5441,6 +5452,23 @@ async fn graph_reads_refuse_unknown_parameters_unprocessable() {
     for (method, uri, body) in [
         ("GET", "/v1/graph?limit=10&as_of=5", None),
         ("GET", "/v1/entities?limit=10&knd=person", None),
+        ("GET", "/v1/statements?limit=10&bogus=1", None),
+        ("GET", "/v1/statements?polarity=negative", None),
+        (
+            "GET",
+            "/v1/statements/20202020-2020-2020-2020-202020202020?bogus=1",
+            None,
+        ),
+        (
+            "GET",
+            "/v1/statements/20202020-2020-2020-2020-202020202020/history?bogus=1",
+            None,
+        ),
+        (
+            "DELETE",
+            "/v1/statements/20202020-2020-2020-2020-202020202020?bogus=1",
+            None,
+        ),
         (
             "GET",
             "/v1/entities/07070707-0707-0707-0707-070707070707/relations?as_of=5",
@@ -5470,6 +5498,33 @@ async fn statement_list_returns_page_with_count() {
     assert_eq!(stmts[0]["object"]["kind"], "value");
     assert_eq!(stmts[0]["object"]["value"]["value"], "Acme");
     assert_eq!(stmts[0]["polarity"], "negative");
+}
+
+/// A statement and a relation name their entity endpoints as Brain read them
+/// with the row, so a caller needs no lookup per entity; an endpoint Brain
+/// could not name is `null`.
+#[tokio::test]
+async fn statement_and_relation_rows_name_their_entity_endpoints() {
+    let (status, body) = send(mock_state().await, "GET", "/v1/statements?limit=10", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = &body["statements"][0];
+    assert_eq!(row["subject_name"], "Ada Lovelace", "{row}");
+    assert_eq!(row["subject_kind"], "person", "{row}");
+    assert!(row["object_name"].is_null(), "{row}");
+    assert!(row["object_kind"].is_null(), "{row}");
+
+    let (status, row) = send(
+        mock_state().await,
+        "GET",
+        "/v1/relations/10101010-1010-1010-1010-101010101010",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["from_name"], "Ada Lovelace", "{row}");
+    assert_eq!(row["from_kind"], "person", "{row}");
+    assert!(row["to_name"].is_null(), "{row}");
+    assert!(row["to_kind"].is_null(), "{row}");
 }
 
 #[tokio::test]

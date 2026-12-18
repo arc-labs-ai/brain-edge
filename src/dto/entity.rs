@@ -89,6 +89,10 @@ pub struct ResolveEntityResponseDto {
     /// be one: a short form made only of common words (`warehouse` for
     /// `warehouse B`) names a candidate, not a match. Empty otherwise.
     pub candidate_ids: Vec<String>,
+    /// `true` when the name matched as a short form of an entity's name or
+    /// alias (`Acme` for `Acme Corp`); its confidence is then 0.9 times the
+    /// share of the name's words it keeps (`Acme`: 0.45).
+    pub short_form: bool,
 }
 
 /// The resolver tier that decided an entity resolve, cheapest first.
@@ -101,7 +105,8 @@ pub enum ResolutionTierDto {
     Exact,
     /// The name is a short form of exactly one entity's name or alias that
     /// keeps a word written as a name (its words a strict subset: `Acme` for
-    /// `Acme Corp`, confidence 0.9), or an exact name once its leading words
+    /// `Acme Corp`, `short_form` set, confidence 0.9 times the share of the
+    /// name's words it keeps), or an exact name once its leading words
     /// most of the space's memories use are set aside (`the patient` for
     /// `Patient`, confidence 0.9), else a trigram fuzzy match on the name. A
     /// short form of several entities, or one made only of common words, is
@@ -147,6 +152,7 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
             confidence: r.confidence,
             entity_id: bound.then(|| uuid_string(&r.resolved_entity)),
             candidate_ids: r.candidate_ids.iter().map(uuid_string).collect(),
+            short_form: r.short_form,
         }
     }
 }
@@ -798,6 +804,7 @@ mod entity_tests {
             resolved_entity: id,
             candidate_ids: vec![],
             audit_id: [0u8; 16],
+            short_form: false,
         };
         let dto = ResolveEntityResponseDto::from(resolved);
         assert_eq!(dto.outcome, "resolved");
@@ -814,6 +821,7 @@ mod entity_tests {
             resolved_entity: id, // sentinel present on the wire, must be dropped
             candidate_ids: vec![[0x11u8; 16], [0x22u8; 16]],
             audit_id: [0u8; 16],
+            short_form: false,
         };
         let dto = ResolveEntityResponseDto::from(ambiguous);
         assert_eq!(dto.outcome, "ambiguous");
