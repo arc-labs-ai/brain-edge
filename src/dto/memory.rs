@@ -1176,6 +1176,11 @@ pub struct RecallClaimDto {
     pub object_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_entity_id: Option<String>,
+    /// The typed literal the claim states (`{"type": "time", "value":
+    /// "T09:30"}`), so a caller compares values by type; absent for an
+    /// entity object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_value: Option<crate::dto::statement::StatementValueDto>,
     pub state: ClaimStateDto,
     /// `negative`: the subject does not hold the value. A denied claim is
     /// never a member of a `singular`, `set` or `contested` answer.
@@ -1193,6 +1198,7 @@ impl From<ClaimView> for RecallClaimDto {
             statement_id: uuid_string(&claim.statement_id),
             object_label: claim.object_label,
             object_entity_id: claim.object_entity_id.as_ref().map(uuid_string),
+            object_value: claim.object_value.map(Into::into),
             state: claim.state.into(),
             polarity: claim.polarity,
             tier: TrustTierDto::from_byte(claim.tier),
@@ -4299,6 +4305,7 @@ mod memory_tests {
             statement_id: [1; 16],
             object_label: "x".into(),
             object_entity_id: None,
+            object_value: None,
             state: ClaimStateWire::Unspecified,
             polarity: Polarity::Negative,
             tier: 3,
