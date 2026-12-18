@@ -1469,6 +1469,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete: true,
+            relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Matched,
             // Brain's ranking order: the first hit was found by the
             // statement lane only, so its semantic cosine is 0 while its
             // fused score leads.
@@ -8549,6 +8550,7 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["shape"], "passages");
     assert_eq!(body["shape_disposition"], "not_declared");
+    assert_eq!(body["relevance"], "matched");
     assert_eq!(body["claims"], json!([]));
     assert!(body.get("claims_next_cursor").is_none(), "{body}");
     assert_eq!(body["evidence_complete"], true);

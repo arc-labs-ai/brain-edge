@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, memories, shape_disposition, claims, is_final, cumulative_count, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -140,12 +140,21 @@ default and is clamped to 1,000. `include_text` and `include_graph` default to
 
 `memories` carries hits in Brain's returned ranking order. `evidence_complete`
 is false when the answer rests on more evidence than the response includes.
+`relevance` says whether a `passages` answer found anything that answers the
+query, judged against the space's own statistics: `matched` when a hit's
+`confidence` reaches 0.5, `no_match` when none does (then `memories` is empty —
+unlike an empty space or an over-narrow filter, which answer `unjudged`), and
+`unjudged` for every other shape or a space that measured no relevance
+populations. Ranking does not change.
 Each hit carries:
 
 - Decimal strings `memory_id` and `session_id`, a nullable numeric
   `session_ordinal`, and a nullable `space_id`.
 - `text`, nullable `creator`, `kind`, `confidence`, `salience_now` and
-  `salience_initial`. `lifecycle`, `counts` and `pipeline` use the state objects
+  `salience_initial`. `confidence` is calibrated relevance in `[0, 1]`, not a
+  cosine: how strongly the hit answers the query against the space's own
+  populations of answering and unrelated pairs, with 0.5 the decision point
+  `relevance` applies and `0` when nothing was judged. `lifecycle`, `counts` and `pipeline` use the state objects
   described in the memory read and lifecycle sections below.
 - Decimal string `ingested_at` (Brain ingestion time), optional `created_at`
   (the source's creation time at its stated precision) and `assertion` (the
