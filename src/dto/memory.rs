@@ -32,13 +32,13 @@ use brain_db_sdk::wire::types::{
     MemoryListTotalWire, MemoryPipelineDetailWire, MemoryPipelineWire, MemoryRelatedGroupKind,
     MemoryRelatedRequest, MemoryRelatedResponse, MemoryResult, MemoryRowCounts,
     MemorySimilarRequest, MemorySimilarResponse, MemorySourceWire, MemorySupersedeResponse,
-    RankedItemKindWire, RecallCandidateKind, RecallResponseFrame as RecallResponseFrameWire,
-    RecallTrace, RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics,
-    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceFilterChain,
-    RecallTraceProjectorDropCause, RecallTraceReadStrategy, RecallTraceResolutionOutcome,
-    RecallTraceRetrieverStatus, ReextractOutcome, ReextractResponse, ResolvedCell, RestoreOutcome,
-    RestoreResponse, RetrieverNameWire, ShapeDispositionWire, StageKind, TraceModality, WaitMode,
-    WantWire, WireMemoryId,
+    RankedItemKindWire, RecallCandidateKind, RecallRelevanceWire,
+    RecallResponseFrame as RecallResponseFrameWire, RecallTrace, RecallTraceAssembly,
+    RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason, RecallTraceDroppedId,
+    RecallTraceFilterChain, RecallTraceProjectorDropCause, RecallTraceReadStrategy,
+    RecallTraceResolutionOutcome, RecallTraceRetrieverStatus, ReextractOutcome, ReextractResponse,
+    ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire, ShapeDispositionWire,
+    StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -283,6 +283,30 @@ impl From<ShapeDispositionWire> for ShapeDispositionDto {
             ShapeDispositionWire::NotDeclared => Self::NotDeclared,
             ShapeDispositionWire::Honoured => Self::Honoured,
             ShapeDispositionWire::Displaced => Self::Displaced,
+        }
+    }
+}
+
+/// Whether a `passages` answer found anything that answers the query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallRelevanceDto {
+    /// Not judged: a cell, event or scalar answer, or a space that measured
+    /// no relevance populations. The memories are returned as ranked.
+    Unjudged,
+    /// At least one returned memory's `confidence` reaches 0.5.
+    Matched,
+    /// Nothing in the space answers the query; `memories` is empty. Distinct
+    /// from an empty space or an over-narrow filter, which are `unjudged`.
+    NoMatch,
+}
+
+impl From<RecallRelevanceWire> for RecallRelevanceDto {
+    fn from(r: RecallRelevanceWire) -> Self {
+        match r {
+            RecallRelevanceWire::Unjudged => Self::Unjudged,
+            RecallRelevanceWire::Matched => Self::Matched,
+            RecallRelevanceWire::NoMatch => Self::NoMatch,
         }
     }
 }
@@ -948,6 +972,10 @@ pub struct MemoryHit {
     /// reranker did not score it: the reranker did not run for this recall,
     /// the hit was outside its window, or it is a write not yet committed.
     pub rerank_score: Option<f32>,
+    /// How strongly this hit answers the query, in `[0, 1]`, judged against
+    /// the space's own statistics; 0.5 is the decision point the response's
+    /// `relevance` applies, and `0` means nothing was judged. Not a cosine:
+    /// that is `similarity_score`.
     pub confidence: f32,
     pub salience_now: f32,
     pub kind: MemoryKindDto,
@@ -1318,6 +1346,10 @@ pub struct RecallResponseDto {
     /// the evidence, so any drop makes it false — most often because
     /// `max_results` cut a longer list. It never changes the shape.
     pub evidence_complete: bool,
+    /// Whether a `passages` answer found anything that answers the query.
+    /// `no_match` returns no memories and tells that apart from an empty
+    /// space; every other shape is `unjudged`.
+    pub relevance: RecallRelevanceDto,
     pub memories: Vec<MemoryHit>,
     pub shape_disposition: ShapeDispositionDto,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1395,7 @@ impl RecallResponseDto {
             claims: Vec::new(),
             claims_next_cursor: None,
             evidence_complete: false,
+            relevance: RecallRelevanceDto::Unjudged,
             memories: Vec::new(),
             is_final: false,
             cumulative_count: 0,
@@ -1387,6 +1420,7 @@ impl RecallResponseDto {
             response.emptied_by_state = frame.emptied_by_state.map(Into::into);
             response.cell = frame.cell.map(RecallCellDto::from);
             response.evidence_complete = frame.evidence_complete;
+            response.relevance = frame.relevance.into();
             response.memories.extend(
                 frame
                     .memories
@@ -4045,6 +4079,7 @@ mod memory_tests {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete,
+            relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             cumulative_count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
             memories,
             is_final: true,
@@ -4302,6 +4337,24 @@ mod memory_tests {
         ))
         .expect("serialize");
         assert!(json.get("claims_next_cursor").is_none(), "{json}");
+    }
+
+    /// A recall that found nothing answering the query says `no_match`, which
+    /// an empty space's empty page (`unjudged`) does not.
+    #[test]
+    fn a_no_match_recall_is_distinguishable_from_an_empty_space() {
+        let mut no_match = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        no_match.relevance = brain_db_sdk::wire::types::RecallRelevanceWire::NoMatch;
+        let empty = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        let json = |frame| {
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .expect("serialize")
+        };
+        let (no_match, empty) = (json(no_match), json(empty));
+        assert_eq!(no_match["relevance"], "no_match");
+        assert_eq!(no_match["memories"], serde_json::json!([]));
+        assert_eq!(empty["relevance"], "unjudged");
+        assert_eq!(empty["memories"], serde_json::json!([]));
     }
 
     #[test]
@@ -4961,6 +5014,7 @@ mod recall_trace_tests {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete: true,
+            relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,
