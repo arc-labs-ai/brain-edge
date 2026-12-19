@@ -1394,9 +1394,13 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
                 ingested_at: 1_700_000_000,
                 edges_out_count: 2,
                 embedding_model_fp: seeded_wire_id(0x42),
-                pending_stages: vec![brain_db_sdk::wire::types::StageKind::Extractor],
+                pending_stages: vec![
+                    brain_db_sdk::wire::types::StageKind::Embedding,
+                    brain_db_sdk::wire::types::StageKind::Extractor,
+                ],
                 has_active_schema: true,
                 trace,
+                processing_lag: 5,
             },
         )
         .await;
@@ -1479,6 +1483,8 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             cumulative_count: 2,
             estimated_remaining: Some(0),
             trace: request.trace.then(|| Box::new(sample_recall_trace())),
+            settled_through_lsn: 40,
+            accepted_write_lsn: u64::MAX,
         },
     )
     .await;
@@ -8526,7 +8532,8 @@ async fn passthrough_encode_keeps_every_field() {
             "kind": "semantic", "ingested_at": "1700000000", "auto_edges_added": 2,
             "lsn": "1", "space_id": "11000000-0000-0000-0000-00000000002a", "session_id": "17",
             "edges_out_count": 2, "embedding_model_fp": "42424242424242424242424242424242",
-            "pending_stages": ["extractor"], "has_active_schema": true,
+            "pending_stages": ["embedding", "extractor"], "has_active_schema": true,
+            "processing_lag": 5,
             "trace": {
                 "stages": [],
                 "artifacts": {
@@ -8558,6 +8565,8 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["is_final"], true);
     assert_eq!(body["cumulative_count"], 2);
     assert_eq!(body["estimated_remaining"], 0);
+    assert_eq!(body["settled_through_lsn"], "40");
+    assert_eq!(body["accepted_write_lsn"], u64::MAX.to_string());
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
     assert_eq!(
         body["trace"]["occurrence"],
@@ -8715,7 +8724,8 @@ fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
     }
 }
 
-const SPACE_STATUS_COUNTS: [(&str, u64); 9] = [
+const SPACE_STATUS_COUNTS: [(&str, u64); 12] = [
+    ("embedding_pending", 9),
     ("extraction_pending", 1),
     ("entity_resolution_pending", 2),
     ("statement_indexing_pending", 3),
@@ -8725,6 +8735,8 @@ const SPACE_STATUS_COUNTS: [(&str, u64); 9] = [
     ("auto_edges_pending", 7),
     ("temporal_edges_pending", 8),
     ("failed_writes", 0),
+    ("processing_lag", 10),
+    ("processing_lag_budget", 1_000_000),
 ];
 
 fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
@@ -8732,6 +8744,7 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
         accepted_write_lsn: u64::MAX,
         settled_through_lsn: JOURNAL_START,
         settled: false,
+        embedding_pending: 9,
         extraction_pending: 1,
         entity_resolution_pending: 2,
         statement_indexing_pending: 3,
@@ -8753,6 +8766,8 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
             pending: 2,
             failed: 1,
         },
+        processing_lag: 10,
+        processing_lag_budget: 1_000_000,
     }
 }
 

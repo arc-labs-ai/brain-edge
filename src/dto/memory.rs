@@ -159,6 +159,9 @@ pub enum StageKindDto {
     AutoEdge,
     TemporalEdge,
     Extractor,
+    /// The memory's embedding. Meaning (vector) reads and similarity edges
+    /// see the memory once it completes.
+    Embedding,
 }
 
 impl From<StageKind> for StageKindDto {
@@ -167,6 +170,7 @@ impl From<StageKind> for StageKindDto {
             StageKind::AutoEdge => Self::AutoEdge,
             StageKind::TemporalEdge => Self::TemporalEdge,
             StageKind::Extractor => Self::Extractor,
+            StageKind::Embedding => Self::Embedding,
         }
     }
 }
@@ -828,6 +832,11 @@ impl From<MemorySupersedeResponse> for MemorySupersedeResponseDto {
 }
 
 /// `POST /v1/memories` response.
+///
+/// An `ack` response means the memory is durable and readable by text at
+/// once; `pending_stages` lists the work that follows (embedding, links,
+/// facts). The write is fully settled once the space status's
+/// `settled_through_lsn` reaches `lsn`.
 #[derive(Debug, Serialize)]
 pub struct EncodeResponseDto {
     pub memory_id: String,
@@ -848,6 +857,9 @@ pub struct EncodeResponseDto {
     pub has_active_schema: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<EncodeTraceDto>,
+    /// Memories of the space still queued for embedding and extraction when
+    /// the write was acknowledged.
+    pub processing_lag: u64,
 }
 
 impl EncodeResponseDto {
@@ -864,6 +876,7 @@ impl EncodeResponseDto {
             pending_stages: r.pending_stages.into_iter().map(Into::into).collect(),
             has_active_schema: r.has_active_schema,
             trace: r.trace.map(EncodeTraceDto::from),
+            processing_lag: r.processing_lag,
             memory_id: r.memory_id.to_string(),
             was_deduplicated: r.was_deduplicated,
             salience: r.salience,
@@ -1375,6 +1388,13 @@ pub struct RecallResponseDto {
     pub estimated_remaining: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Box<RecallTraceDto>>,
+    /// The space's settled watermark when the read started, as a decimal
+    /// string: every write at or below it is fully visible to this read
+    /// (meaning, links, facts). A memory matched by text can be newer.
+    pub settled_through_lsn: String,
+    /// The space's newest accepted write when the read started, as a decimal
+    /// string.
+    pub accepted_write_lsn: String,
 }
 
 impl RecallResponseDto {
@@ -1407,6 +1427,8 @@ impl RecallResponseDto {
             cumulative_count: 0,
             estimated_remaining: None,
             trace,
+            settled_through_lsn: "0".to_owned(),
+            accepted_write_lsn: "0".to_owned(),
         };
         for frame in frames {
             response.memories.extend(
@@ -1441,6 +1463,8 @@ impl RecallResponseDto {
             response.is_final = frame.is_final;
             response.cumulative_count = frame.cumulative_count;
             response.estimated_remaining = frame.estimated_remaining;
+            response.settled_through_lsn = frame.settled_through_lsn.to_string();
+            response.accepted_write_lsn = frame.accepted_write_lsn.to_string();
         }
         if let Some(trace) = &mut response.trace {
             trace.matched_questions = response
@@ -4091,6 +4115,8 @@ mod memory_tests {
             is_final: true,
             estimated_remaining: Some(0),
             trace: None,
+            settled_through_lsn: 0,
+            accepted_write_lsn: 0,
         }
     }
 
@@ -4178,8 +4204,10 @@ mod memory_tests {
             pending_stages: vec![],
             has_active_schema: true,
             trace: None,
+            processing_lag: u64::MAX,
         };
         let dto = EncodeResponseDto::new(resp, "own".into());
+        assert_eq!(dto.processing_lag, u64::MAX);
         assert_eq!(dto.memory_id, "7"); // 128-bit id -> decimal string
         assert!(dto.was_deduplicated);
         assert_eq!(dto.salience.to_bits(), 0.42f32.to_bits());
@@ -4271,6 +4299,33 @@ mod memory_tests {
         assert_eq!(dto.shape, "passages");
         assert!(!dto.evidence_complete);
         assert!(dto.memories.is_empty());
+        assert_eq!(
+            (
+                dto.settled_through_lsn.as_str(),
+                dto.accepted_write_lsn.as_str()
+            ),
+            ("0", "0")
+        );
+    }
+
+    /// The watermarks are the space's state when the read started, carried by
+    /// the final frame as decimal strings so a 64-bit LSN survives JSON.
+    #[test]
+    fn recall_carries_the_read_start_watermarks_as_decimal_strings() {
+        let mut first = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        first.settled_through_lsn = 1;
+        first.accepted_write_lsn = 2;
+        let mut last = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        last.settled_through_lsn = u64::MAX - 1;
+        last.accepted_write_lsn = u64::MAX;
+        let json = serde_json::to_value(RecallResponseDto::from_frames(
+            vec![first, last],
+            &names(),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(json["settled_through_lsn"], "18446744073709551614");
+        assert_eq!(json["accepted_write_lsn"], "18446744073709551615");
     }
 
     /// Every enumerated value is a snake_case name and the claims cursor is
@@ -4416,18 +4471,21 @@ mod memory_tests {
             edges_out_count: 0,
             embedding_model_fp: [0; 16],
             pending_stages: vec![
+                StageKind::Embedding,
                 StageKind::AutoEdge,
                 StageKind::TemporalEdge,
                 StageKind::Extractor,
             ],
             has_active_schema: false,
             trace: None,
+            processing_lag: 3,
         };
         let json = serde_json::to_value(EncodeResponseDto::new(resp, "own".into())).unwrap();
         assert_eq!(
             json["pending_stages"],
-            serde_json::json!(["auto_edge", "temporal_edge", "extractor"])
+            serde_json::json!(["embedding", "auto_edge", "temporal_edge", "extractor"])
         );
+        assert_eq!(json["processing_lag"], 3);
         assert_eq!(json["kind"], "episodic");
         assert_eq!(json["space_id"], "own");
     }
@@ -5026,6 +5084,8 @@ mod recall_trace_tests {
             is_final: true,
             cumulative_count: 0,
             estimated_remaining: Some(0),
+            settled_through_lsn: 0,
+            accepted_write_lsn: 0,
             trace: Some(Box::new(RecallTrace {
                 occurrence: brain_db_sdk::wire::types::RecallTraceOccurrence::default(),
                 diagnostics: super::RecallTraceDiagnostics::default(),

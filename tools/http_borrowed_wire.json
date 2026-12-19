@@ -1130,6 +1130,9 @@
       },
       "variants": [
         {
+          "name": "Embedding"
+        },
+        {
           "name": "Extraction"
         },
         {
@@ -1524,8 +1527,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "9d276e8844622d5f3c22b9873ff672664b4a6d95",
-    "sha256": "f919a50160709e13aa5f07d93facf595d16b82d943b8255e7ba2840257f730dd"
+    "revision": "3b78aa84115b01afa00203ef7fe2404a8e9d36cc",
+    "sha256": "010a33b5fc177e85cf13cdcfa0c8596e2894f5ef1f2c94d2cc39bb8bd2d0d87f"
   },
   "sources": {
     "assertion": {

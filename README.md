@@ -77,7 +77,7 @@ subject there, and erasing a subject means destroying that key's data set.
 
 | Method   | Path              | Body / query                               | Returns |
 | -------- | ----------------- | ------------------------------------------ | ------- |
-| `POST`   | `/v1/memories`    | `{ text, source_context?, session?, wait?, allow_duplicates?, client_request_id? }`         | `{ memory_id, was_deduplicated, salience, kind, ingested_at, auto_edges_added }` — optional `session` and returned `memory_id` are decimal strings |
+| `POST`   | `/v1/memories`    | `{ text, source_context?, session?, wait?, allow_duplicates?, client_request_id? }`         | `{ memory_id, was_deduplicated, salience, kind, ingested_at, auto_edges_added, lsn, space_id, session_id, edges_out_count, embedding_model_fp, pending_stages, has_active_schema, processing_lag, trace? }` — optional `session` and returned `memory_id`, `lsn` and `session_id` are decimal strings; `processing_lag` is a JSON number. See [Write acknowledgement](#write-acknowledgement) |
 | `GET`    | `/v1/memories`    | `limit?` (1–100, default 50), `cursor?`, `sort?` (`created`), `dir?` (`desc` default \| `asc`), `q?`, `kinds?`, `state?`, `pipeline?`, `speaker?`, `entity?`, `session?`, `ids?`, `ingested_from?`, `ingested_to?` | `{ data, meta }` — memory rows and pagination metadata. Each row carries `ingested_at` (decimal string, Brain ingestion time) and optional `created_at` (the source's creation time at its stated precision); `ingested_from` and `ingested_to` bound ingestion time in Unix nanoseconds |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed, restore_until }` — `restore_until` is the restore deadline in Unix nanoseconds, `null` when there is none |
 | `GET` | `/v1/memories/{id}` | — | The memory list row plus `text_len`, `lsn`, `stored_at`, `supersedes?`, `superseded_by?`, `restore_until?`, `pipeline` and `source?` — see [Memory lifecycle writes](#memory-lifecycle-writes) |
@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -117,6 +117,24 @@ Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `cont
 
 Memory ids are decimal strings (they exceed the JS safe-integer range).
 
+#### Write acknowledgement
+
+`POST /v1/memories` with `wait: "ack"` (the default) answers once the write is
+durable, and the memory is readable by text at once. Its meaning (vector
+similarity), similarity and temporal links, and extracted facts follow:
+`pending_stages` lists that work (`embedding`, `auto_edge`, `temporal_edge`,
+`extractor`) and `processing_lag` counts the space's memories still queued for
+embedding and extraction when the write was acknowledged. To read the write
+fully settled, send `wait: "derived"`, poll `GET /v1/spaces/{space}/status`
+until `settled_through_lsn` reaches the returned `lsn`, or follow its stages on
+`GET /v1/subscribe`.
+
+Processing lag is not an error. While a space's lag stays within its
+`processing_lag_budget`, writes are admitted at once; above it Brain holds a
+write while the space drains, and refuses it only when the lag outlasts the
+write's deadline. That refusal is `503 engine.unavailable` with `engine_code`
+`overloaded` and a `Retry-After` in whole seconds; retry no sooner.
+
 #### Recall
 
 `query` is a required string. Recall searches the authenticated caller's resolved
@@ -140,6 +158,10 @@ default and is clamped to 1,000. `include_text` and `include_graph` default to
 
 `memories` carries hits in Brain's returned ranking order. `evidence_complete`
 is false when the answer rests on more evidence than the response includes.
+`settled_through_lsn` and `accepted_write_lsn` are the space's settled
+watermark and newest accepted write when the read started, as decimal strings.
+Every write at or below `settled_through_lsn` is fully visible to the read
+(meaning, links, facts); a memory matched by text can be newer.
 `relevance` says whether a `passages` answer found anything that answers the
 query, judged against the space's own statistics: `matched` when a hit's
 `confidence` reaches 0.5, `no_match` when none does (then `memories` is empty —
@@ -357,8 +379,8 @@ accepts optional `source_context` (the same object `POST /v1/memories` takes),
 as `"9007199254740993"`. Omit it to use session `"0"`. Any invalid `session`
 receives `422 validation.failed` on `session`. Unknown fields are refused. The
 result names the new `memory_id`, the replaced `superseded_id` and the commit
-`lsn`, all decimal strings, plus the `pending_stages` still to run (`auto_edge`,
-`temporal_edge`, `extractor`). The default `state=current` list no longer
+`lsn`, all decimal strings, plus the `pending_stages` still to run (`embedding`,
+`auto_edge`, `temporal_edge`, `extractor`). The default `state=current` list no longer
 returns the predecessor; `state=superseded` does. Of two concurrent
 supersedes of one memory, one commits and the other gets
 `409 memory.already_superseded`. A replay with the same `Idempotency-Key`
@@ -573,7 +595,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, by_kind, stored_bytes, stats_epoch }` — space census and logical storage sizes |
-| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, auto_edges_pending, temporal_edges_pending, failed_writes, first_failure, latest_failure, schema_rederivation }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
+| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, auto_edges_pending, temporal_edges_pending, failed_writes, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 The census wraps each of `counts`, `by_kind` and `stored_bytes` in
@@ -590,8 +612,8 @@ Space status returns counts as JSON numbers and `settled` as a boolean.
 `accepted_write_lsn`, `settled_through_lsn` and each failure's `write_lsn` are
 decimal strings. `first_failure` and `latest_failure` are null or
 `{ write_lsn, member, stage, cause, at_unix_nanos, memory_id }`. `member` is
-numeric. Stage and cause names use snake_case, such as `statement_indexing`
-and `retry_exhausted`. `at_unix_nanos` is the failure time as a JSON number
+numeric. Stage and cause names use snake_case, such as `embedding`,
+`statement_indexing` and `retry_exhausted`. `at_unix_nanos` is the failure time as a JSON number
 in nanoseconds since the Unix epoch. `memory_id` is a decimal string. Each
 field is explicitly null when its value is unavailable.
 
@@ -832,6 +854,7 @@ These status/code pairs are worth knowing before the first write:
 | Status | `code` | What it means |
 | ------ | ------ | ------------- |
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
+| `503` | `engine.unavailable` | With `engine_code` `overloaded` on a write: the space's processing lag stayed above its budget past the write's deadline. Retry after `Retry-After` |
 | `502` | `engine.operator_intervention` | The space's storage failed its repair check (`engine_code` `unrecoverable_internal`). Every call in it, the first included, is refused until an operator restarts its shard. No `Retry-After`; do not retry |
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |

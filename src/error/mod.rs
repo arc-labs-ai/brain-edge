@@ -1298,6 +1298,28 @@ mod tests {
         }
     }
 
+    /// A space held above its processing-lag budget past the write's deadline
+    /// is refused as overloaded: a retryable 503 whose `Retry-After` is the
+    /// engine's hint in whole seconds, rounded up and never zero.
+    #[tokio::test]
+    async fn processing_lag_overload_is_a_503_with_retry_after_in_whole_seconds() {
+        for (hint_ms, seconds) in [(1, "1"), (100, "1"), (1_500, "2"), (60_000, "60")] {
+            let error = BrainError::from_server(ErrorResponse {
+                code: ErrorCodeWire::Overloaded,
+                category: ErrorCategoryWire::Unavailable,
+                message: "overloaded: space processing lag exceeds its budget".to_string(),
+                details: None,
+                retry_after_ms: Some(hint_ms),
+            });
+            let mapped = ApiError::from_brain(&error);
+            assert_eq!(mapped.retry_after_ms, Some(hint_ms));
+            let (status, headers, body) = problem_of(mapped).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["engine_code"], "overloaded", "{body}");
+            assert_eq!(headers[header::RETRY_AFTER], seconds, "{hint_ms} ms");
+        }
+    }
+
     #[tokio::test]
     async fn a_reset_instant_is_rendered_only_on_quota_exceeded() {
         let (_, headers, body) =

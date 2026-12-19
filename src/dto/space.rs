@@ -478,6 +478,8 @@ pub struct SpaceStatusDto {
     pub accepted_write_lsn: String,
     pub settled_through_lsn: String,
     pub settled: bool,
+    /// Writes whose memory still waits for its embedding.
+    pub embedding_pending: u64,
     pub extraction_pending: u64,
     pub entity_resolution_pending: u64,
     pub statement_indexing_pending: u64,
@@ -490,6 +492,11 @@ pub struct SpaceStatusDto {
     pub first_failure: Option<SpaceStatusFailureDto>,
     pub latest_failure: Option<SpaceStatusFailureDto>,
     pub schema_rederivation: SchemaRederivationStatusDto,
+    /// Memories queued for embedding and extraction, as the space last
+    /// measured them.
+    pub processing_lag: u64,
+    /// The lag the space may reach before new writes wait for it to drain.
+    pub processing_lag_budget: u64,
 }
 
 impl From<SpaceStatusResponse> for SpaceStatusDto {
@@ -498,6 +505,7 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             accepted_write_lsn: value.accepted_write_lsn.to_string(),
             settled_through_lsn: value.settled_through_lsn.to_string(),
             settled: value.settled,
+            embedding_pending: value.embedding_pending,
             extraction_pending: value.extraction_pending,
             entity_resolution_pending: value.entity_resolution_pending,
             statement_indexing_pending: value.statement_indexing_pending,
@@ -510,6 +518,8 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             first_failure: value.first_failure.map(Into::into),
             latest_failure: value.latest_failure.map(Into::into),
             schema_rederivation: value.schema_rederivation.into(),
+            processing_lag: value.processing_lag,
+            processing_lag_budget: value.processing_lag_budget,
         }
     }
 }
@@ -566,6 +576,7 @@ impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
                 LifecycleStage::StatementVectors => "statement_vectors",
                 LifecycleStage::AutoEdges => "auto_edges",
                 LifecycleStage::TemporalEdges => "temporal_edges",
+                LifecycleStage::Embedding => "embedding",
             },
             cause: match value.cause {
                 LifecycleFailureCause::PermanentProviderFailure => "permanent_provider_failure",
@@ -582,6 +593,22 @@ impl From<SpaceStatusFailure> for SpaceStatusFailureDto {
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_embedding_is_reported_by_its_stage_name() {
+        let json = serde_json::to_value(SpaceStatusFailureDto::from(SpaceStatusFailure {
+            write_lsn: u64::MAX,
+            member: 0,
+            stage: LifecycleStage::Embedding,
+            cause: LifecycleFailureCause::RetryExhausted,
+            at_unix_nanos: None,
+            memory_id: None,
+        }))
+        .unwrap();
+        assert_eq!(json["stage"], "embedding");
+        assert_eq!(json["cause"], "retry_exhausted");
+        assert_eq!(json["write_lsn"], u64::MAX.to_string());
+    }
 
     #[test]
     fn state_renders_known_and_unknown_statistics_by_name() {

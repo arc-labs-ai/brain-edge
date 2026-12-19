@@ -168,6 +168,7 @@ fn stage_kind_str(k: StageKind) -> &'static str {
         StageKind::AutoEdge => "auto_edge",
         StageKind::TemporalEdge => "temporal_edge",
         StageKind::Extractor => "extractor",
+        StageKind::Embedding => "embedding",
     }
 }
 
@@ -685,6 +686,7 @@ fn lifecycle_stage_str(stage: LifecycleStage) -> &'static str {
         LifecycleStage::StatementVectors => "statement_vectors",
         LifecycleStage::AutoEdges => "auto_edges",
         LifecycleStage::TemporalEdges => "temporal_edges",
+        LifecycleStage::Embedding => "embedding",
     }
 }
 
@@ -776,6 +778,12 @@ mod subscribe_tests {
 
     fn query() -> SubscribeQuery {
         SubscribeQuery::default()
+    }
+
+    #[test]
+    fn the_embedding_stage_is_named_embedding_on_both_feeds() {
+        assert_eq!(stage_kind_str(StageKind::Embedding), "embedding");
+        assert_eq!(lifecycle_stage_str(LifecycleStage::Embedding), "embedding");
     }
 
     #[test]
