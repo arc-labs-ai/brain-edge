@@ -383,6 +383,7 @@ def field_shape(ty: str, serde: dict) -> str:
         ("deserialize_created_at", "opt(CreatedAtDto)"),
         ("deserialize_lang", "opt(string)"),
         ("deserialize_source_rows::<_, _, 16>", "list(Attachment)"),
+        ("deserialize_source_rows::<_, _, 64>", "list(string)"),
         ("deserialize_source_rows::<_, _, 4096>", "list(Audience)"),
         ("deserialize_source_rows::<_, _, 4096>", "list(SegmentSourceDto)"),
     }

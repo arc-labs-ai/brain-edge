@@ -9,6 +9,7 @@
 #![allow(missing_docs)]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use brain_db_sdk::wire::types::{AgentKind, PremiseStateWire, PremiseWire};
 use brain_db_sdk::wire::types::{
     AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
@@ -17,7 +18,7 @@ use brain_db_sdk::wire::types::{
     AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
     PromotedAssertion, PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit,
     QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, SegmentSource, Source,
-    SourceContext, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
+    SourceContext, SourceKind, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -315,6 +316,51 @@ impl From<RecallRelevanceWire> for RecallRelevanceDto {
     }
 }
 
+/// Whether the entities a recall query names hold the facts that answer it,
+/// judged by entity id against the subjects of the matching facts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecallPremiseDto {
+    pub state: PremiseStateDto,
+    /// The entity ids the query names, as the recall resolved them.
+    pub asked: Vec<String>,
+    /// For `supported`, the named entities that hold a matching fact; for
+    /// `contradicted`, the other subjects that hold the fact the query asks
+    /// about; empty for `no_evidence`.
+    pub found: Vec<String>,
+}
+
+impl From<PremiseWire> for RecallPremiseDto {
+    fn from(premise: PremiseWire) -> Self {
+        Self {
+            state: premise.state.into(),
+            asked: premise.asked.iter().map(uuid_string).collect(),
+            found: premise.found.iter().map(uuid_string).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PremiseStateDto {
+    /// A matching fact has a named entity as its subject.
+    Supported,
+    /// The matching facts hold for other subjects and for none of the named
+    /// entities: the query attributes them wrongly.
+    Contradicted,
+    /// No fact matched the query.
+    NoEvidence,
+}
+
+impl From<PremiseStateWire> for PremiseStateDto {
+    fn from(state: PremiseStateWire) -> Self {
+        match state {
+            PremiseStateWire::Supported => Self::Supported,
+            PremiseStateWire::Contradicted => Self::Contradicted,
+            PremiseStateWire::NoEvidence => Self::NoEvidence,
+        }
+    }
+}
+
 /// Why an `empty` answer is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -372,6 +418,30 @@ pub struct SourceContextDto {
     pub region: Option<Box<str>>,
     #[serde(default, deserialize_with = "deserialize_source_rows::<_, _, 4096>")]
     pub segments: Vec<SegmentSourceDto>,
+    /// What kind of content the memory is. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKindDto>,
+    /// What kind of agent `creator` is. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_kind: Option<AgentKindDto>,
+    /// Everyone taking part in the content, at most 64. With no primary
+    /// `audience` member, the single participant other than the creator is
+    /// the addressee.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_source_rows::<_, _, 64>"
+    )]
+    pub participants: Vec<String>,
+    /// A group the content addresses as its reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_group: Option<String>,
+    /// The principal an agent creator acts for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    /// The organization the creator speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
 }
 
 impl From<SourceContextDto> for SourceContext {
@@ -386,6 +456,12 @@ impl From<SourceContextDto> for SourceContext {
             lang: source.lang,
             region: source.region,
             segments: source.segments.into_iter().map(Into::into).collect(),
+            source_kind: source.source_kind.map(Into::into),
+            creator_kind: source.creator_kind.map(Into::into),
+            participants: source.participants,
+            audience_group: source.audience_group,
+            on_behalf_of: source.on_behalf_of,
+            organization: source.organization,
         }
     }
 }
@@ -402,6 +478,94 @@ impl From<SourceContext> for SourceContextDto {
             lang: source.lang,
             region: source.region,
             segments: source.segments.into_iter().map(Into::into).collect(),
+            source_kind: source.source_kind.map(Into::into),
+            creator_kind: source.creator_kind.map(Into::into),
+            participants: source.participants,
+            audience_group: source.audience_group,
+            on_behalf_of: source.on_behalf_of,
+            organization: source.organization,
+        }
+    }
+}
+
+/// What kind of content a memory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKindDto {
+    ConversationTurn,
+    Document,
+    Email,
+    Note,
+    Log,
+    ToolOutput,
+    Instructions,
+    Narrative,
+    Form,
+}
+
+impl From<SourceKindDto> for SourceKind {
+    fn from(kind: SourceKindDto) -> Self {
+        match kind {
+            SourceKindDto::ConversationTurn => Self::ConversationTurn,
+            SourceKindDto::Document => Self::Document,
+            SourceKindDto::Email => Self::Email,
+            SourceKindDto::Note => Self::Note,
+            SourceKindDto::Log => Self::Log,
+            SourceKindDto::ToolOutput => Self::ToolOutput,
+            SourceKindDto::Instructions => Self::Instructions,
+            SourceKindDto::Narrative => Self::Narrative,
+            SourceKindDto::Form => Self::Form,
+        }
+    }
+}
+
+impl From<SourceKind> for SourceKindDto {
+    fn from(kind: SourceKind) -> Self {
+        match kind {
+            SourceKind::ConversationTurn => Self::ConversationTurn,
+            SourceKind::Document => Self::Document,
+            SourceKind::Email => Self::Email,
+            SourceKind::Note => Self::Note,
+            SourceKind::Log => Self::Log,
+            SourceKind::ToolOutput => Self::ToolOutput,
+            SourceKind::Instructions => Self::Instructions,
+            SourceKind::Narrative => Self::Narrative,
+            SourceKind::Form => Self::Form,
+        }
+    }
+}
+
+/// What kind of agent created a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKindDto {
+    Person,
+    Agent,
+    Service,
+    Tool,
+    Device,
+}
+
+impl From<AgentKindDto> for AgentKind {
+    fn from(kind: AgentKindDto) -> Self {
+        match kind {
+            AgentKindDto::Person => Self::Person,
+            AgentKindDto::Agent => Self::Agent,
+            AgentKindDto::Service => Self::Service,
+            AgentKindDto::Tool => Self::Tool,
+            AgentKindDto::Device => Self::Device,
+        }
+    }
+}
+
+impl From<AgentKind> for AgentKindDto {
+    fn from(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Person => Self::Person,
+            AgentKind::Agent => Self::Agent,
+            AgentKind::Service => Self::Service,
+            AgentKind::Tool => Self::Tool,
+            AgentKind::Device => Self::Device,
         }
     }
 }
@@ -1369,6 +1533,11 @@ pub struct RecallResponseDto {
     /// `no_match` returns no memories and tells that apart from an empty
     /// space; every other shape is `unjudged`.
     pub relevance: RecallRelevanceDto,
+    /// Whether the entities the query names hold the facts that answer it.
+    /// Absent when the recall did not check: a cell, event or scalar answer,
+    /// or a query that names no known entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premise: Option<RecallPremiseDto>,
     pub memories: Vec<MemoryHit>,
     pub shape_disposition: ShapeDispositionDto,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1422,6 +1591,7 @@ impl RecallResponseDto {
             claims_next_cursor: None,
             evidence_complete: false,
             relevance: RecallRelevanceDto::Unjudged,
+            premise: None,
             memories: Vec::new(),
             is_final: false,
             cumulative_count: 0,
@@ -1449,6 +1619,7 @@ impl RecallResponseDto {
             response.cell = frame.cell.map(RecallCellDto::from);
             response.evidence_complete = frame.evidence_complete;
             response.relevance = frame.relevance.into();
+            response.premise = frame.premise.map(Into::into);
             response.memories.extend(
                 frame
                     .memories
@@ -4110,6 +4281,7 @@ mod memory_tests {
             event_result: None,
             evidence_complete,
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
+            premise: None,
             cumulative_count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
             memories,
             is_final: true,
@@ -4326,6 +4498,48 @@ mod memory_tests {
         .unwrap();
         assert_eq!(json["settled_through_lsn"], "18446744073709551614");
         assert_eq!(json["accepted_write_lsn"], "18446744073709551615");
+    }
+
+    /// The final frame's premise check reaches the response with entity ids
+    /// as UUID strings; a recall that did not check carries no `premise`.
+    #[test]
+    fn recall_reports_the_premise_check_by_entity_id() {
+        let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        frame.premise = Some(PremiseWire {
+            state: PremiseStateWire::Contradicted,
+            asked: vec![[0x11; 16]],
+            found: vec![[0x22; 16], [0x33; 16]],
+        });
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .unwrap();
+        assert_eq!(
+            json["premise"],
+            serde_json::json!({
+                "state": "contradicted",
+                "asked": ["11111111-1111-1111-1111-111111111111"],
+                "found": [
+                    "22222222-2222-2222-2222-222222222222",
+                    "33333333-3333-3333-3333-333333333333"
+                ]
+            })
+        );
+        for (state, name) in [
+            (PremiseStateWire::Supported, "supported"),
+            (PremiseStateWire::NoEvidence, "no_evidence"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PremiseStateDto::from(state)).unwrap(),
+                name
+            );
+        }
+        let unchecked = serde_json::to_value(RecallResponseDto::from_frames(
+            vec![recall_frame(AnswerShapeWire::Passages, true, Vec::new())],
+            &names(),
+            true,
+        ))
+        .unwrap();
+        assert!(unchecked.get("premise").is_none(), "{unchecked}");
     }
 
     /// Every enumerated value is a snake_case name and the claims cursor is
@@ -4868,6 +5082,80 @@ mod memory_extras_tests {
         }
     }
 
+    /// The declared utterance reaches Brain field for field, and reads back
+    /// in the same snake_case names.
+    #[test]
+    fn source_context_carries_the_declared_utterance() {
+        let body: EncodeBody = serde_json::from_str(
+            r#"{"text":"x","source_context":{"creator":"Ada","source_kind":"conversation_turn","creator_kind":"person","participants":["Ada","Sam"],"audience_group":"ops","on_behalf_of":"Lin","organization":"Acme"}}"#,
+        )
+        .unwrap();
+        let source = SourceContext::from(body.source_context.unwrap());
+        assert_eq!(source.source_kind, Some(SourceKind::ConversationTurn));
+        assert_eq!(source.creator_kind, Some(AgentKind::Person));
+        assert_eq!(
+            source.participants,
+            vec!["Ada".to_owned(), "Sam".to_owned()]
+        );
+        assert_eq!(source.audience_group.as_deref(), Some("ops"));
+        assert_eq!(source.on_behalf_of.as_deref(), Some("Lin"));
+        assert_eq!(source.organization.as_deref(), Some("Acme"));
+        let json = serde_json::to_value(SourceContextDto::from(source)).unwrap();
+        assert_eq!(json["source_kind"], "conversation_turn");
+        assert_eq!(json["creator_kind"], "person");
+        assert_eq!(json["participants"], serde_json::json!(["Ada", "Sam"]));
+        assert_eq!(json["organization"], "Acme");
+    }
+
+    /// An undeclared utterance is absent from the read-back, not null.
+    #[test]
+    fn source_context_omits_an_undeclared_utterance() {
+        let body: EncodeBody =
+            serde_json::from_str(r#"{"text":"x","source_context":{"lang":"en"}}"#).unwrap();
+        let json = serde_json::to_value(SourceContextDto::from(SourceContext::from(
+            body.source_context.unwrap(),
+        )))
+        .unwrap();
+        for field in [
+            "source_kind",
+            "creator_kind",
+            "participants",
+            "audience_group",
+            "on_behalf_of",
+            "organization",
+        ] {
+            assert!(json.get(field).is_none(), "{field}: {json}");
+        }
+    }
+
+    /// A write names at most 64 participants, and only declared kinds.
+    #[test]
+    fn source_context_refuses_a_65th_participant_and_an_unknown_kind() {
+        let names = |n: usize| {
+            (0..n)
+                .map(|i| format!("\"p{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let body = |n: usize| {
+            format!(
+                r#"{{"text":"x","source_context":{{"participants":[{}]}}}}"#,
+                names(n)
+            )
+        };
+        assert!(serde_json::from_str::<EncodeBody>(&body(64)).is_ok());
+        assert!(serde_json::from_str::<EncodeBody>(&body(65)).is_err());
+        for refused in [
+            r#"{"text":"x","source_context":{"source_kind":"chat"}}"#,
+            r#"{"text":"x","source_context":{"creator_kind":"robot"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<EncodeBody>(refused).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn memory_writes_refuse_a_client_ingestion_clock() {
         for field in ["ingested_at", "created_at_unix_nanos"] {
@@ -5080,6 +5368,7 @@ mod recall_trace_tests {
             event_result: None,
             evidence_complete: true,
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
+            premise: None,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,

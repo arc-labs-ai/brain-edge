@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -105,6 +105,18 @@ the utterance in `text`. Source context can carry `created_at`, `creator`,
 `id`, `title` and `part_of`, `attachments` with `text` and `media_type`,
 and `lang` and `region`. Supply `created_at` as a civil or instant value
 with its precision and optional zone. Omit it when the source time is unknown.
+
+Source context also declares the utterance, each field optional:
+`source_kind` (`conversation_turn`, `document`, `email`, `note`, `log`,
+`tool_output`, `instructions`, `narrative`, `form`), `creator_kind`
+(`person`, `agent`, `service`, `tool`, `device`), `participants` (at most 64
+names), `audience_group`, `on_behalf_of` and `organization`. The addressee is
+the single primary `audience` member, else the single participant other than
+the creator; a segment's `creator` speaks inside its span. Brain binds the
+speaker, addressee, reader, speaker group and narrator a fact refers to to
+these declared agents, and embeds the memory's meaning with its speaker's
+name paired to the text. An unknown kind or a 65th participant is refused
+with HTTP 422. Undeclared fields are absent when source context is read back.
 
 Brain assigns `ingested_at` and returns it as a decimal string of Unix
 nanoseconds. The write routes reject a client-supplied `ingested_at` with
@@ -170,6 +182,14 @@ query, judged against the space's own statistics: `matched` when a hit's
 unlike an empty space or an over-narrow filter, which answer `unjudged`), and
 `unjudged` for every other shape or a space that measured no relevance
 populations. Ranking does not change.
+`premise`, when present, says whether the entities the query names hold the
+facts that answer it, judged by entity id: `state` is `supported` (a matching
+fact has a named entity as its subject), `contradicted` (the matching facts
+hold for other subjects and none of the named ones) or `no_evidence` (no fact
+matched); `asked` lists the named entities' UUIDs, and `found` the named
+entities holding a matching fact (`supported`) or the other subjects holding
+it (`contradicted`), empty for `no_evidence`. It is absent for a cell, event
+or scalar answer and for a query that names no known entity.
 Each hit carries:
 
 - Decimal strings `memory_id` and `session_id`, a nullable numeric
@@ -316,7 +336,13 @@ hold (denied or replaced), never the value it has. Recall `claims` items,
 never a member of a `singular`, `set` or `contested` answer, and a cell
 holding only denials answers empty. The compose refusal `unsourced_denial` at
 `facts[i].polarity` refuses a `negative` fact of a consolidated memory whose
-values no source statement denies.
+values no source statement denies. The compose refusal `speech_act` at
+`facts[i]` refuses a fact that is only the turn's speech act; it is stored as
+neither statement nor edge. A role that refers to the speaker,
+addressee, reader, speaker group or narrator binds to the agent the source
+context declares; with none declared the role is left out with the admission
+diagnostic `unresolved_reference` at `facts[i].roles[j]`, and it never
+creates an entity.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)

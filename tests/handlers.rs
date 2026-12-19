@@ -200,6 +200,12 @@ fn inspection_source() -> SourceContext {
         lang: Some("en".into()),
         region: Some("US".into()),
         segments: Vec::new(),
+        source_kind: None,
+        creator_kind: None,
+        participants: Vec::new(),
+        audience_group: None,
+        on_behalf_of: None,
+        organization: None,
     }
 }
 
@@ -1475,6 +1481,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             event_result: None,
             evidence_complete: true,
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Matched,
+            premise: None,
             // Brain's ranking order: the first hit was found by the
             // statement lane only, so its semantic cosine is 0 while its
             // fused score leads.

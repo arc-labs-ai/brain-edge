@@ -568,6 +568,9 @@
         },
         {
           "name": "ReplacedValueDenied"
+        },
+        {
+          "name": "UnresolvedReference"
         }
       ]
     },
@@ -833,6 +836,9 @@
         },
         {
           "name": "UnsourcedDenial"
+        },
+        {
+          "name": "SpeechAct"
         }
       ]
     },
@@ -1533,13 +1539,13 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "c3a8e7c036f85252d9820bc81c2a05e9105d461a",
-      "sha256": "481335a7a97cedfad05dcf6a48cc6c6faece61e481dcbc189b6f1cc10fb2b827"
+      "revision": "b62faa98b50001c33f037dfcb2eff716c20d53a4",
+      "sha256": "6a5825f044d2749da9edefe7c57a8e306364f0f0b0ac3e4be00829a31e34b5c9"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
-      "revision": "c3a8e7c036f85252d9820bc81c2a05e9105d461a",
-      "sha256": "304bead505921bfa0dd2abf0e838eece679ebfee64aba0695357b35273589c28"
+      "revision": "b62faa98b50001c33f037dfcb2eff716c20d53a4",
+      "sha256": "c6a1cef1b629ba3e4281d406a13993be6d8c99c15ab8ce2d6d6156439435c130"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
