@@ -127,7 +127,9 @@ similarity), similarity and temporal links, and extracted facts follow:
 embedding and extraction when the write was acknowledged. To read the write
 fully settled, send `wait: "derived"`, poll `GET /v1/spaces/{space}/status`
 until `settled_through_lsn` reaches the returned `lsn`, or follow its stages on
-`GET /v1/subscribe`.
+`GET /v1/subscribe`. Then check `failed_writes`, `first_failure` and
+`latest_failure`: a write whose derivation failed terminally is settled with its
+failure and does not hold `settled_through_lsn` back.
 
 Processing lag is not an error. While a space's lag stays within its
 `processing_lag_budget`, writes are admitted at once; above it Brain holds a
@@ -616,6 +618,12 @@ numeric. Stage and cause names use snake_case, such as `embedding`,
 `statement_indexing` and `retry_exhausted`. `at_unix_nanos` is the failure time as a JSON number
 in nanoseconds since the Unix epoch. `memory_id` is a decimal string. Each
 field is explicitly null when its value is unavailable.
+
+`settled` is true when no write has outstanding work, even when
+`failed_writes` is above zero, and only queued or running work holds
+`settled_through_lsn` back. A terminal failure is settled with its failure: it
+stays reported in `failed_writes`, `first_failure` and `latest_failure` and is
+not retried unless the memory is repaired.
 
 #### Scope and errors for memory, session and space reads
 
