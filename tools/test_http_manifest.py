@@ -152,9 +152,15 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         fields = named(source["fields"])
         self.assertEqual(set(fields), {
             "created_at", "creator", "submitter", "audience", "source", "attachments",
-            "lang", "region", "segments",
+            "lang", "region", "segments", "source_kind", "creator_kind", "participants",
+            "audience_group", "on_behalf_of", "organization",
         })
         self.assertEqual(fields["creator"]["shape"], "opt(string)")
+        self.assertEqual(fields["source_kind"]["shape"], "opt(SourceKindDto)")
+        self.assertEqual(fields["creator_kind"]["shape"], "opt(AgentKindDto)")
+        self.assertEqual(fields["participants"]["shape"], "list(string)")
+        for name in ("audience_group", "on_behalf_of", "organization"):
+            self.assertEqual(fields[name]["shape"], "opt(string)")
         self.assertEqual(fields["submitter"]["shape"], "opt(string)")
         self.assertEqual(fields["lang"]["shape"], "opt(string)")
         self.assertEqual(fields["region"]["shape"], "opt(string)")

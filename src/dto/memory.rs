@@ -9,7 +9,7 @@
 #![allow(missing_docs)]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use brain_db_sdk::wire::types::{AgentKind, PremiseStateWire, PremiseWire};
+use brain_db_sdk::wire::types::{AgentKindWire, PremiseStateWire, PremiseWire};
 use brain_db_sdk::wire::types::{
     AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
@@ -18,7 +18,7 @@ use brain_db_sdk::wire::types::{
     AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
     PromotedAssertion, PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit,
     QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, SegmentSource, Source,
-    SourceContext, SourceKind, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
+    SourceContext, SourceKindWire, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -503,7 +503,7 @@ pub enum SourceKindDto {
     Form,
 }
 
-impl From<SourceKindDto> for SourceKind {
+impl From<SourceKindDto> for SourceKindWire {
     fn from(kind: SourceKindDto) -> Self {
         match kind {
             SourceKindDto::ConversationTurn => Self::ConversationTurn,
@@ -519,18 +519,18 @@ impl From<SourceKindDto> for SourceKind {
     }
 }
 
-impl From<SourceKind> for SourceKindDto {
-    fn from(kind: SourceKind) -> Self {
+impl From<SourceKindWire> for SourceKindDto {
+    fn from(kind: SourceKindWire) -> Self {
         match kind {
-            SourceKind::ConversationTurn => Self::ConversationTurn,
-            SourceKind::Document => Self::Document,
-            SourceKind::Email => Self::Email,
-            SourceKind::Note => Self::Note,
-            SourceKind::Log => Self::Log,
-            SourceKind::ToolOutput => Self::ToolOutput,
-            SourceKind::Instructions => Self::Instructions,
-            SourceKind::Narrative => Self::Narrative,
-            SourceKind::Form => Self::Form,
+            SourceKindWire::ConversationTurn => Self::ConversationTurn,
+            SourceKindWire::Document => Self::Document,
+            SourceKindWire::Email => Self::Email,
+            SourceKindWire::Note => Self::Note,
+            SourceKindWire::Log => Self::Log,
+            SourceKindWire::ToolOutput => Self::ToolOutput,
+            SourceKindWire::Instructions => Self::Instructions,
+            SourceKindWire::Narrative => Self::Narrative,
+            SourceKindWire::Form => Self::Form,
         }
     }
 }
@@ -546,7 +546,7 @@ pub enum AgentKindDto {
     Device,
 }
 
-impl From<AgentKindDto> for AgentKind {
+impl From<AgentKindDto> for AgentKindWire {
     fn from(kind: AgentKindDto) -> Self {
         match kind {
             AgentKindDto::Person => Self::Person,
@@ -558,14 +558,14 @@ impl From<AgentKindDto> for AgentKind {
     }
 }
 
-impl From<AgentKind> for AgentKindDto {
-    fn from(kind: AgentKind) -> Self {
+impl From<AgentKindWire> for AgentKindDto {
+    fn from(kind: AgentKindWire) -> Self {
         match kind {
-            AgentKind::Person => Self::Person,
-            AgentKind::Agent => Self::Agent,
-            AgentKind::Service => Self::Service,
-            AgentKind::Tool => Self::Tool,
-            AgentKind::Device => Self::Device,
+            AgentKindWire::Person => Self::Person,
+            AgentKindWire::Agent => Self::Agent,
+            AgentKindWire::Service => Self::Service,
+            AgentKindWire::Tool => Self::Tool,
+            AgentKindWire::Device => Self::Device,
         }
     }
 }
@@ -5091,8 +5091,8 @@ mod memory_extras_tests {
         )
         .unwrap();
         let source = SourceContext::from(body.source_context.unwrap());
-        assert_eq!(source.source_kind, Some(SourceKind::ConversationTurn));
-        assert_eq!(source.creator_kind, Some(AgentKind::Person));
+        assert_eq!(source.source_kind, Some(SourceKindWire::ConversationTurn));
+        assert_eq!(source.creator_kind, Some(AgentKindWire::Person));
         assert_eq!(
             source.participants,
             vec!["Ada".to_owned(), "Sam".to_owned()]
