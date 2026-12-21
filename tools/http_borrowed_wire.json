@@ -287,6 +287,11 @@
           "shape": "bool"
         },
         {
+          "name": "halted",
+          "serde": {},
+          "shape": "bool"
+        },
+        {
           "name": "stages",
           "serde": {},
           "shape": "list(MemoryPipelineStageRecordWire)"
@@ -1533,8 +1538,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "532c0f15103fce415ee90ff03db7d4e882905ec9",
-    "sha256": "f8e85da98eee706e3c1f2c6cfe382f9f050ea07d633b7efa4301df19948e6869"
+    "revision": "a2fa082628d6dbb003155668cc08a7885b8d7c2b",
+    "sha256": "d7c630e03deb715b05a26deb35f118ed78e91c9062013408c4bd830cd6a76f0d"
   },
   "sources": {
     "assertion": {

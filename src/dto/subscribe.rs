@@ -610,11 +610,21 @@ pub enum LifecycleStateDto {
         obligation: LifecycleObligationDto,
         replacement: LifecycleObligationDto,
     },
+    /// A stage failed; the write will not settle in this attempt.
+    /// Independent stages may still drain.
     Failed {
         stage: &'static str,
         cause: &'static str,
     },
+    /// The attempt ended with all required work complete.
     Settled,
+    /// The attempt ended with nothing outstanding and a stage failure
+    /// recorded, the failure named here; only an operator repair continues
+    /// the write.
+    Halted {
+        stage: &'static str,
+        cause: &'static str,
+    },
     HistoryChanged {
         ordinal: u16,
     },
@@ -656,6 +666,10 @@ impl From<LifecycleState> for LifecycleStateDto {
             },
             LifecycleState::HistoryChanged { ordinal } => Self::HistoryChanged { ordinal },
             LifecycleState::Settled => Self::Settled,
+            LifecycleState::Halted { stage, cause } => Self::Halted {
+                stage: lifecycle_stage_str(stage),
+                cause: lifecycle_failure_cause_str(cause),
+            },
         }
     }
 }
@@ -1002,8 +1016,36 @@ mod subscribe_tests {
         };
         let json = serde_json::to_value(LifecycleEventDto::from(event)).unwrap();
         assert!(json.get("memory_id").is_none());
+        assert_eq!(json["state"]["state"], "failed");
         assert_eq!(json["state"]["stage"], "entity_resolution");
         assert_eq!(json["state"]["cause"], "retry_exhausted");
+    }
+
+    #[test]
+    fn a_halted_write_names_its_failure_in_snake_case() {
+        let event = LifecycleEvent {
+            cursor: SubscriptionCursor {
+                generation: [7; 16],
+                position: 13,
+            },
+            memory_id: Some(42),
+            write_lsn: 10,
+            member: 0,
+            attempt: 1,
+            state: LifecycleState::Halted {
+                stage: LifecycleStage::StatementVectors,
+                cause: LifecycleFailureCause::PermanentProviderFailure,
+            },
+        };
+        let json = serde_json::to_value(LifecycleEventDto::from(event)).unwrap();
+        assert_eq!(
+            json["state"],
+            serde_json::json!({
+                "state": "halted",
+                "stage": "statement_vectors",
+                "cause": "permanent_provider_failure",
+            })
+        );
     }
 
     #[test]

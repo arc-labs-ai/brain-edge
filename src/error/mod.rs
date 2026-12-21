@@ -267,6 +267,7 @@ pub fn engine_code_slug(code: ErrorCodeWire) -> &'static str {
         ErrorCodeWire::LlmCredentialUnavailable => "llm_credential_unavailable",
         ErrorCodeWire::ShardStorageFaulted => "shard_storage_faulted",
         ErrorCodeWire::UnrecoverableInternal => "unrecoverable_internal",
+        ErrorCodeWire::VectorSpaceMismatch => "vector_space_mismatch",
         ErrorCodeWire::EntityNotFound => "entity_not_found",
         ErrorCodeWire::EntityTypeMismatch => "entity_type_mismatch",
         ErrorCodeWire::EntityAmbiguous => "entity_ambiguous",
@@ -1520,6 +1521,21 @@ mod tests {
         assert_eq!(err.retry_after_ms, None);
         let response = err.into_response();
         assert!(response.headers().get(header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn an_embedding_endpoint_in_another_vector_space_is_a_502_naming_the_mismatch() {
+        let err = ApiError::from_brain(&BrainError::from_server(ErrorResponse {
+            code: ErrorCodeWire::VectorSpaceMismatch,
+            category: ErrorCategoryWire::OperatorIntervention,
+            message: "the embedding endpoint answers in another vector space".to_string(),
+            details: None,
+            retry_after_ms: None,
+        }));
+        assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "engine.operator_intervention");
+        assert_eq!(err.engine_code, Some("vector_space_mismatch"));
+        assert_eq!(err.retry_after_ms, None);
     }
 
     #[test]

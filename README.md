@@ -396,7 +396,11 @@ returns no ID, the edge forwards the body value.
 `text_len`, `lsn` (decimal string) and `stored_at` (Brain ingestion time in
 Unix nanoseconds), `supersedes` and `superseded_by` (decimal memory IDs, each
 omitted when absent), `restore_until` (present only on a softly forgotten
-memory with a deadline), `pipeline` (null when unknown) and `source`. The detail
+memory with a deadline), `pipeline` (null when unknown) and `source`.
+`pipeline` is `{ settled, halted, stages }`: `settled` is true when the write's
+attempt completed all required work, `halted` when it ended with nothing
+outstanding and a failed stage, which only an operator repair continues. Each
+stage is `{ stage, state, attempt, at }`, with `cause` on a failed stage. The detail
 is read from one snapshot. A path ID that is not a decimal memory ID is
 `400 request.invalid`, a missing memory `404 resource.not_found`.
 
@@ -738,7 +742,10 @@ malformed filter list is `400 request.malformed`.
 Memory IDs, `session_id`, `lsn`, `position`, `write_lsn`, `attempt`,
 `first_missed`, `last_missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle
 `state` is tagged by `state`: `accepted`, `repair_started`, `settled`,
-`history_changed` (with numeric `ordinal`), `failed` (with `stage` and `cause`),
+`history_changed` (with numeric `ordinal`), `failed` (with `stage` and `cause`:
+a stage failed and independent stages may still drain), `halted` (with `stage`
+and `cause`: the attempt ended with nothing outstanding and that failure
+recorded, sent once; only an operator repair continues the write),
 or `queued`, `started`, `retrying`, `skipped`, `completed` (adding numeric
 `count`) and `replaced` (adding `replacement`), each carrying an `obligation`
 `{ stage, item, token }` with a UUID `item` and decimal `token`. Stage and cause
@@ -890,6 +897,7 @@ These status/code pairs are worth knowing before the first write:
 | `429` | `rate_limited` | The engine is throttling this caller; back off and retry |
 | `503` | `engine.unavailable` | With `engine_code` `overloaded` on a write: the space's processing lag stayed above its budget past the write's deadline. Retry after `Retry-After` |
 | `502` | `engine.operator_intervention` | The space's storage failed its repair check (`engine_code` `unrecoverable_internal`). Every call in it, the first included, is refused until an operator restarts its shard. No `Retry-After`; do not retry |
+| `502` | `engine.operator_intervention` | The embedding endpoint answers in another vector space than the deployment's vectors (`engine_code` `vector_space_mismatch`), so a semantic read is refused until an operator points the deployment back at its endpoint and restarts it. No `Retry-After`; do not retry |
 | `429` | `quota.exceeded` | The monthly allowance was exhausted |
 | `429` | `resource.exhausted` | The engine reported resource exhaustion, such as a stream or transaction ceiling. `engine_code` identifies the native verdict when known |
 | `409` | `llm_credential.missing` | The namespace has no provider key. Write-time extraction is mandatory, so every write is refused until `PUT /v1/llm-credential` registers one. Deliberately **not** a `503`: every SDK retries `503`, and this condition cannot heal on its own |

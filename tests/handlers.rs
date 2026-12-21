@@ -1492,6 +1492,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             trace: request.trace.then(|| Box::new(sample_recall_trace())),
             settled_through_lsn: 40,
             accepted_write_lsn: u64::MAX,
+            degraded: None,
         },
     )
     .await;
@@ -1850,7 +1851,8 @@ async fn dispatch_memory_detail(sock: &mut TcpStream, f: &Frame, source: Option<
             superseded_by: None,
             pipeline: Known::Exact {
                 value: MemoryPipelineDetailWire {
-                    settled: true,
+                    settled: false,
+                    halted: true,
                     stages: vec![
                         MemoryPipelineStageRecordWire {
                             stage: MemoryPipelineStageWire::Extraction,
@@ -4982,7 +4984,8 @@ async fn memories_detail_projects_restore_window_and_pipeline() {
     assert_eq!(
         body["pipeline"],
         serde_json::json!({
-            "settled": true,
+            "settled": false,
+            "halted": true,
             "stages": [
                 {"stage":"extraction","state":"failed","cause":"permanent_provider_failure","attempt":2,"at":12},
                 {"stage":"entity_resolution","state":"skipped","attempt":0,"at":null},

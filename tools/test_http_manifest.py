@@ -146,6 +146,18 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             ("MemoryRelatedPageDto", None),
         )
 
+    def test_a_halted_write_is_a_lifecycle_state_and_a_pipeline_detail_flag(self):
+        variants = named(self.enums["LifecycleStateDto"]["variants"])
+        for name in ("Failed", "Halted"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    {field["name"]: field["shape"] for field in variants[name]["fields"]},
+                    {"stage": "string", "cause": "string"},
+                )
+        detail = named(self.dtos["MemoryPipelineDetailWire"]["fields"])
+        self.assertEqual(list(detail), ["settled", "halted", "stages"])
+        self.assertEqual(detail["halted"]["shape"], "bool")
+
     def test_memory_writes_describe_source_and_keep_blocked_keys_out_of_inputs(self):
         source = self.dtos["SourceContextDto"]
         self.assertTrue(source["serde"]["deny_unknown_fields"])

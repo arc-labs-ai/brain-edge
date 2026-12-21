@@ -4289,6 +4289,7 @@ mod memory_tests {
             trace: None,
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
+            degraded: None,
         }
     }
 
@@ -5375,6 +5376,7 @@ mod recall_trace_tests {
             estimated_remaining: Some(0),
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
+            degraded: None,
             trace: Some(Box::new(RecallTrace {
                 occurrence: brain_db_sdk::wire::types::RecallTraceOccurrence::default(),
                 diagnostics: super::RecallTraceDiagnostics::default(),
@@ -5432,6 +5434,7 @@ mod recall_trace_tests {
                     query_reused_cue: false,
                     query_hedge_fired: true,
                     query_hedge_won: true,
+                    semantic_unavailable: false,
                 },
             })),
         }
