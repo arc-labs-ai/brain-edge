@@ -485,26 +485,26 @@ relation and statement ids are **UUID strings**.
 | ------ | -------------------------------- | ---------------------------------------------------------------------------- | ------- |
 | `POST` | `/v1/entities`                   | `{ entity_type_id, canonical_name, aliases? }`                               | `{ entity_id }` — in a created space, the id of an existing entity when one already has that name. `X-Brain-Subject` is optional: without it the entity is owned by the tenant (`mention_count` 0). `aliases` holds at most 8 names, each non-blank and at most 256 bytes, deduplicated after normalising; a breach is `400` `request.invalid` with a problem detail naming `aliases` |
 | `GET`  | `/v1/entities`                   | `type_id?` (omitted or `0` = every type), `kind?` (an open kind; omitted = every kind), `prefix?`, `mention_count_min?`, `include_tombstoned?`, `include_merged?`, `limit?` (≤1000, default 100), `cursor?` | `{ entities: [...], count, next_cursor? }` — keyset-paged in ascending `(entity_type_id, entity_id)` order; `next_cursor` is an opaque hex token bound to the caller's space, omitted when the listing is exhausted |
-| `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids, short_form }` — `short_form` marks a match on part of a name (`Acme` of `Acme Corp`), whose confidence is 0.9 × the share of the name's words kept |
+| `POST` | `/v1/entities/resolve`           | `{ candidate_name, resolution_context?, type_hint?, allow_create? }`         | `{ outcome (resolved\|created\|ambiguous\|not_found), tier, confidence, entity_id, candidate_ids, short_form }` — `short_form` marks a match on part of a name (`Acme` of `Acme Corp`), whose confidence is 0.9 × the share of the name's words kept. `allow_create` is refused in a created space ¹ |
 | `GET`  | `/v1/entities/{id}`              | —                                                                            | `{ entity_id, entity_type_id, kind, canonical_name, aliases, mention_count, created_at_unix_nanos, … }` — `entity_type_id` is the declared type `GET /v1/entity-types` lists, `null` for an entity of open type; `kind` is the open, coarse kind (`person`, `organization`, `place`, `thing` or a user detection label) of the labelled evidence that created the entity, `null` without one; `canonical_name`, `created_at_unix_nanos` and `updated_at_unix_nanos` are `null` when every subject who named the entity has been erased: the row, its type and its edges survive, the readable spelling does not |
 | `POST` | `/v1/entities/{id}/traverse`     | `{ direction? (outgoing\|incoming\|both), relation_types?, labels?, max_depth? (≤5, default 3), max_nodes? (≤1000 entities reached, default 100), as_of_unix_nanos? \| valid_from_unix_nanos?, valid_to_unix_nanos?, include_superseded?, include_qualified? }` | `{ paths: [{ steps: [...] }], nodes: [{ entity_id, name, kind }], total_paths, truncated }` — steps are in walk order (`from` left, `to` reached) with `direction` `forward`\|`reverse` against the stored edge, and carry the relation's identity and evidence; a directed relation is walked only `forward` on an outgoing walk and only `reverse` on an incoming one, a symmetric one either way; without `include_qualified` (default `false`) the walk follows `positive` relations of `actual` modality and `positive` `intended` or `scheduled` ones whose `valid_from` has come by `as_of_unix_nanos`, else by the time of the read; with it, every relation whatever its polarity and modality, each step reporting its `polarity`, `modality` and `recurrence`; `truncated` is true when `max_nodes` or an expansion cap cut the walk, and `total_paths` is then a lower bound |
 | `GET`  | `/v1/entities/{id}/relations`    | `direction?` (`from`\|`to`), `type?`, `label?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?`, `include_superseded?`, `include_tombstoned?`, `limit?` | `{ relations: [...], count }` — `label` matches an open label's wording (case and punctuation aside); the validity parameters keep edges valid at an instant or overlapping `[valid_from, valid_to)` |
 | `GET`  | `/v1/relations/{id}`             | `follow_supersession?` (default `true`)                                      | the relation, or the head of its supersession chain |
 | `GET`  | `/v1/statements`                 | `subject?`, `predicate?`, `kind?`, `min_confidence?`, `only_current?` (default `true`), `include_tombstoned?`, `limit?` | `{ statements: [...], count }` |
 | `GET`  | `/v1/statements/{id}`            | `follow_supersession?` (default `true`)                                      | the statement, or the head of its supersession chain, with `evidence` as an array of decimal memory ID strings and `polarity` `positive`\|`negative` |
-| `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them. Refused in a created space ¹ |
-| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name }`                                     | the updated entity — retains the replaced canonical spelling as an alias. Refused in a created space ¹ |
-| `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric. Refused in a created space ¹ |
-| `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's. Refused in a created space ¹ |
-| `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }`. Refused in a created space ¹ |
+| `PUT`  | `/v1/entities/{id}`              | `{ canonical_name, aliases?, attributes? }`                                  | the updated entity — a **wholesale** replace: an omitted `aliases` clears them |
+| `POST` | `/v1/entities/{id}/rename`       | `{ new_canonical_name }`                                     | the updated entity — retains the replaced canonical spelling as an alias |
+| `POST` | `/v1/entities/{id}/merge`        | `{ merged, confidence?, reason? }`                                           | `{ audit_id, grace_period_seconds }` — folds `merged` into `{id}`; not symmetric |
+| `POST` | `/v1/entities/{id}/unmerge`      | —                                                                            | `{ restored_entity_id }` — pass the **absorbed** id, not the survivor's |
+| `DELETE` | `/v1/entities/{id}`            | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` |
 | `POST` | `/v1/statements`                 | `{ kind, subject, predicate, object, confidence?, event_at_unix_nanos?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, schema_version?, session_id?, evidence? }` | `{ statement_id, auto_superseded, chain_root }` — `session_id` is a canonical decimal string. An `evidence` memory id that is not active in the space is `400` `request.invalid` on field `evidence`, not `404` |
-| `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them. Refused in a created space ¹ |
-| `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive. Refused in a created space ¹ |
-| `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit. Refused in a created space ¹ |
+| `POST` | `/v1/statements/{id}/supersede`  | `{ statement }`                                                              | `{ new_statement_id, chain_root, version }` — keeps both and the link between them |
+| `POST` | `/v1/statements/{id}/retract`    | `reason?`, `message?`                                                        | `{ retracted_at_unix_nanos, will_zero_at_unix_nanos }` — the **content** does not survive |
+| `DELETE` | `/v1/statements/{id}`          | `reason?`, `message?`                                                        | `{ tombstoned_at_unix_nanos }` — soft; the row survives for audit |
 | `GET`  | `/v1/statements/{id}/history`    | `limit?`, `cursor?`                                                          | `{ items, chain_root, total_versions, next_cursor }` — the supersession chain, oldest first |
 | `POST` | `/v1/relations`                  | `{ relation_type, definition?, from_entity, to_entity, confidence?, valid_from_unix_nanos?, valid_to_unix_nanos?, extractor_id?, session_id?, evidence?, properties? }` | `{ relation_id }` — `session_id` is a canonical decimal string. In a created space, `evidence` must name 1–8 active memories and `properties` must be empty. An evidence id that is not an active memory of the space is `400` `request.invalid` (`engine_code` `invalid_argument`, problem detail `evidence memory not found: memory N is not active in this space`), not `404` |
-| `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged. Refused in a created space ¹ |
-| `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it. Refused in a created space ¹ |
+| `POST` | `/v1/relations/{id}/supersede`   | `{ relation }`                                                               | `{ new_relation_id, version }` — `properties` is replaced, not merged; in a created space it must be empty |
+| `DELETE` | `/v1/relations/{id}`           | `reason?`                                                                    | `{ tombstoned_at_unix_nanos }` — traversals stop crossing it |
 | `GET`  | `/v1/graph`                      | `limit?` (≤500 rows, default 200), `cursor?`, `include_statements?`, `include_memories?`, `include_memory_edges?`, `include_tombstoned?`, `as_of_unix_nanos?` \| `valid_from_unix_nanos?`, `valid_to_unix_nanos?` | `{ nodes, edges, next_cursor? }` — a paged node/edge export: at most `limit` rows per page and no row on two pages. Entity nodes carry `entity_kind` and `type_qname` (null for open types); `relation` edges carry the relation identity; every fact is its own `fact` edge labelled with its readable predicate and carrying `statement { statement_id, predicate, state, polarity }`; contested claims are included with their state; a fact whose object is its own subject is a statement node, never a self-loop |
 
 `GET /v1/entities`, `GET /v1/entities/{id}/relations`, `POST /v1/entities/{id}/traverse`
@@ -582,26 +582,21 @@ leading words that at least half of the space's memories use are set aside
 `400` rather than a relayed wire error, because the edges' endpoints wouldn't be
 in the page.
 
-¹ **In a space created with `POST /v1/spaces`**, the graph is written only by
-extraction, `POST /v1/entities` and `POST /v1/relations`, and a claim is changed
-only by writing a new memory or creating a new statement. Entity update, rename, merge, unmerge and delete, relation
-supersede and delete, and statement supersede, delete and retract are refused with `400`
-`request.invalid` with `engine_code` `exact_space_unsupported` and a message beginning
-`<OP> is not supported on an exact space`. `POST /v1/statements/{id}/retract`
-is refused the same way, as are the engine's `STATEMENT_VOID`,
-`STATEMENT_RESOLVE_CONFLICT` and `STATEMENT_RETIER` (the edge exposes no route for
-them). A created space's claims are read through `STATEMENT_GET`,
-`STATEMENT_LIST`, `STATEMENT_HISTORY` and `RECALL`. In that space, `POST /v1/entities` returns the id of the existing
-entity when one already has the same name, so creating the same name twice
-yields one entity.
+¹ **In a space created with `POST /v1/spaces`**, entities are created by
+extraction, `POST /v1/entities` and `POST /v1/relations`. `POST /v1/entities/resolve`
+with `allow_create` is refused with `400` `request.invalid`, `engine_code`
+`exact_space_unsupported` and a message containing
+`ENTITY_RESOLVE is not supported on an exact space`. Entity update, rename, merge,
+unmerge and delete, relation supersede and delete, and statement supersede, retract
+and delete commit in the space; retract, as everywhere, needs the `RESOLVE`
+capability. In that space, `POST /v1/entities` returns the id of
+the existing entity when one already has the same name, so creating the same name
+twice yields one entity.
 
 Predicates and relation types are always `namespace:name` — `acme:prefers`,
-never `prefers`. A bare name is rejected. Where supersede is served, supersede
-rather than delete when something changed: `DELETE` keeps the row for audit but
-loses the history of having believed it, and `retract` destroys the content
-outright. In a created space none of supersede, `DELETE` or `retract` is served; a claim is
-corrected by writing a new memory (`remember` / encode) or creating a new
-statement with `POST /v1/statements`.
+never `prefers`. A bare name is rejected. Supersede rather than delete when
+something changed: `DELETE` keeps the row for audit but loses the history of
+having believed it, and `retract` destroys the content outright.
 
 ### Schema
 
