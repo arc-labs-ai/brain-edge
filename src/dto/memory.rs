@@ -3078,6 +3078,12 @@ pub struct AssertionTimeDto {
     anchor: Option<AssertionTimeAnchorDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     explanation: Option<AssertionTimeExplanationDto>,
+    /// How the time repeats, as a canonical RFC 5545 recurrence rule
+    /// (`FREQ=MONTHLY;BYDAY=1MO`). A repeating time names no single calendar
+    /// date: its `value` is `null`, a time of day, a month or year, or the
+    /// period the rule holds over. Absent for a time that does not repeat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<Box<str>>,
 }
 
 impl From<AssertionTimeView> for AssertionTimeDto {
@@ -3097,6 +3103,7 @@ impl From<AssertionTimeView> for AssertionTimeDto {
                     anchor: explanation.anchor,
                     reference: explanation.reference,
                 }),
+            rule: time.rule,
         }
     }
 }
@@ -5116,6 +5123,36 @@ mod memory_extras_tests {
             deduplicate: false,
             _other: RemainingWriteFields,
         }
+    }
+
+    fn repeating_time(rule: Option<&str>) -> AssertionTimeView {
+        AssertionTimeView {
+            text: Some("on the first Monday of each month".into()),
+            span: None,
+            value: None,
+            precision: TimePrecision::Unknown,
+            zone: Zone::Floating,
+            approximate: false,
+            anchor: None,
+            explanation: None,
+            rule: rule.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn a_repeating_time_names_its_rule_and_no_calendar_day() {
+        let json = serde_json::to_value(AssertionTimeDto::from(repeating_time(Some(
+            "FREQ=MONTHLY;BYDAY=1MO",
+        ))))
+        .unwrap();
+        assert_eq!(json["rule"], "FREQ=MONTHLY;BYDAY=1MO");
+        assert!(json["value"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn a_time_that_does_not_repeat_carries_no_rule() {
+        let json = serde_json::to_value(AssertionTimeDto::from(repeating_time(None))).unwrap();
+        assert!(json.get("rule").is_none(), "{json}");
     }
 
     #[test]

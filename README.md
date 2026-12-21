@@ -322,7 +322,11 @@ replaces an earlier one) or `many` (values accumulate). A time's optional
 `ingested_at`, the clock relative expressions resolved against, or `null` when
 the cited segments state different said-at times. Time values are EDTF and
 include time of day (`2026-03-02T09:30`, with `Z` or an offset, and in
-intervals) and yearless dates (`XXXX-03-02`). Entity sections carry each
+intervals) and yearless dates (`XXXX-03-02`). A repeating time carries `rule`,
+a canonical RFC 5545 recurrence rule (`FREQ=MONTHLY;BYDAY=1MO`); its `value` is
+then never one calendar day, only `null`, a time of day, a month or year, or
+the period the rule holds over (`2027-01-04/..`). `rule` is absent for a time
+that does not repeat. Entity sections carry each
 entity's open `kind` (nullable). A failed compose receipt names its cause:
 `deferred`, `deadline`, `provider` (a permanent provider refusal, such as a
 rejected key; terminal on the first failure), `unavailable` (a transient
@@ -331,7 +335,10 @@ provider failure, retried until the stage ends `retry_exhausted`),
 candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
 `time_precision_mismatch`, `time_duration_mismatch`,
 `time_actual_after_created_at`, `time_unsplit_range`,
-`time_year_from_reference`), not compose refusals. A participant value given
+`time_year_from_reference`, `time_invalid_recurrence` for a proposed rule that
+is not RFC 5545, dropped while the time keeps its value, and
+`time_recurring_point` for one calendar day given for a repeating time, dropped
+while the time keeps its rule), not compose refusals. A participant value given
 without a quote that names nothing the memory or its source says is left out
 with the admission diagnostic `ungrounded_value` at `facts[i].roles[j].value`.
 A fact another affirmed fact links to with `corrects` or `instead_of` is the
@@ -513,7 +520,9 @@ happened as its source states it, in its single ISO 8601 / EDTF form
 instant; `null` for a claim that is no event or states no time. A literal
 object is `{ "kind": "value", "value": { "type", "value" } }`, where `type` is
 `text`, `integer`, `float`, `bool`, `unix_nanos`, `blob` or `time`; a `time`
-value is a stated time in the same form (`{ "type": "time", "value": "T09:30" }`).
+value is a stated time in the same form (`{ "type": "time", "value": "T09:30" }`),
+or for a repeating time its RFC 5545 rule, never one of its occurrences
+(`{ "type": "time", "value": "FREQ=MONTHLY;BYDAY=1MO" }`).
 A recall `claims` row with a literal object carries the same typed value as
 `object_value`, so a caller compares values by type, never by `object_label`.
 

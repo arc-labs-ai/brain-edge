@@ -1123,6 +1123,7 @@ fn asserted_event_row(
                         reference: Some(ReferenceBasis::SaidAt),
                     }),
                     anchor: time.anchor,
+                    rule: None,
                 })),
                 citation: Citation::Span(time_span),
                 schema_role: None,

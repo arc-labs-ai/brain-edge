@@ -107,7 +107,9 @@ pub enum StatementValueDto {
     Blob { value: String },
     /// A stated time in its single ISO 8601 / EDTF form: a time of day
     /// (`"T09:30"`), a date (`"2026-12-21"`, `"XXXX-03-03"`), a date and time
-    /// or a period (`"T10:05/T10:19"`).
+    /// or a period (`"T10:05/T10:19"`). A repeating time is its canonical
+    /// RFC 5545 recurrence rule (`"FREQ=MONTHLY;BYDAY=1MO"`), never one of its
+    /// occurrences.
     Time { value: String },
 }
 
@@ -504,6 +506,21 @@ impl ListStatementsResponseDto {
 #[cfg(test)]
 mod statement_tests {
     use super::*;
+
+    #[test]
+    fn a_repeating_time_value_is_its_rule_on_read_and_write() {
+        let rule = "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30";
+        let json = serde_json::to_value(StatementValueDto::from(StatementValueWire::Time(
+            rule.into(),
+        )))
+        .unwrap();
+        assert_eq!(json, serde_json::json!({"type": "time", "value": rule}));
+        let back: StatementValueDto = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            StatementValueWire::try_from(back).unwrap(),
+            StatementValueWire::Time(rule.into())
+        );
+    }
 
     #[test]
     fn list_query_maps_filters_and_sentinels() {

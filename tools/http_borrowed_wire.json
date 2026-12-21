@@ -576,6 +576,12 @@
         },
         {
           "name": "UnresolvedReference"
+        },
+        {
+          "name": "TimeInvalidRecurrence"
+        },
+        {
+          "name": "TimeRecurringPoint"
         }
       ]
     },
@@ -1544,8 +1550,8 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "b62faa98b50001c33f037dfcb2eff716c20d53a4",
-      "sha256": "6a5825f044d2749da9edefe7c57a8e306364f0f0b0ac3e4be00829a31e34b5c9"
+      "revision": "051f436286390eabf9682bd8606e9432068317ba",
+      "sha256": "ec052e8d976cd86bfc35a321822deaa986388fe7d4f52b2196eab2d293ca7380"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
