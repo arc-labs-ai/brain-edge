@@ -173,6 +173,9 @@ const ASSERTION_INGESTED_AT: u64 = 9_007_199_254_740_995;
 const SCHEMA_GENERATION: [u8; 32] = [0xab; 32];
 const ASSERTION_UTTERANCE: &str = "Checked 5 racks Tuesday; rechecked 2 racks Thursday.";
 
+/// A recall cue the mock Brain answers without the semantic lane.
+const SEMANTIC_UNAVAILABLE_CUE: &str = "while the embedder is down";
+
 fn source_minute_json() -> serde_json::Value {
     json!({"value": {"civil": SOURCE_CIVIL}, "precision": "minute", "zone": "floating"})
 }
@@ -1492,7 +1495,8 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             trace: request.trace.then(|| Box::new(sample_recall_trace())),
             settled_through_lsn: 40,
             accepted_write_lsn: u64::MAX,
-            degraded: None,
+            degraded: (request.cue_text == SEMANTIC_UNAVAILABLE_CUE)
+                .then_some(brain_db_sdk::wire::types::RecallDegradedWire::SemanticUnavailable),
         },
     )
     .await;
@@ -8556,6 +8560,21 @@ async fn passthrough_encode_keeps_every_field() {
     );
 }
 
+/// A recall Brain answered without the semantic lane names that part in
+/// `degraded`.
+#[tokio::test]
+async fn recall_read_without_the_semantic_lane_is_degraded() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(&format!(r#"{{"query":"{SEMANTIC_UNAVAILABLE_CUE}"}}"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["degraded"], "semantic_unavailable");
+}
+
 #[tokio::test]
 async fn passthrough_recall_keeps_every_field() {
     let (status, body) = send(
@@ -8577,6 +8596,8 @@ async fn passthrough_recall_keeps_every_field() {
     assert_eq!(body["estimated_remaining"], 0);
     assert_eq!(body["settled_through_lsn"], "40");
     assert_eq!(body["accepted_write_lsn"], u64::MAX.to_string());
+    assert!(body.get("degraded").is_none(), "{body}");
+    assert_eq!(body["trace"]["embed"]["semantic_unavailable"], false);
     assert_eq!(body["trace"]["total_latency_ms"], 1.5);
     assert_eq!(
         body["trace"]["occurrence"],

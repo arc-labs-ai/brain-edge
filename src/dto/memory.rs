@@ -33,7 +33,7 @@ use brain_db_sdk::wire::types::{
     MemoryListTotalWire, MemoryPipelineDetailWire, MemoryPipelineWire, MemoryRelatedGroupKind,
     MemoryRelatedRequest, MemoryRelatedResponse, MemoryResult, MemoryRowCounts,
     MemorySimilarRequest, MemorySimilarResponse, MemorySourceWire, MemorySupersedeResponse,
-    RankedItemKindWire, RecallCandidateKind, RecallRelevanceWire,
+    RankedItemKindWire, RecallCandidateKind, RecallDegradedWire, RecallRelevanceWire,
     RecallResponseFrame as RecallResponseFrameWire, RecallTrace, RecallTraceAssembly,
     RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason, RecallTraceDroppedId,
     RecallTraceFilterChain, RecallTraceProjectorDropCause, RecallTraceReadStrategy,
@@ -312,6 +312,25 @@ impl From<RecallRelevanceWire> for RecallRelevanceDto {
             RecallRelevanceWire::Unjudged => Self::Unjudged,
             RecallRelevanceWire::Matched => Self::Matched,
             RecallRelevanceWire::NoMatch => Self::NoMatch,
+        }
+    }
+}
+
+/// The part of the read pipeline a recall answered without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallDegradedDto {
+    /// The embedding endpoint has not verified the deployment's vector space
+    /// or is unreachable, so the query was not embedded and the answer was
+    /// read without the semantic lane: term, entity and structured matches
+    /// only. A later recall reads the full pipeline once the endpoint answers.
+    SemanticUnavailable,
+}
+
+impl From<RecallDegradedWire> for RecallDegradedDto {
+    fn from(d: RecallDegradedWire) -> Self {
+        match d {
+            RecallDegradedWire::SemanticUnavailable => Self::SemanticUnavailable,
         }
     }
 }
@@ -1564,6 +1583,10 @@ pub struct RecallResponseDto {
     /// The space's newest accepted write when the read started, as a decimal
     /// string.
     pub accepted_write_lsn: String,
+    /// The part of the read pipeline this answer was read without. Absent
+    /// when the recall ran whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<RecallDegradedDto>,
 }
 
 impl RecallResponseDto {
@@ -1599,6 +1622,7 @@ impl RecallResponseDto {
             trace,
             settled_through_lsn: "0".to_owned(),
             accepted_write_lsn: "0".to_owned(),
+            degraded: None,
         };
         for frame in frames {
             response.memories.extend(
@@ -1636,6 +1660,7 @@ impl RecallResponseDto {
             response.estimated_remaining = frame.estimated_remaining;
             response.settled_through_lsn = frame.settled_through_lsn.to_string();
             response.accepted_write_lsn = frame.accepted_write_lsn.to_string();
+            response.degraded = frame.degraded.map(Into::into);
         }
         if let Some(trace) = &mut response.trace {
             trace.matched_questions = response
@@ -3871,6 +3896,7 @@ impl RecallTraceDto {
                 query_reused_cue: t.embed.query_reused_cue,
                 query_hedge_fired: t.embed.query_hedge_fired,
                 query_hedge_won: t.embed.query_hedge_won,
+                semantic_unavailable: t.embed.semantic_unavailable,
             },
         }
     }
@@ -4220,6 +4246,10 @@ pub struct RecallTraceEmbedDto {
     pub query_hedge_fired: bool,
     /// The query vector came from the hedge rather than the first request.
     pub query_hedge_won: bool,
+    /// The query went unembedded because the embedding endpoint has not
+    /// verified the vector space or is unreachable, so the semantic lane did
+    /// not run.
+    pub semantic_unavailable: bool,
 }
 
 #[cfg(test)]
@@ -4499,6 +4529,24 @@ mod memory_tests {
         .unwrap();
         assert_eq!(json["settled_through_lsn"], "18446744073709551614");
         assert_eq!(json["accepted_write_lsn"], "18446744073709551615");
+    }
+
+    /// A recall read without the semantic lane names that part on the
+    /// response; a recall that ran whole carries no `degraded`.
+    #[test]
+    fn recall_names_the_pipeline_part_it_was_read_without() {
+        let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        frame.degraded = Some(RecallDegradedWire::SemanticUnavailable);
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .unwrap();
+        assert_eq!(json["degraded"], "semantic_unavailable");
+
+        let whole = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![whole], &names(), true))
+                .unwrap();
+        assert!(json.get("degraded").is_none());
     }
 
     /// The final frame's premise check reaches the response with entity ids
@@ -5485,6 +5533,25 @@ mod recall_trace_tests {
             json["filter_chain"]["dropped_by_summary"],
             serde_json::json!([{"kind": "memory", "id": "5"}])
         );
+    }
+
+    /// A recall read without the semantic lane says so on the trace; a whole
+    /// read reports `false`.
+    #[test]
+    fn the_trace_reports_whether_the_semantic_lane_was_unavailable() {
+        for unavailable in [true, false] {
+            let mut frame = frame_with_trace();
+            if let Some(trace) = frame.trace.as_mut() {
+                trace.embed.semantic_unavailable = unavailable;
+            }
+            let dto = RecallResponseDto::from_frames(
+                vec![frame],
+                &SpaceNames::own([0; 16], "own".into()),
+                true,
+            );
+            let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
+            assert_eq!(json["embed"]["semantic_unavailable"], unavailable);
+        }
     }
 
     /// A hedge that never fired still reports both flags, as `false`.

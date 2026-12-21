@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -176,6 +176,12 @@ is false when the answer rests on more evidence than the response includes.
 watermark and newest accepted write when the read started, as decimal strings.
 Every write at or below `settled_through_lsn` is fully visible to the read
 (meaning, links, facts); a memory matched by text can be newer.
+`degraded`, when present, names the part of the read pipeline the answer was
+read without. Its one value is `semantic_unavailable`: the embedding endpoint
+has not verified the deployment's vector space or is unreachable, so the query
+was not embedded and the answer was read from term, entity and structured
+matches only. A later recall reads the full pipeline once the endpoint
+answers. It is absent when the recall ran whole.
 `relevance` says whether a `passages` answer found anything that answers the
 query, judged against the space's own statistics: `matched` when a hit's
 `confidence` reaches 0.5, `no_match` when none does (then `memories` is empty —
@@ -234,6 +240,11 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
 `diagnostics` and `occurrence: { seeds, admissions, reached, visited, cap, hop }`.
+`embed` is `{ cue_latency_ms, query_latency_ms, query_reused_cue,
+query_hedge_fired, query_hedge_won, semantic_unavailable }`;
+`semantic_unavailable` is true when the query went unembedded because the
+embedding endpoint has not verified the vector space or is unreachable, so the
+semantic lane did not run.
 `reached` counts the distinct memories the occurrence walk and the second hop
 reached, lane-found ones included; `admissions` counts the reached memories no
 direct lane found, admitted below every lane candidate. `hop` is
