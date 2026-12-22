@@ -207,7 +207,17 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         time = named(self.dtos[time_name]["fields"])
         self.assertEqual(
             set(time),
-            {"text", "span", "value", "precision", "zone", "approximate", "anchor", "explanation"},
+            {
+                "text",
+                "span",
+                "value",
+                "precision",
+                "zone",
+                "approximate",
+                "anchor",
+                "explanation",
+                "rule",
+            },
         )
         anchor_name = time["anchor"]["shape"].removeprefix("opt(").removesuffix(")")
         anchor = named(self.dtos[anchor_name]["fields"])
