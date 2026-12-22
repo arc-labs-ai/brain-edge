@@ -1163,6 +1163,10 @@ pub struct MemoryHit {
     pub creator: Option<String>,
     pub memory_id: String,
     pub text: String,
+    /// What the memory's attachments are described as, in the order they were
+    /// supplied; recall searches them with the text. Omitted when it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Cosine similarity between the query and this memory from the semantic
     /// retriever lane only, or `0` when the hit came from other lanes.
     /// Hit order is independent of this score.
@@ -1229,11 +1233,16 @@ pub struct ExchangeMemberDto {
     pub assertion: Option<PromotedAssertionDto>,
     pub ingested_at: String,
     pub creator: Option<String>,
+    /// What the turn's attachments are described as, in the order they were
+    /// supplied. Omitted when it has none or when its text is withheld.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub matched: bool,
 }
 
 impl ExchangeMemberDto {
-    /// One source turn; its text and assertion text only when `include_text`.
+    /// One source turn; its text, attachment descriptions and assertion text
+    /// only when `include_text`.
     #[must_use]
     pub fn new(member: ExchangeMember, include_text: bool) -> Self {
         Self {
@@ -1245,6 +1254,11 @@ impl ExchangeMemberDto {
                 .map(|assertion| PromotedAssertionDto::new(assertion, include_text)),
             ingested_at: member.ingested_at.to_string(),
             creator: member.speaker,
+            attachments: if include_text {
+                member.attachments
+            } else {
+                Vec::new()
+            },
             matched: member.matched,
         }
     }
@@ -1317,6 +1331,7 @@ impl MemoryHit {
             edges_in_count: m.edges_in_count,
             memory_id: m.memory_id.to_string(),
             text: m.text,
+            attachments: m.attachments,
             similarity_score: m.similarity_score,
             score: m.rerank_score.unwrap_or(m.fused_score),
             fused_score: m.fused_score,
@@ -4348,6 +4363,7 @@ mod memory_tests {
 
     fn sample_result(tag: u8, text: &str) -> MemoryResult {
         MemoryResult {
+            attachments: Vec::new(),
             speaker: None,
             memory_id: u128::from(tag),
             text: text.into(),
@@ -4369,6 +4385,7 @@ mod memory_tests {
             contributing_retrievers: vec![],
             matched_statements: vec![],
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: u128::from(tag),
                 text: text.into(),
                 created_at: None,
@@ -4621,6 +4638,7 @@ mod memory_tests {
             AnswerShapeWire::Empty,
             true,
             vec![MemoryResult {
+                attachments: Vec::new(),
                 speaker: None,
                 contributing_retrievers: vec![
                     RetrieverNameWire::Semantic,
@@ -4799,6 +4817,53 @@ mod memory_tests {
         );
     }
 
+    fn attachment(text: &str, media_type: &str) -> Attachment {
+        Attachment {
+            text: text.into(),
+            media_type: media_type.into(),
+        }
+    }
+
+    /// A hit and each exchange turn carry their attachment descriptions in the
+    /// order supplied; a turn whose text is withheld withholds them too.
+    #[test]
+    fn a_hit_and_its_turns_carry_their_attachments_in_order() {
+        let mut result = sample_result(7, "t");
+        result.attachments = vec![
+            attachment("a red kite over the beach", "image/jpeg"),
+            attachment("ticket stub", "image/png"),
+        ];
+        result.exchange[0].attachments = vec![attachment("the agenda", "application/pdf")];
+
+        let json = serde_json::to_value(MemoryHit::new(result.clone(), &names(), true))
+            .expect("serialize");
+        assert_eq!(
+            json["attachments"],
+            serde_json::json!([
+                {"text": "a red kite over the beach", "media_type": "image/jpeg"},
+                {"text": "ticket stub", "media_type": "image/png"},
+            ])
+        );
+        assert_eq!(
+            json["exchange"][0]["attachments"],
+            serde_json::json!([{"text": "the agenda", "media_type": "application/pdf"}])
+        );
+
+        let withheld =
+            serde_json::to_value(MemoryHit::new(result, &names(), false)).expect("serialize");
+        assert_eq!(withheld["exchange"][0]["text"], serde_json::Value::Null);
+        assert!(withheld["exchange"][0].get("attachments").is_none());
+    }
+
+    /// A hit or turn without attachments has no `attachments` key.
+    #[test]
+    fn a_hit_without_attachments_gains_no_key() {
+        let json =
+            serde_json::to_value(MemoryHit::new(sample_result(7, "t"), &names(), true)).unwrap();
+        assert!(json.get("attachments").is_none(), "{json}");
+        assert!(json["exchange"][0].get("attachments").is_none(), "{json}");
+    }
+
     /// The hit as a client parses it off the wire: `to_value` keeps an `f32`
     /// widened to `f64`, while the serialized text carries its shortest
     /// decimal.
@@ -4813,6 +4878,7 @@ mod memory_tests {
     fn a_hit_carries_fused_and_rerank_scores() {
         let reranked = MemoryHit::new(
             MemoryResult {
+                attachments: Vec::new(),
                 speaker: None,
                 similarity_score: 0.0,
                 fused_score: 0.0635,
@@ -4829,6 +4895,7 @@ mod memory_tests {
 
         let unreranked = MemoryHit::new(
             MemoryResult {
+                attachments: Vec::new(),
                 speaker: None,
                 rerank_score: None,
                 ..sample_result(2, "not reranked")

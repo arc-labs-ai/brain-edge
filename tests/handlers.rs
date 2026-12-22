@@ -354,6 +354,7 @@ fn sample_relation_view() -> RelationView {
 
 fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
     MemoryResult {
+        attachments: Vec::new(),
         speaker: None,
         memory_id: u128::from(tag),
         text: text.into(),
@@ -375,6 +376,7 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         contributing_retrievers: vec![],
         matched_statements: vec![],
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            attachments: Vec::new(),
             memory_id: u128::from(tag),
             text: text.into(),
             created_at: None,
@@ -888,6 +890,7 @@ async fn answer_credential_put(sock: &mut TcpStream, f: &Frame, sid: u32) {
 
 fn statement_recall_hit() -> MemoryResult {
     MemoryResult {
+        attachments: Vec::new(),
         speaker: Some("Ada".into()),
         similarity_score: 0.0,
         fused_score: 0.0635,
@@ -914,6 +917,7 @@ fn statement_recall_hit() -> MemoryResult {
             },
         ],
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            attachments: Vec::new(),
             memory_id: 170,
             text: "first hit".into(),
             created_at: None,
@@ -1293,6 +1297,7 @@ fn assertion_recall_hit(include_text: bool) -> MemoryResult {
         assertion.time.as_mut().expect("dated event").text = None;
     }
     MemoryResult {
+        attachments: Vec::new(),
         memory_id: INSPECT_MEMORY_ID,
         text: ASSERTION_UTTERANCE.into(),
         created_at: Some(SOURCE_MINUTE),
@@ -1300,6 +1305,7 @@ fn assertion_recall_hit(include_text: bool) -> MemoryResult {
         promoted_assertion: Some(assertion.clone()),
         exchange: vec![
             ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: INSPECT_MEMORY_ID,
                 text: ASSERTION_UTTERANCE.into(),
                 created_at: Some(SOURCE_MINUTE),
@@ -1309,6 +1315,7 @@ fn assertion_recall_hit(include_text: bool) -> MemoryResult {
                 matched: true,
             },
             ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: 171,
                 text: "A later observation.".into(),
                 created_at: None,
@@ -1345,9 +1352,11 @@ fn unresolved_assertion_hit() -> MemoryResult {
     };
     let text = "An earlier observation.";
     MemoryResult {
+        attachments: Vec::new(),
         memory_id: UNRESOLVED_MEMORY_ID,
         promoted_assertion: Some(assertion.clone()),
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            attachments: Vec::new(),
             memory_id: UNRESOLVED_MEMORY_ID,
             text: text.into(),
             created_at: None,
@@ -1463,6 +1472,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
         (
             statement_recall_hit(),
             MemoryResult {
+                attachments: Vec::new(),
                 similarity_score: 0.977,
                 fused_score: 0.0312,
                 ..sample_memory_result(0xBB, "second hit")
@@ -2066,6 +2076,7 @@ fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
             at: None,
         })),
         exchange: Some(section(ExchangeMember {
+            attachments: Vec::new(),
             memory_id: request.memory_id,
             text: "remembered text".into(),
             created_at: None,

@@ -225,11 +225,15 @@ Each hit carries:
   ordinal among the memory's stored questions, source `hyde` or `turn`, and
   `answer_range: { start, end }`, the byte range of the memory text that
   answers it.
+- `attachments`, present only when the memory has any, lists what its
+  source's attachments are described as (`{ text, media_type }`, as supplied in
+  `source_context.attachments` on write), in the order supplied. Recall
+  searches the descriptions with the memory's text.
 - `exchange` contains one to three turns in session order, each with
   `memory_id` (decimal string), `text`, `ingested_at` (decimal string),
-  optional `created_at` and `assertion`, nullable `creator` and `matched`.
-  Exactly one turn is matched and its ID equals the hit ID. Exchange text is
-  null when `include_text` is false.
+  optional `created_at`, `assertion` and `attachments`, nullable `creator` and
+  `matched`. Exactly one turn is matched and its ID equals the hit ID. Exchange
+  text is null, and its `attachments` are omitted, when `include_text` is false.
 
 With `include_trace: true`, the returned trace contains `matched_questions`
 with one `{ memory_id, question }` entry for each hit with a matched question.
@@ -305,8 +309,9 @@ the page.
 Inspect always includes the `links` section. `statements`, `entities`,
 `relations`, `questions`, `keywords`, `indexing` and `exchange` are included
 when available. Each section has `{ items, total, truncated }`, with `total`
-null when an exact count is unavailable. `pending` names sections still being
-processed. Request `include=vector` to include the `vector` field.
+null when an exact count is unavailable. `exchange` items are recall's
+exchange turns, text and `attachments` included. `pending` names sections still
+being processed. Request `include=vector` to include the `vector` field.
 
 `trace=true` adds `source_context` and `assertion_inspect`: one page of the
 memory's current assertions and of each derivation-receipt collection.
