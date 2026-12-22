@@ -182,6 +182,16 @@ has not verified the deployment's vector space or is unreachable, so the query
 was not embedded and the answer was read from term, entity and structured
 matches only. A later recall reads the full pipeline once the endpoint
 answers. It is absent when the recall ran whole.
+`facets` lists, for each holder and key the query binds, the holder's live
+members past the hit limit, from the final frame: at most six facets, each
+`{ holder, key, members, total, truncated }`. `key` is `{ label, kind }` with
+`kind` `relation`, `class` or `holds`; each member is `{ claim, occurrences }`,
+the claim shaped as on a hit, with at most eight occurrences
+`{ memory_id, session_ordinal, at_unix_nanos, quote }` (at most 64 across
+the response). `quote`, at most 160 UTF-8 bytes of the citing memory, is null
+when `include_text` is false. A facet lists at most 32 members; `total` is
+the scanned count, equal to the members listed unless `truncated`. `facets`
+is empty when the query binds none.
 `relevance` says whether a `passages` answer found anything that answers the
 query, judged against the space's own statistics: `matched` when a hit's
 `confidence` reaches 0.5, `no_match` when none does (then `memories` is empty —
@@ -218,8 +228,20 @@ Each hit carries:
   otherwise. `similarity_score` is the semantic lane's cosine, or 0 for hits
   found outside that lane. `contributing_retrievers` names the lanes that found
   the hit (`semantic`, `lexical`, `graph`, `statement`).
-- `matched_statements` is an array of
-  `{ text, subject, event_at_unix_nanos, polarity }` with nullable event times. It is empty when no statements matched.
+- `claims` lists at most six claims the memory evidences that helped
+  retrieve it, each attributed to its holder; it is empty when none did. A
+  claim is `{ holder, subject_text, relation, value, polarity, modality, kind,
+  event_at_unix_nanos, currency, sources }`: `holder` is null or the entity
+  `{ id, name, kind }` (UUID, nullable canonical name, nullable open kind such
+  as `person`); `subject_text` is the subject as the memory spells it;
+  `relation` is `{ class, label }` with `class` `holding`, `property` (with
+  `cardinality` `one` or `many`), `sense` or `declared`; `value` is tagged by
+  `type`: `entity` (`entity`, `classes`, at most two), `literal` (`text`),
+  `quantity` (decimal strings `value` and nullable `high`, nullable `unit`) or
+  `time` (`stated`, ISO 8601 / EDTF); `kind` is `event` or `state`;
+  `event_at_unix_nanos` is nullable; `currency` is `current`, `ended`,
+  `superseded` or `contested`; `sources` is `{ count, first }`, `first`
+  listing exactly `min(count, 3)` citing `{ memory_id, session_ordinal }`.
   `matched_question` is null or `{ ordinal, source, text, answer_range }`: the
   stored answered question that brought the hit into the recall, its numeric
   ordinal among the memory's stored questions, source `hyde` or `turn`, and
@@ -244,6 +266,9 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
 `diagnostics` and `occurrence: { seeds, admissions, reached, visited, cap, hop }`.
+`diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
+`facets`) a read fault left out; it is empty when the response carries every
+claim and facet the recall read.
 `embed` is `{ cue_latency_ms, query_latency_ms, query_reused_cue,
 query_hedge_fired, query_hedge_won, semantic_unavailable }`;
 `semantic_unavailable` is true when the query went unembedded because the
@@ -353,7 +378,7 @@ carries `symmetric`, true when the relation holds the same with its
 participants swapped (`friend`, `married to`). Inspect `statements` items and
 statement reads carry `polarity`: `negative` is a value the subject does not
 hold (denied or replaced), never the value it has. Recall `claims` items,
-`matched_statements` items and graph-enrichment `statements` items, inspect
+hit and facet-member `claims` items and graph-enrichment `statements` items, inspect
 `relations` items, `GET /v1/graph` edge `statement` objects and
 `statement_created` change events carry `polarity` too. A `negative` claim is
 never a member of a `singular`, `set` or `contested` answer, and a cell

@@ -38,7 +38,7 @@ use brain_db_sdk::wire::types::{
     ErrorResponse, EvidenceRefWire, ForgetMode, ForgetRequest, ForgetResponse, GenericRelationSlot,
     GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
     GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, Known, LinkResponse,
-    MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, MemoryEdgeWire, MemoryGetRequest,
+    MatchedQuestion, MatchedQuestionSourceWire, MemoryEdgeWire, MemoryGetRequest,
     MemoryGetResponse, MemoryHistoryEntry, MemoryHistoryKind, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire,
     MemoryLifecycleReason, MemoryLifecycleWire, MemoryListDirWire, MemoryListItem,
@@ -374,7 +374,7 @@ fn sample_memory_result(tag: u8, text: &str) -> MemoryResult {
         matched_question: None,
         edges: None,
         contributing_retrievers: vec![],
-        matched_statements: vec![],
+        claims: brain_db_sdk::wire::types::HitClaims::default(),
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             attachments: Vec::new(),
             memory_id: u128::from(tag),
@@ -902,20 +902,7 @@ fn statement_recall_hit() -> MemoryResult {
             text: "How do I enable dark mode?".into(),
             answer_range: brain_db_sdk::wire::types::InspectTextRangeWire { start: 0, end: 9 },
         }),
-        matched_statements: vec![
-            MatchedStatement {
-                text: "Settings uses dark mode".into(),
-                subject: "Settings".into(),
-                event_at_unix_nanos: Some(1_000_000_001),
-                polarity: brain_db_sdk::wire::types::Polarity::Positive,
-            },
-            MatchedStatement {
-                text: "Dark mode reduces glare".into(),
-                subject: "Dark mode".into(),
-                event_at_unix_nanos: None,
-                polarity: brain_db_sdk::wire::types::Polarity::Negative,
-            },
-        ],
+        claims: sample_hit_claims(),
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             attachments: Vec::new(),
             memory_id: 170,
@@ -929,6 +916,68 @@ fn statement_recall_hit() -> MemoryResult {
         session_id: WIDE_SESSION_ID,
         ..sample_memory_result(0xAA, "first hit")
     }
+}
+
+/// Two claims in Brain's native shape: Ada's dog, a resolved entity under a
+/// one-valued property; and a denied literal with no resolved holder, cited
+/// by four memories of which three are listed.
+fn sample_hit_claims() -> brain_db_sdk::wire::types::HitClaims {
+    serde_json::from_value(json!([
+        {
+            "holder": {"id": vec![17_u8; 16], "name": "Ada", "kind": "person"},
+            "subject_text": "Ada",
+            "relation": {"label": "pet", "class": {"property": "one"}},
+            "value": {"entity": {
+                "entity": {"id": vec![34_u8; 16], "name": "Rex", "kind": null},
+                "classes": ["dog"]
+            }},
+            "polarity": "positive", "modality": "actual", "kind": "state",
+            "event_at_unix_nanos": 1_000_000_001_u64, "currency": "current",
+            "sources": {"count": 1, "first": [{"memory_id": 170, "session_ordinal": 4}]}
+        },
+        {
+            "holder": null,
+            "subject_text": "Dark mode",
+            "relation": {"label": "reduces", "class": "sense"},
+            "value": {"literal": {"text": "glare"}},
+            "polarity": "negative", "modality": "possible", "kind": "event",
+            "event_at_unix_nanos": null, "currency": "superseded",
+            "sources": {"count": 4, "first": [
+                {"memory_id": 170, "session_ordinal": null},
+                {"memory_id": 171, "session_ordinal": null},
+                {"memory_id": 172, "session_ordinal": 2}
+            ]}
+        }
+    ]))
+    .expect("hit claims fixture")
+}
+
+/// One truncated facet in Brain's native shape: Ada's pets, two scanned and
+/// one listed with one dated, quoted occurrence.
+fn sample_facets() -> brain_db_sdk::wire::types::Facets {
+    serde_json::from_value(json!([{
+        "holder": {"id": vec![17_u8; 16], "name": "Ada", "kind": "person"},
+        "key": {"label": "pet", "kind": "relation"},
+        "members": [{
+            "claim": {
+                "holder": {"id": vec![17_u8; 16], "name": "Ada", "kind": "person"},
+                "subject_text": "Ada",
+                "relation": {"label": "pet", "class": "holding"},
+                "value": {"quantity": {"value": "2.5", "high": "3", "unit": "kg"}},
+                "polarity": "positive", "modality": "actual", "kind": "state",
+                "event_at_unix_nanos": null, "currency": "ended",
+                "sources": {"count": 0, "first": []}
+            },
+            "occurrences": [{
+                "memory_id": 171, "session_ordinal": 3,
+                "at_unix_nanos": 1_700_000_000_000_000_000_u64,
+                "quote": "Ada adopted Rex"
+            }]
+        }],
+        "total": 2,
+        "truncated": true
+    }]))
+    .expect("facets fixture")
 }
 
 fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::PromotedAssertion {
@@ -1494,6 +1543,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete: true,
+            facets: sample_facets(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Matched,
             premise: None,
             // Brain's ranking order: the first hit was found by the
@@ -8655,8 +8705,16 @@ async fn passthrough_recall_keeps_every_field() {
     // The hit lives in a space that is not the request's own and that no
     // name Brain lists derives, so its space is unnamed rather than Brain's
     // storage id.
+    // `claims` is asserted by the facets-and-evidence recall test.
+    let mut first_hit = body["memories"][0].clone();
+    assert!(
+        first_hit
+            .as_object_mut()
+            .and_then(|hit| hit.remove("claims"))
+            .is_some()
+    );
     assert_eq!(
-        body["memories"][0],
+        first_hit,
         json!({
             "memory_id": "170", "text": "first hit", "creator": "Ada", "similarity_score": 0.0,
             "confidence": 0.8, "salience_now": 0.5, "kind": "semantic", "score": 4.25,
@@ -8669,10 +8727,6 @@ async fn passthrough_recall_keeps_every_field() {
             "space_id": null, "session_id": WIDE_SESSION_DECIMAL,
             "ingested_at": "1",
             "edges": null, "contributing_retrievers": ["statement"], "fused_score": 0.0635,
-            "matched_statements": [
-                {"text": "Settings uses dark mode", "subject": "Settings", "event_at_unix_nanos": 1_000_000_001_u64, "polarity": "positive"},
-                {"text": "Dark mode reduces glare", "subject": "Dark mode", "event_at_unix_nanos": null, "polarity": "negative"}
-            ],
             "exchange": [{
                 "memory_id": "170", "text": "first hit",
                 "ingested_at": "1", "creator": "Ada", "matched": true
@@ -8682,8 +8736,80 @@ async fn passthrough_recall_keeps_every_field() {
             "edges_out_count": 0, "edges_in_count": 0
         })
     );
-    assert_eq!(body["memories"][1]["matched_statements"], json!([]));
     assert_eq!(body["memories"][1]["creator"], json!(null));
+}
+
+#[tokio::test]
+async fn recall_carries_the_final_frames_facets_and_the_evidence_a_fault_omitted() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","include_trace":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["memories"][0]["claims"],
+        json!([
+            {
+                "holder": {"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"},
+                "subject_text": "Ada",
+                "relation": {"class": "property", "label": "pet", "cardinality": "one"},
+                "value": {
+                    "type": "entity",
+                    "entity": {"id": "22222222-2222-2222-2222-222222222222", "name": "Rex", "kind": null},
+                    "classes": ["dog"]
+                },
+                "polarity": "positive", "modality": "actual", "kind": "state",
+                "event_at_unix_nanos": 1_000_000_001_u64, "currency": "current",
+                "sources": {"count": 1, "first": [{"memory_id": "170", "session_ordinal": 4}]}
+            },
+            {
+                "holder": null,
+                "subject_text": "Dark mode",
+                "relation": {"class": "sense", "label": "reduces"},
+                "value": {"type": "literal", "text": "glare"},
+                "polarity": "negative", "modality": "possible", "kind": "event",
+                "event_at_unix_nanos": null, "currency": "superseded",
+                "sources": {"count": 4, "first": [
+                    {"memory_id": "170", "session_ordinal": null},
+                    {"memory_id": "171", "session_ordinal": null},
+                    {"memory_id": "172", "session_ordinal": 2}
+                ]}
+            }
+        ])
+    );
+    assert_eq!(body["memories"][1]["claims"], json!([]));
+    assert_eq!(
+        body["facets"],
+        json!([{
+            "holder": {"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"},
+            "key": {"label": "pet", "kind": "relation"},
+            "members": [{
+                "claim": {
+                    "holder": {"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"},
+                    "subject_text": "Ada",
+                    "relation": {"class": "holding", "label": "pet"},
+                    "value": {"type": "quantity", "value": "2.5", "high": "3", "unit": "kg"},
+                    "polarity": "positive", "modality": "actual", "kind": "state",
+                    "event_at_unix_nanos": null, "currency": "ended",
+                    "sources": {"count": 0, "first": []}
+                },
+                "occurrences": [{
+                    "memory_id": "171", "session_ordinal": 3,
+                    "at_unix_nanos": 1_700_000_000_000_000_000_u64,
+                    "quote": "Ada adopted Rex"
+                }]
+            }],
+            "total": 2,
+            "truncated": true
+        }])
+    );
+    assert_eq!(
+        body["trace"]["diagnostics"]["omitted_evidence"],
+        json!(["facets"])
+    );
 }
 
 #[tokio::test]
@@ -8704,6 +8830,15 @@ async fn recall_text_opt_out_keeps_exchange_identity() {
             "ingested_at": "1", "creator": "Ada", "matched": true
         }])
     );
+    // A facet occurrence quotes the citing memory, so its quote is withheld
+    // with the text; the claim and the occurrence's identity stay.
+    let occurrence = &body["facets"][0]["members"][0]["occurrences"][0];
+    assert_eq!(occurrence["quote"], json!(null));
+    assert_eq!(occurrence["memory_id"], "171");
+    assert_eq!(
+        body["facets"][0]["members"][0]["claim"]["subject_text"],
+        "Ada"
+    );
 }
 
 fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
@@ -8718,7 +8853,7 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
                 }]
             }
         },
-        "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1},
+        "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1,"omitted_evidence":["facets"]},
         "retrievers": [
             {"name": 1, "lane": "memory_lexical", "status": 0, "status_detail": "", "latency_ms": 0.5, "candidate_count": 1, "candidates": []},
             {"name": 0, "lane": "semantic", "status": 0, "status_detail": "", "latency_ms": 0.25, "candidate_count": 1, "candidates": []},
