@@ -344,7 +344,8 @@ pub struct RecallPremiseDto {
     pub asked: Vec<String>,
     /// For `supported`, the named entities that hold a matching fact; for
     /// `contradicted`, the other subjects that hold the fact the query asks
-    /// about; empty for `no_evidence`.
+    /// about; for `contested`, the entities whose facts disagree; empty for
+    /// `no_evidence`.
     pub found: Vec<String>,
 }
 
@@ -366,8 +367,13 @@ pub enum PremiseStateDto {
     /// The matching facts hold for other subjects and for none of the named
     /// entities: the query attributes them wrongly.
     Contradicted,
-    /// No fact matched the query.
+    /// No fact matched the query. An intent or an arrangement never supports
+    /// a premise: a premise held only as an intent has no evidence.
     NoEvidence,
+    /// The answering memories hold facts that affirm the premise and facts
+    /// that deny it, and nothing orders them in time. Every hit holding one of
+    /// them carries the `contested` hit flag (`0x10`).
+    Contested,
 }
 
 impl From<PremiseStateWire> for PremiseStateDto {
@@ -376,6 +382,7 @@ impl From<PremiseStateWire> for PremiseStateDto {
             PremiseStateWire::Supported => Self::Supported,
             PremiseStateWire::Contradicted => Self::Contradicted,
             PremiseStateWire::NoEvidence => Self::NoEvidence,
+            PremiseStateWire::Contested => Self::Contested,
         }
     }
 }
@@ -1197,6 +1204,10 @@ pub struct MemoryHit {
     pub salience_initial: f32,
     /// WAL position as a decimal string.
     pub lsn: String,
+    /// `active` 0x1, `hard_forgotten` 0x2 and `pinned` 0x4 from the memory
+    /// row; `stale` 0x8 when every claim it evidences was withdrawn, and
+    /// `contested` 0x10 when it evidences a contested claim or a fact in an
+    /// unordered conflict over the query's premise, decided per recall.
     pub flags: u32,
     pub consolidated_at_unix_nanos: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4583,6 +4594,7 @@ mod memory_tests {
         for (state, name) in [
             (PremiseStateWire::Supported, "supported"),
             (PremiseStateWire::NoEvidence, "no_evidence"),
+            (PremiseStateWire::Contested, "contested"),
         ] {
             assert_eq!(
                 serde_json::to_value(PremiseStateDto::from(state)).unwrap(),
