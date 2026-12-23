@@ -980,6 +980,47 @@ fn sample_facets() -> brain_db_sdk::wire::types::Facets {
     .expect("facets fixture")
 }
 
+/// Two graph paths in Brain's native shape from Ada: a complete one through
+/// her vet to the clinic, and a partial one that found no live claim past
+/// the vet.
+fn sample_paths() -> brain_db_sdk::wire::types::Paths {
+    let ada = json!({"id": vec![17_u8; 16], "name": "Ada", "kind": "person"});
+    let vet = json!({"id": vec![34_u8; 16], "name": "Dr. Lee", "kind": "person"});
+    let sees = json!({
+        "statement": vec![51_u8; 16],
+        "relation": {"label": "sees", "class": "sense"},
+        "direction": "forward",
+        "from": ada,
+        "to": {"entity": {"entity": vet, "classes": ["vet"]}},
+        "memories": [{"memory_id": 170, "quote": "Ada sees Dr. Lee"}]
+    });
+    let works_at = json!({
+        "statement": vec![68_u8; 16],
+        "relation": {"label": "works_at", "class": "declared"},
+        "direction": "backward",
+        "from": vet,
+        "to": {"literal": {"text": "Northside Clinic"}},
+        "memories": [{"memory_id": 171, "quote": null}]
+    });
+    serde_json::from_value(json!([
+        {
+            "anchor": {"entity": ada, "operand": 0, "ambiguous": false},
+            "edges": [sees, works_at],
+            "answer": {"literal": {"text": "Northside Clinic"}},
+            "completion": "complete",
+            "score": 0.5,
+            "truncated_steps": 1
+        },
+        {
+            "anchor": {"entity": ada, "operand": 0, "ambiguous": true},
+            "edges": [sees],
+            "completion": {"partial": {"reached": 1, "of": 2, "stop": "no_edge"}},
+            "score": 0.25
+        }
+    ]))
+    .expect("paths fixture")
+}
+
 fn asserted_event(memory_id: u128, ordinal: u32) -> brain_db_sdk::wire::types::PromotedAssertion {
     use brain_db_sdk::wire::types::{
         AnchorOffsetView, AnchorRelation, AssertionId, AssertionTimeAnchorView, AssertionTimeBound,
@@ -1546,6 +1587,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             event_result: None,
             evidence_complete: true,
             facets: sample_facets(),
+            paths: sample_paths(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Matched,
             premise: None,
             // Brain's ranking order: the first hit was found by the
@@ -8853,6 +8895,98 @@ async fn recall_carries_the_final_frames_facets_and_the_evidence_a_fault_omitted
 }
 
 #[tokio::test]
+async fn recall_carries_the_graph_paths_its_chain_walked_and_the_walk_trace() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","include_trace":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ada =
+        json!({"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"});
+    let vet =
+        json!({"id": "22222222-2222-2222-2222-222222222222", "name": "Dr. Lee", "kind": "person"});
+    let sees = json!({
+        "statement": "33333333-3333-3333-3333-333333333333",
+        "relation": {"class": "sense", "label": "sees"},
+        "direction": "forward",
+        "from": ada,
+        "to": {"type": "entity", "entity": vet, "classes": ["vet"]},
+        "memories": [{"memory_id": "170", "quote": "Ada sees Dr. Lee"}]
+    });
+    assert_eq!(
+        body["paths"],
+        json!([
+            {
+                "anchor": {"entity": ada, "operand": 0, "ambiguous": false},
+                "edges": [sees, {
+                    "statement": "44444444-4444-4444-4444-444444444444",
+                    "relation": {"class": "declared", "label": "works_at"},
+                    "direction": "backward",
+                    "from": vet,
+                    "to": {"type": "literal", "text": "Northside Clinic"},
+                    "memories": [{"memory_id": "171", "quote": null}]
+                }],
+                "answer": {"type": "literal", "text": "Northside Clinic"},
+                "completion": {"state": "complete"},
+                "score": 0.5,
+                "truncated_steps": 1
+            },
+            {
+                "anchor": {"entity": ada, "operand": 0, "ambiguous": true},
+                "edges": [sees],
+                "answer": null,
+                "completion": {"state": "partial", "reached": 1, "of": 2, "stop": "no_edge"},
+                "score": 0.25,
+                "truncated_steps": 0
+            }
+        ])
+    );
+    assert_eq!(
+        body["trace"]["walk"],
+        json!({
+            "depths": [
+                {"rows_allowed": 64, "rows_read": 3, "states_expanded": 1, "pruned": 0, "truncated": 1},
+                {"rows_allowed": 32, "rows_read": 0, "states_expanded": 1, "pruned": 0, "truncated": 0}
+            ],
+            "refused": {
+                "superseded": 1, "denied": 0, "modality": 2, "unbound": 0,
+                "not_admitted": 0, "out_of_window": 1
+            },
+            "cycles_skipped": 0,
+            "witness_rejects": 1,
+            "stop": {"reason": "no_edge", "depth": 2},
+            "reads": 3,
+            "elapsed_us": 420,
+            "slowest_read_us": 180,
+            "paths": [{"complete": true, "reserved": 1}, {"complete": false, "reserved": 0}]
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_recall_without_a_trace_carries_no_walk_and_withholds_path_quotes_with_the_text() {
+    let (status, body) = send(
+        mock_state().await,
+        "POST",
+        "/v1/recall",
+        Some(r#"{"query":"dark mode","include_text":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("trace").is_none());
+    let edge = &body["paths"][0]["edges"][0];
+    assert_eq!(
+        edge["memories"],
+        json!([{"memory_id": "170", "quote": null}])
+    );
+    assert_eq!(edge["from"]["name"], "Ada");
+    assert_eq!(body["paths"][0]["answer"]["text"], "Northside Clinic");
+}
+
+#[tokio::test]
 async fn recall_text_opt_out_keeps_exchange_identity() {
     let (status, body) = send(
         mock_state().await,
@@ -8919,7 +9053,24 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
             "outcome": brain_db_sdk::wire::types::RecallTraceResolutionOutcome::NotDeclared,
             "gaps": []
         },
-        "embed": {"cue_latency_ms": 1.25, "query_latency_ms": 0.0, "query_reused_cue": true}
+        "embed": {"cue_latency_ms": 1.25, "query_latency_ms": 0.0, "query_reused_cue": true},
+        "walk": {
+            "depths": [
+                {"rows_allowed": 64, "rows_read": 3, "states_expanded": 1, "pruned": 0, "truncated": 1},
+                {"rows_allowed": 32, "rows_read": 0, "states_expanded": 1, "pruned": 0, "truncated": 0}
+            ],
+            "refused": {
+                "superseded": 1, "denied": 0, "modality": 2, "unbound": 0,
+                "not_admitted": 0, "out_of_window": 1
+            },
+            "cycles_skipped": 0,
+            "witness_rejects": 1,
+            "stop": {"reason": "no_edge", "depth": 2},
+            "reads": 3,
+            "elapsed_us": 420,
+            "slowest_read_us": 180,
+            "paths": [{"complete": true, "reserved": 1}, {"complete": false, "reserved": 0}]
+        }
     }))
     .expect("recall trace fixture")
 }

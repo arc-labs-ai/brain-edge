@@ -48,8 +48,9 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
-    EntityRefWire, FacetKeyKindWire, FacetMemberWire, FacetView, HitClaim, PropertyCardinalityWire,
-    RecallTraceEvidencePart, RelationClassWire,
+    EntityRefWire, FacetKeyKindWire, FacetMemberWire, FacetView, HitClaim, PathCompletionWire,
+    PathDirectionWire, PathEdgeWire, PathStopWire, PathView, PropertyCardinalityWire,
+    RecallTraceEvidencePart, RecallTraceWalk, RelationClassWire,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -335,12 +336,18 @@ pub enum RecallDegradedDto {
     /// read without the semantic lane: term, entity and structured matches
     /// only. A later recall reads the full pipeline once the endpoint answers.
     SemanticUnavailable,
+    /// The graph walk of a chain of relations stopped at the deadline before
+    /// its last relation: `paths` includes partial ones stopped at
+    /// `deadline`. A recall also read without the semantic lane reports
+    /// `semantic_unavailable`.
+    GraphWalk,
 }
 
 impl From<RecallDegradedWire> for RecallDegradedDto {
     fn from(d: RecallDegradedWire) -> Self {
         match d {
             RecallDegradedWire::SemanticUnavailable => Self::SemanticUnavailable,
+            RecallDegradedWire::GraphWalk => Self::GraphWalk,
         }
     }
 }
@@ -354,9 +361,10 @@ pub struct RecallPremiseDto {
     /// The entity ids the query names, as the recall resolved them.
     pub asked: Vec<String>,
     /// For `supported`, the named entities that hold a matching fact; for
-    /// `contradicted` by another subject, the other subjects that hold the
-    /// fact the query asks about; for `contested`, the entities whose facts
-    /// disagree; empty otherwise.
+    /// `contradicted` by another subject, the other subjects whose claim
+    /// excludes the named one; for `contested`, the entities whose facts
+    /// disagree; for `unknown` with `other_holder`, the other subjects that
+    /// hold the fact the query asks about; empty otherwise.
     pub found: Vec<String>,
     /// What contradicts the premise; present exactly when `state` is
     /// `contradicted`.
@@ -367,7 +375,8 @@ pub struct RecallPremiseDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<PremiseUnknownDto>,
     /// The claims the judgement rests on, each with how its subject was
-    /// decided. Empty for `no_evidence` and `unknown`.
+    /// decided. Empty for `no_evidence` and `unknown`, except the other
+    /// subjects' claims for `unknown` with `other_holder`.
     pub claims: Vec<RecallPremiseClaimDto>,
     /// Each memory the judgement read, strongest first.
     pub memories: Vec<RecallPremiseMemoryDto>,
@@ -393,8 +402,8 @@ pub enum PremiseStateDto {
     /// A matching fact has a named entity as its subject, bound by a declared
     /// or model-derived resolution.
     Supported,
-    /// Corroborated evidence conflicts with the premise; `contradiction` says
-    /// how.
+    /// A stored claim excludes the premise; `contradiction` says how. The
+    /// absence of the named subject's claims never contradicts it.
     Contradicted,
     /// The memories read are settled and no fact matched the query. An
     /// intent or an arrangement never supports a premise: a premise held only
@@ -426,13 +435,16 @@ impl From<PremiseStateWire> for PremiseStateDto {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PremiseContradictionDto {
-    /// Another subject, and no named one, holds the fact the query asks
-    /// about; `found` names it.
+    /// Another subject, and no named one, holds the thing the query asks
+    /// about under a relation the schema declares to hold for one subject per
+    /// object (a relation type of cardinality one-to-one or one-to-many);
+    /// `found` names it.
     OtherSubject,
     /// The named subject holds the asked relation with another value, and
     /// the relation holds one value at a time.
     Value,
-    /// The named subjects' own claims deny the premise.
+    /// The named subjects' own claims deny the premise in more memories than
+    /// affirm it.
     Denied,
 }
 
@@ -460,6 +472,10 @@ pub enum PremiseUnknownDto {
     ExtractionFailed,
     /// A memory read ranking above every settled one could not be read.
     ReadFault,
+    /// No named subject holds a matching fact and other subjects do, under
+    /// no relation that excludes the named one; `found` names them and
+    /// `claims` lists their claims.
+    OtherHolder,
 }
 
 impl From<PremiseUnknownWire> for PremiseUnknownDto {
@@ -469,6 +485,7 @@ impl From<PremiseUnknownWire> for PremiseUnknownDto {
             PremiseUnknownWire::ExtractionPending => Self::ExtractionPending,
             PremiseUnknownWire::ExtractionFailed => Self::ExtractionFailed,
             PremiseUnknownWire::ReadFault => Self::ReadFault,
+            PremiseUnknownWire::OtherHolder => Self::OtherHolder,
         }
     }
 }
@@ -1774,6 +1791,177 @@ pub struct RecallFacetOccurrenceDto {
     pub quote: Option<String>,
 }
 
+/// One graph path a query's chain of relations walked from a subject it
+/// binds. A complete path answers with the far end of its last edge; a
+/// partial path answers nothing, lists exactly the `reached` edges it
+/// crossed and says why the walk stopped.
+#[derive(Debug, Serialize)]
+pub struct RecallPathDto {
+    pub anchor: RecallPathAnchorDto,
+    /// The claims the path crossed, in order; at most eight.
+    pub edges: Vec<RecallPathEdgeDto>,
+    /// The far end of the last edge of a complete path; `null` for a
+    /// partial one.
+    pub answer: Option<RecallClaimValueDto>,
+    pub completion: RecallPathCompletionDto,
+    /// The product of the path's edge weights: how well stored evidence
+    /// supports it, never how similar it is to the query.
+    pub score: f32,
+    /// Edges read from a relation range with more rows than the walk's
+    /// share; never more than the edge count.
+    pub truncated_steps: u8,
+}
+
+impl RecallPathDto {
+    /// One path; its edge quotes only when `include_text`.
+    #[must_use]
+    pub fn new(path: &PathView, include_text: bool) -> Self {
+        let anchor = path.anchor();
+        Self {
+            anchor: RecallPathAnchorDto {
+                entity: anchor.entity.clone().into(),
+                operand: anchor.operand,
+                ambiguous: anchor.ambiguous,
+            },
+            edges: path
+                .edges()
+                .iter()
+                .map(|edge| RecallPathEdgeDto::new(edge.clone(), include_text))
+                .collect(),
+            answer: path.answer().cloned().map(Into::into),
+            completion: path.completion().into(),
+            score: path.score(),
+            truncated_steps: path.truncated_steps(),
+        }
+    }
+}
+
+/// The subject a path starts from.
+#[derive(Debug, Serialize)]
+pub struct RecallPathAnchorDto {
+    pub entity: RecallEntityRefDto,
+    /// The position of the query's subject operand the anchor binds.
+    pub operand: u8,
+    /// The query's subject named several entities and this is one of them;
+    /// an answer reached from it is not certain.
+    pub ambiguous: bool,
+}
+
+/// One claim a path crossed: `from` is the end the path entered at, `to` the
+/// end it left by.
+#[derive(Debug, Serialize)]
+pub struct RecallPathEdgeDto {
+    /// The statement id.
+    pub statement: String,
+    pub relation: RecallClaimRelationDto,
+    pub direction: RecallPathDirectionDto,
+    pub from: RecallEntityRefDto,
+    pub to: RecallClaimValueDto,
+    /// The first admitted memories citing the claim, in source order, at
+    /// most two; empty for a claim stated directly.
+    pub memories: Vec<RecallPathMemoryDto>,
+}
+
+impl RecallPathEdgeDto {
+    fn new(edge: PathEdgeWire, include_text: bool) -> Self {
+        Self {
+            statement: uuid_string(&edge.statement),
+            relation: edge.relation.into(),
+            direction: edge.direction.into(),
+            from: edge.from.into(),
+            to: edge.to.into(),
+            memories: edge
+                .memories
+                .into_iter()
+                .map(|memory| RecallPathMemoryDto {
+                    memory_id: memory.memory_id.to_string(),
+                    quote: memory.quote.filter(|_| include_text).map(Into::into),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Which end of an edge's claim the path entered from: `forward` when
+/// `from` is the claim's subject, `backward` when it is the claim's object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallPathDirectionDto {
+    Forward,
+    Backward,
+}
+
+impl From<PathDirectionWire> for RecallPathDirectionDto {
+    fn from(direction: PathDirectionWire) -> Self {
+        match direction {
+            PathDirectionWire::Forward => Self::Forward,
+            PathDirectionWire::Backward => Self::Backward,
+        }
+    }
+}
+
+/// A memory that evidences a path edge.
+#[derive(Debug, Serialize)]
+pub struct RecallPathMemoryDto {
+    /// Decimal memory id.
+    pub memory_id: String,
+    /// The cited text, at most 160 UTF-8 bytes; `null` when the memory's
+    /// text could not be read or the request set `include_text` to false.
+    pub quote: Option<String>,
+}
+
+/// Whether a path took every relation of the chain, by `state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RecallPathCompletionDto {
+    Complete,
+    /// `reached` of the chain's `of` relations, then `stop`. Only a path
+    /// stopped by `kind_mismatch` reaches every relation.
+    Partial {
+        reached: u8,
+        of: u8,
+        stop: RecallPathStopDto,
+    },
+}
+
+impl From<PathCompletionWire> for RecallPathCompletionDto {
+    fn from(completion: PathCompletionWire) -> Self {
+        match completion {
+            PathCompletionWire::Complete => Self::Complete,
+            PathCompletionWire::Partial { reached, of, stop } => Self::Partial {
+                reached,
+                of,
+                stop: stop.into(),
+            },
+        }
+    }
+}
+
+/// Why a walk stopped before a path took every relation of the chain:
+/// `deadline` when the request's deadline came before the next read, `rows`
+/// when the recall's graph row allowance was spent, `no_edge` when no live
+/// claim continues the path, `kind_mismatch` when the path's last entity is
+/// not of the class the query asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallPathStopDto {
+    Deadline,
+    Rows,
+    NoEdge,
+    KindMismatch,
+}
+
+impl From<PathStopWire> for RecallPathStopDto {
+    fn from(stop: PathStopWire) -> Self {
+        match stop {
+            PathStopWire::Deadline => Self::Deadline,
+            PathStopWire::Rows => Self::Rows,
+            PathStopWire::NoEdge => Self::NoEdge,
+            PathStopWire::KindMismatch => Self::KindMismatch,
+        }
+    }
+}
+
 impl MemoryHit {
     /// One recalled memory, its space named by `spaces`.
     #[must_use]
@@ -2078,6 +2266,11 @@ pub struct RecallResponseDto {
     /// the hit limit: at most six facets, with at most 64 occurrences across
     /// them. Empty when the recall bound none.
     pub facets: Vec<RecallFacetDto>,
+    /// The graph paths the query's chain of relations walked from the
+    /// subjects it binds: at most six, complete paths before partial ones,
+    /// each group by descending score. Empty when the recall walked no
+    /// chain.
+    pub paths: Vec<RecallPathDto>,
     /// Lowercase hex cursor for the next page of `claims`, sent back as
     /// `claims_cursor`. Absent when there is no further page.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2124,6 +2317,7 @@ impl RecallResponseDto {
             cell: None,
             claims: Vec::new(),
             facets: Vec::new(),
+            paths: Vec::new(),
             claims_next_cursor: None,
             evidence_complete: false,
             relevance: RecallRelevanceDto::Unjudged,
@@ -2161,6 +2355,11 @@ impl RecallResponseDto {
                 .facets
                 .iter()
                 .map(|facet| RecallFacetDto::new(facet, include_text))
+                .collect();
+            response.paths = frame
+                .paths
+                .iter()
+                .map(|path| RecallPathDto::new(path, include_text))
                 .collect();
             response.memories.extend(
                 frame
@@ -4233,6 +4432,10 @@ pub struct RecallTraceDto {
     pub assembly: RecallTraceAssemblyDto,
     pub resolution: RecallTraceResolutionDto,
     pub embed: RecallTraceEmbedDto,
+    /// The graph walk of a recall that planned a chain of relations; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk: Option<RecallTraceWalk>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4449,6 +4652,7 @@ impl RecallTraceDto {
                 query_hedge_won: t.embed.query_hedge_won,
                 semantic_unavailable: t.embed.semantic_unavailable,
             },
+            walk: t.walk,
         }
     }
 }
@@ -4926,6 +5130,7 @@ mod memory_tests {
             event_result: None,
             evidence_complete,
             facets: brain_db_sdk::wire::types::Facets::default(),
+            paths: brain_db_sdk::wire::types::Paths::default(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             premise: None,
             cumulative_count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
@@ -5336,6 +5541,19 @@ mod memory_tests {
         assert!(json.get("degraded").is_none());
     }
 
+    /// A chain walk stopped at the deadline names the graph walk as the part
+    /// read short, and a frame without paths sends an empty list.
+    #[test]
+    fn a_walk_stopped_at_the_deadline_is_a_degraded_graph_walk() {
+        let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        frame.degraded = Some(RecallDegradedWire::GraphWalk);
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .unwrap();
+        assert_eq!(json["degraded"], "graph_walk");
+        assert_eq!(json["paths"], serde_json::json!([]));
+    }
+
     /// The final frame's premise check reaches the response with entity ids
     /// as UUID strings; a recall that did not check carries no `premise`.
     #[test]
@@ -5469,6 +5687,7 @@ mod memory_tests {
             (PremiseUnknownWire::Unresolved, "unresolved"),
             (PremiseUnknownWire::ExtractionFailed, "extraction_failed"),
             (PremiseUnknownWire::ReadFault, "read_fault"),
+            (PremiseUnknownWire::OtherHolder, "other_holder"),
         ] {
             assert_eq!(
                 serde_json::to_value(PremiseUnknownDto::from(unknown)).unwrap(),
@@ -6383,6 +6602,7 @@ mod recall_trace_tests {
             event_result: None,
             evidence_complete: true,
             facets: brain_db_sdk::wire::types::Facets::default(),
+            paths: brain_db_sdk::wire::types::Paths::default(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             premise: None,
             memories: Vec::new(),
@@ -6395,6 +6615,7 @@ mod recall_trace_tests {
             trace: Some(Box::new(RecallTrace {
                 occurrence: brain_db_sdk::wire::types::RecallTraceOccurrence::default(),
                 diagnostics: super::RecallTraceDiagnostics::default(),
+                walk: None,
                 retrievers: Vec::new(),
                 space_reads: Vec::new(),
                 filter_chain: RecallTraceFilterChain {

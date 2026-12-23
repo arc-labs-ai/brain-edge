@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, facets, paths, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -174,7 +174,9 @@ default and is clamped to 1,000. `include_text` and `include_graph` default to
   (exclusive), or only `reference_unix_nanos`, the instant the question is asked
   at, against which the dates the cue writes are read (a date without a year is
   its latest occurrence on or before the reference). Each is signed Unix
-  nanoseconds. Memories said inside the window rank higher; none is removed.
+  nanoseconds. Memories said inside the window rank higher, and so do memories
+  evidencing a claim whose own words date what it states inside the window
+  (its event time, else the start of its occurred time); none is removed.
   Without a window, dates the cue writes with a year still form one. A window
   naming neither form or both, or a range whose `from_unix_nanos` is not before
   `until_unix_nanos`, is refused 400 `request.invalid`; any other key is refused
@@ -187,22 +189,49 @@ watermark and newest accepted write when the read started, as decimal strings.
 Every write at or below `settled_through_lsn` is fully visible to the read
 (meaning, links, facts); a memory matched by text can be newer.
 `degraded`, when present, names the part of the read pipeline the answer was
-read without. Its one value is `semantic_unavailable`: the embedding endpoint
-has not verified the deployment's vector space or is unreachable, so the query
-was not embedded and the answer was read from term, entity and structured
-matches only. A later recall reads the full pipeline once the endpoint
-answers. It is absent when the recall ran whole.
+read without. `semantic_unavailable`: the embedding endpoint has not verified
+the deployment's vector space or is unreachable, so the query was not embedded
+and the answer was read from term, entity and structured matches only. A later
+recall reads the full pipeline once the endpoint answers. `graph_walk`: the
+walk of the query's chain of relations stopped at the deadline before its last
+relation, so `paths` includes partial paths stopped at `deadline`; a recall
+also read without the semantic lane reports `semantic_unavailable`. It is
+absent when the recall ran whole.
 `facets` lists, for each holder and key the query binds, the holder's live
 members past the hit limit, from the final frame: at most six facets, each
 `{ holder, key, members, total, truncated }`. `key` is `{ label, kind }` with
 `kind` `relation`, `class` or `holds`; each member is `{ claim, occurrences }`,
 the claim shaped as on a hit, with at most eight occurrences
 `{ memory_id, session_ordinal, at_unix_nanos, quote }` (at most 64 across
-the response). `at_unix_nanos` is the claim's event time, else when the citing
+the response). `at_unix_nanos` is the claim's event time, else the start of
+the time its own words cite (its occurred time), else when the citing
 memory happened as its source says (a zone-less time read as UTC), else `null`. `quote`, at most 160 UTF-8 bytes of the citing memory, is null
 when `include_text` is false. A facet lists at most 32 members; `total` is
 the scanned count, equal to the members listed unless `truncated`. `facets`
 is empty when the query binds none.
+`paths` lists the graph paths the query's chain of relations walked from the
+subjects it binds, from the final frame: at most six, complete paths before
+partial ones, each group by descending `score`; empty when the recall walked no
+chain. A path is `{ anchor, edges, answer, completion, score, truncated_steps }`.
+`anchor` is `{ entity, operand, ambiguous }`: the entity the path starts from,
+the position of the query's subject operand it binds, and whether that subject
+named several entities (an answer reached from one is not certain). `edges`
+lists at most eight claims crossed in order, each `{ statement, relation,
+direction, from, to, memories }`: the statement UUID, the relation shaped as on
+a hit claim, `direction` `forward` (`from` is the claim's subject) or
+`backward` (`from` is its object), `from` an entity `{ id, name, kind }`, `to`
+a value shaped as a hit claim's `value`, and at most two citing memories
+`{ memory_id, quote }` in source order (empty for a claim stated directly;
+`quote` null when the text could not be read or `include_text` is false).
+`completion` is `{ state: "complete" }` or `{ state: "partial", reached, of,
+stop }`: a partial path crossed `reached` of the chain's `of` relations, then
+stopped at `deadline`, `rows` (the recall's graph row allowance was spent),
+`no_edge` (no live claim continues it) or `kind_mismatch` (its last entity is
+not of the class asked for; the only stop after every relation). A complete
+path's `answer` is the far end of its last edge; a partial path's is null.
+`score` is the product of the path's edge weights, how well stored evidence
+supports it rather than how similar it is to the query; `truncated_steps`
+counts edges read from a relation range with more rows than the walk's share.
 `relevance` says whether a `passages` answer found anything that answers the
 query, judged against the space's own statistics: `matched` when a hit's
 `confidence` reaches 0.5, `no_match` when none does (then `memories` is empty —
@@ -212,23 +241,30 @@ populations. Ranking does not change.
 `premise`, when present, says whether the entities the query names hold the
 facts that answer it, judged by entity id: `state` is `supported` (a matching
 fact has a named entity as its subject, bound by a declared or model-derived
-resolution), `contradicted` (corroborated evidence conflicts with the premise),
+resolution), `contradicted` (a stored claim excludes the premise; the absence
+of the named subject's claims never does),
 `no_evidence` (the memories read are settled and no fact matched), `contested`
 (facts affirm and deny it with nothing ordering them) or `unknown` (nothing
 bound decides it and the memories read cannot show that nothing matches —
 not a "no"). `contradiction`, present exactly when `contradicted`, is
-`other_subject` (another subject holds the fact), `value` (the named subject
-holds another value of a one-valued relation) or `denied` (the named subjects'
-own claims deny it). `unknown`, present exactly when `unknown`, is
-`unresolved` (a matching fact whose subject no reference resolved),
-`extraction_pending`, `extraction_failed` or `read_fault` (a memory ranking
-above every settled one). `asked` lists the named entities' UUIDs, and `found`
-the named entities holding a matching fact (`supported`), the other subjects
-holding it (`contradicted` by `other_subject`) or the disagreeing entities
-(`contested`). `claims` lists `{ statement, memory, subject, basis }` the
+`other_subject` (another subject holds the asked thing under a relation the
+schema declares to hold for one subject per object, a relation type of
+cardinality one-to-one or one-to-many), `value` (the named subject holds
+another value of a one-valued relation) or `denied` (the named subjects' own
+claims deny it in more memories than affirm it). `unknown`, present exactly
+when `unknown`, is `unresolved` (a matching fact whose subject no reference
+resolved), `extraction_pending`, `extraction_failed` or `read_fault` (a memory
+ranking above every settled one), or `other_holder` (no named subject holds a
+matching fact and other subjects do, under no relation that excludes the named
+one). `asked` lists the named entities' UUIDs, and `found` the named entities
+holding a matching fact (`supported`), the other subjects whose claim excludes
+the named one (`contradicted` by `other_subject`), the disagreeing entities
+(`contested`) or the other subjects holding the asked fact (`unknown` with
+`other_holder`). `claims` lists `{ statement, memory, subject, basis }` the
 judgement rests on — `basis` is `{ basis: "declared", agent }`,
 `{ basis: "composer", label }` (model-derived; `label` nullable) or
-`{ basis: "unrecorded" }` — and `memories` lists each memory read, strongest
+`{ basis: "unrecorded" }`; for `unknown` it is empty except the other
+subjects' claims under `other_holder` — and `memories` lists each memory read, strongest
 first, as `{ memory, extraction, unresolved }` with `extraction` `settled`,
 `pending`, `failed` or `read_fault`. Memory ids are decimal strings. `premise`
 is absent for a cell, event or scalar answer and for a query that names no
@@ -296,6 +332,18 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
 `facets`) a read fault left out; it is empty when the response carries every
 claim and facet the recall read.
+`walk`, present only when the recall planned a chain of relations, is
+`{ depths, refused, cycles_skipped, witness_rejects, stop, reads, elapsed_us,
+slowest_read_us, paths }`: one `{ rows_allowed, rows_read, states_expanded,
+pruned, truncated }` per depth reached; the claims read and not stepped by
+reason `{ superseded, denied, modality, unbound, not_admitted, out_of_window }`;
+edges skipped because their far entity was already on the path; steps refused
+because the bridge entity's spellings do not nest; `stop`, null or
+`{ reason, depth }` with a `completion` stop reason and the one-based depth
+whose read was not made; range reads; the walk's and its slowest read's
+microseconds; and one `{ complete, reserved }` per path in response order,
+`reserved` counting page places the path's evidence memories took that no lane
+had filled.
 `embed` is `{ cue_latency_ms, query_latency_ms, query_reused_cue,
 query_hedge_fired, query_hedge_won, semantic_unavailable }`;
 `semantic_unavailable` is true when the query went unembedded because the

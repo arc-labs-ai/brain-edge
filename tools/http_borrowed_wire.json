@@ -399,6 +399,166 @@
       },
       "source": "assertion"
     },
+    "RecallTraceWalk": {
+      "fields": [
+        {
+          "name": "depths",
+          "serde": {},
+          "shape": "list(RecallTraceWalkDepth)"
+        },
+        {
+          "name": "refused",
+          "serde": {},
+          "shape": "RecallTraceWalkRefusals"
+        },
+        {
+          "name": "cycles_skipped",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "witness_rejects",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "stop",
+          "serde": {},
+          "shape": "opt(RecallTraceWalkStop)"
+        },
+        {
+          "name": "reads",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "elapsed_us",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "slowest_read_us",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "paths",
+          "serde": {},
+          "shape": "list(RecallTraceWalkPath)"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "recall_paths"
+    },
+    "RecallTraceWalkDepth": {
+      "fields": [
+        {
+          "name": "rows_allowed",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "rows_read",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "states_expanded",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "pruned",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "truncated",
+          "serde": {},
+          "shape": "int"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "recall_paths"
+    },
+    "RecallTraceWalkPath": {
+      "fields": [
+        {
+          "name": "complete",
+          "serde": {},
+          "shape": "bool"
+        },
+        {
+          "name": "reserved",
+          "serde": {},
+          "shape": "int"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "recall_paths"
+    },
+    "RecallTraceWalkRefusals": {
+      "fields": [
+        {
+          "name": "superseded",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "denied",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "modality",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "unbound",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "not_admitted",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "out_of_window",
+          "serde": {},
+          "shape": "int"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "recall_paths"
+    },
+    "RecallTraceWalkStop": {
+      "fields": [
+        {
+          "name": "reason",
+          "serde": {},
+          "shape": "PathStopWire"
+        },
+        {
+          "name": "depth",
+          "serde": {},
+          "shape": "int"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "recall_paths"
+    },
     "ReceiptRows": {
       "fields": [
         {
@@ -1350,6 +1510,26 @@
         }
       ]
     },
+    "PathStopWire": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "recall_paths",
+      "variants": [
+        {
+          "name": "Deadline"
+        },
+        {
+          "name": "Rows"
+        },
+        {
+          "name": "NoEdge"
+        },
+        {
+          "name": "KindMismatch"
+        }
+      ]
+    },
     "Polarity": {
       "serde": {
         "rename_all": "snake_case"
@@ -1749,6 +1929,11 @@
       "path": "crates/brain-protocol/src/ops/memory.rs",
       "revision": "7eaff3a71d9a801bb6375a29bf965ec77fbbe214",
       "sha256": "458e12e98a80df6646f3c42059f3d3df28ea5a0e0d90ab3bb19296a48a6ff604"
+    },
+    "recall_paths": {
+      "path": "crates/brain-protocol/src/ops/memory/recall_paths.rs",
+      "revision": "f0d9baeeee5aa269e42bbb02d3b155062080f578",
+      "sha256": "9fd100b4795ac66383e9e876e890b0f772404f8eee42b3431bb2cd501807d771"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",
