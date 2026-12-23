@@ -19,10 +19,10 @@ use brain_db_sdk::wire::types::{
     AssertionPredicateView, AssertionProperty, AssertionTimeAnchorView, AssertionTimeBound,
     AssertionTimeView, AssertionValueView, Attachment, AttributionAgent, AttributionBasis,
     AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
-    PromotedAssertion, PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit,
-    QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, RoleReferenceView,
-    SegmentSource, Source, SourceContext, SourceKindWire, Span, StructuralSlot, TimePoint,
-    TimePrecision, Zone,
+    PromotedAssertion, PromotedTime, QuantityBoundView, QuantityOfView, QuantityRefView,
+    QuantitySpans, QuantityUnit, QuantityValue, QuantityView, QuestionView, Recurrence,
+    ReferenceBasis, RoleReferenceView, SegmentSource, Source, SourceContext, SourceKindWire, Span,
+    StructuralSlot, TimePoint, TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -38,12 +38,13 @@ use brain_db_sdk::wire::types::{
     MemoryRelatedRequest, MemoryRelatedResponse, MemoryResult, MemoryRowCounts,
     MemorySimilarRequest, MemorySimilarResponse, MemorySourceWire, MemorySupersedeResponse,
     RankedItemKindWire, RecallCandidateKind, RecallDegradedWire, RecallRelevanceWire,
-    RecallResponseFrame as RecallResponseFrameWire, RecallTrace, RecallTraceAssembly,
-    RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason, RecallTraceDroppedId,
-    RecallTraceFilterChain, RecallTraceProjectorDropCause, RecallTraceReadStrategy,
-    RecallTraceResolutionOutcome, RecallTraceRetrieverStatus, ReextractOutcome, ReextractResponse,
-    ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire, ShapeDispositionWire,
-    StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
+    RecallResponseFrame as RecallResponseFrameWire, RecallTimeWindowWire, RecallTrace,
+    RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason,
+    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
+    RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
+    ReextractOutcome, ReextractResponse, ResolvedCell, RestoreOutcome, RestoreResponse,
+    RetrieverNameWire, ShapeDispositionWire, StageKind, TraceModality, WaitMode, WantWire,
+    WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
@@ -1281,6 +1282,35 @@ pub struct RecallBody {
     pub state: Option<String>,
     #[serde(default)]
     pub salience_floor: Option<f32>,
+    /// When the asked-about memories were said: memories said inside rank
+    /// higher, and none is removed.
+    #[serde(default)]
+    pub time_window: Option<RecallTimeWindowDto>,
+}
+
+/// A recall's said-at window: a range (`from_unix_nanos` inclusive and/or
+/// `until_unix_nanos` exclusive) or only `reference_unix_nanos`, the instant
+/// the question is asked at, against which the cue's own dates are read.
+/// Brain refuses a window naming neither form, both, or an empty range.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallTimeWindowDto {
+    #[serde(default)]
+    pub from_unix_nanos: Option<i64>,
+    #[serde(default)]
+    pub until_unix_nanos: Option<i64>,
+    #[serde(default)]
+    pub reference_unix_nanos: Option<i64>,
+}
+
+impl From<RecallTimeWindowDto> for RecallTimeWindowWire {
+    fn from(window: RecallTimeWindowDto) -> Self {
+        Self {
+            from_unix_nanos: window.from_unix_nanos,
+            until_unix_nanos: window.until_unix_nanos,
+            reference_unix_nanos: window.reference_unix_nanos,
+        }
+    }
 }
 
 impl RecallBody {
@@ -3504,7 +3534,7 @@ struct QuantityDto {
     unit: QuantityUnit,
     property: Box<str>,
     of: Option<QuantityOfDto>,
-    approximate: bool,
+    bound: QuantityBoundView,
     subset_of: Option<QuantityReferenceDto>,
     inferred: bool,
     derived: bool,
@@ -3518,7 +3548,7 @@ impl From<QuantityView> for QuantityDto {
             unit: quantity.unit,
             property: quantity.property,
             of: quantity.of.map(Into::into),
-            approximate: quantity.approximate,
+            bound: quantity.bound,
             subset_of: quantity.subset_of.map(Into::into),
             inferred: quantity.inferred,
             derived: quantity.derived,
@@ -4780,6 +4810,69 @@ mod memory_tests {
         AnswerShapeWire, DeclaredAgentView, EncodeResponse, ForgetResponse, MemoryKindWire,
         MemoryResult,
     };
+
+    /// A fact quoted from a source the creator shared reads back with the
+    /// `shared` basis, and a quantity names how its amount bounds the value.
+    #[test]
+    fn inspect_attribution_and_quantity_bound_render_as_snake_case() {
+        let attribution = AttributionDto::from(AttributionView {
+            agent: AttributionAgent::Creator,
+            basis: AttributionBasis::Shared,
+            span: None,
+        });
+        let json = serde_json::to_value(&attribution).expect("attribution JSON");
+        assert_eq!(json["basis"], "shared");
+        for (bound, text) in [
+            (QuantityBoundView::Exact, "exact"),
+            (QuantityBoundView::Approximate, "approximate"),
+            (QuantityBoundView::AtLeast, "at_least"),
+            (QuantityBoundView::AtMost, "at_most"),
+        ] {
+            let quantity = QuantityDto::from(QuantityView {
+                value: QuantityValue::Value("3".into()),
+                unit: QuantityUnit {
+                    text: "doses".into(),
+                    code: None,
+                },
+                property: "count".into(),
+                of: None,
+                bound,
+                subset_of: None,
+                inferred: false,
+                derived: false,
+                spans: QuantitySpans {
+                    value: None,
+                    unit: None,
+                    of: None,
+                },
+            });
+            let json = serde_json::to_value(&quantity).expect("quantity JSON");
+            assert_eq!(json["bound"], text);
+            assert!(json.get("approximate").is_none());
+        }
+    }
+
+    /// A said-at window takes a range or a reference, and no other key.
+    #[test]
+    fn recall_body_reads_a_said_at_window() {
+        let body: RecallBody = serde_json::from_str(
+            r#"{"query":"q","time_window":{"from_unix_nanos":-5,"until_unix_nanos":9}}"#,
+        )
+        .expect("window parses");
+        assert_eq!(
+            body.time_window.map(RecallTimeWindowWire::from),
+            Some(RecallTimeWindowWire::range(Some(-5), Some(9)))
+        );
+        assert!(
+            serde_json::from_str::<RecallBody>(r#"{"query":"q","time_window":{"at":1}}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<RecallBody>(
+                r#"{"query":"q","time_window":{"from_unix_nanos":"1"}}"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn list_row_counts_render_people() {

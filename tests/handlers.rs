@@ -50,20 +50,20 @@ use brain_db_sdk::wire::types::{
     MemorySimilarRequest, MemorySimilarResponse, MemorySourceWire, MemorySupersedeRequest,
     MemorySupersedeResponse, Modality, OpenRelationLabel, PingRequest, PlanResponseFrame,
     PlanStatus, PlanStep, Polarity, PongResponse, ReasonResponseFrame, ReasonStatus, RecallRequest,
-    RecallResponseFrame, Recurrence, ReextractOutcome, ReextractRequest, ReextractResponse,
-    RelationCreateRequest, RelationEvidence, RelationGetResponse, RelationIdentity,
-    RelationListFromResponseFrame, RelationListToResponseFrame, RelationRole, RelationSource,
-    RelationSupersedeRequest, RelationTraverseResponseFrame, RelationView, ResolutionOutcomeWire,
-    RestoreOutcome, RestoreRequest, RestoreResponse, RetrieverNameWire, SchemaGetResponse,
-    SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest, SchemaReplaceResponse,
-    SchemaScope, SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest,
-    SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures, SessionCreateResponse,
-    SessionDeleteResponse, SessionGetRequest, SessionListResponse, SessionView, SourceContext,
-    SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse, SpacePermissions, SpaceView,
-    StatementCreateRequest, StatementCreateResponse, StatementGetResponse, StatementKindWire,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire, StatementView, TimePoint,
-    TimePrecision, TransitionKind, TraversalPathWire, TraversalStepWire, UnlinkResponse,
-    WelcomePayload, Zone,
+    RecallResponseFrame, RecallTimeWindowWire, Recurrence, ReextractOutcome, ReextractRequest,
+    ReextractResponse, RelationCreateRequest, RelationEvidence, RelationGetResponse,
+    RelationIdentity, RelationListFromResponseFrame, RelationListToResponseFrame, RelationRole,
+    RelationSource, RelationSupersedeRequest, RelationTraverseResponseFrame, RelationView,
+    ResolutionOutcomeWire, RestoreOutcome, RestoreRequest, RestoreResponse, RetrieverNameWire,
+    SchemaGetResponse, SchemaRederivationState, SchemaRederivationStatus, SchemaReplaceRequest,
+    SchemaReplaceResponse, SchemaScope, SchemaUploadRequest, SchemaUploadResponse,
+    SchemaValidateRequest, SchemaValidateResponse, SchemaValidationErrorWire, ServerFeatures,
+    SessionCreateResponse, SessionDeleteResponse, SessionGetRequest, SessionListResponse,
+    SessionView, SourceContext, SpaceCreateResponse, SpaceDeleteResponse, SpaceListResponse,
+    SpacePermissions, SpaceView, StatementCreateRequest, StatementCreateResponse,
+    StatementGetResponse, StatementKindWire, StatementListResponseFrame, StatementObjectWire,
+    StatementValueWire, StatementView, TimePoint, TimePrecision, TransitionKind, TraversalPathWire,
+    TraversalStepWire, UnlinkResponse, WelcomePayload, Zone,
 };
 use brain_db_sdk::wire::types::{
     ClientRequestId, Count, ExtractionMode, LifecycleFailureCause, LifecycleStage,
@@ -1030,8 +1030,8 @@ fn cited_rack_quantity(
     target: Option<AssertionId>,
 ) -> brain_db_sdk::wire::types::AssertionFillerView {
     use brain_db_sdk::wire::types::{
-        AssertionFillerView, AssertionValueView, Citation, QuantityRefView, QuantitySpans,
-        QuantityUnit, QuantityValue, QuantityView, Span, StructuralSlot,
+        AssertionFillerView, AssertionValueView, Citation, QuantityBoundView, QuantityRefView,
+        QuantitySpans, QuantityUnit, QuantityValue, QuantityView, Span, StructuralSlot,
     };
 
     let amount_span = Span {
@@ -1052,7 +1052,7 @@ fn cited_rack_quantity(
             },
             property: "count".into(),
             of: None,
-            approximate: false,
+            bound: QuantityBoundView::AtLeast,
             subset_of: target.map(|assertion| QuantityRefView {
                 assertion,
                 ordinal: 0,
@@ -3550,6 +3550,44 @@ async fn recall_omitted_max_results_sends_the_builder_default() {
     );
 }
 
+/// A said-at window reaches Brain with exactly the bounds the body names, as
+/// signed nanoseconds; a body without one sends none.
+#[tokio::test]
+async fn recall_forwards_the_said_at_window_it_names() {
+    let (status, sent) = recall_sent(
+        r#"{"query":"what did we decide","time_window":{"from_unix_nanos":-1,"until_unix_nanos":1700000000000000000}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sent[0].time_window,
+        Some(RecallTimeWindowWire::range(
+            Some(-1),
+            Some(1_700_000_000_000_000_000)
+        ))
+    );
+    let (status, sent) = recall_sent(
+        r#"{"query":"what did we decide on 3/14","time_window":{"reference_unix_nanos":1700000000000000000}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sent[0].time_window,
+        Some(RecallTimeWindowWire::reference(1_700_000_000_000_000_000))
+    );
+    let (status, sent) = recall_sent(r#"{"query":"what did we decide"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent[0].time_window, None);
+}
+
+/// A window key the API does not define is refused before Brain is called.
+#[tokio::test]
+async fn recall_refuses_an_unknown_said_at_window_key() {
+    let (status, sent) = recall_sent(r#"{"query":"q","time_window":{"at_unix_nanos":1}}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(sent.is_empty(), "nothing reached Brain");
+}
+
 #[tokio::test]
 async fn memories_recall_forwards_filters_and_projects_question() {
     let (addr, script) = spawn_scripted_mock(Script::default()).await;
@@ -4466,7 +4504,7 @@ fn assert_inspected_assertions(
     });
     let quantity = json!({
         "value": {"value": "2"}, "unit": {"text": "racks", "code": null},
-        "property": "count", "of": null, "approximate": false,
+        "property": "count", "of": null, "bound": "at_least",
         "subset_of": {"assertion": target, "ordinal": 0}, "inferred": false, "derived": false,
         "spans": {"value": {"start": 35, "end": 36}, "unit": {"start": 37, "end": 42}, "of": null}
     });

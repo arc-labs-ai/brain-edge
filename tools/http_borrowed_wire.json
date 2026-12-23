@@ -752,6 +752,9 @@
         },
         {
           "name": "Inferred"
+        },
+        {
+          "name": "Shared"
         }
       ]
     },
@@ -1423,6 +1426,26 @@
         }
       ]
     },
+    "QuantityBoundView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Exact"
+        },
+        {
+          "name": "Approximate"
+        },
+        {
+          "name": "AtLeast"
+        },
+        {
+          "name": "AtMost"
+        }
+      ]
+    },
     "QuantityValue": {
       "serde": {
         "rename_all": "snake_case"
@@ -1714,8 +1737,8 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "7eaff3a71d9a801bb6375a29bf965ec77fbbe214",
-      "sha256": "64837e3d0e4073dea72b83d00f7b473dac628094acdecdfc870dfc239fd72757"
+      "revision": "f12db568bdc952eaf84453641a3633c0a59170a8",
+      "sha256": "4e5c3f31312825e7e748376d0c4c71e294ee11a7eb26e48bbe03273b91414089"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",

@@ -88,7 +88,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -169,6 +169,16 @@ default and is clamped to 1,000. `include_text` and `include_graph` default to
   or `passages`. A shaped claim lookup can supply `resolved_cell` with a UUID
   `subject` and a string `predicate`. Pass the returned lowercase hexadecimal
   `claims_next_cursor` as `claims_cursor` to fetch the next claims page.
+- `time_window` says when the asked-about memories were said, in one of two
+  forms: a range, `from_unix_nanos` (inclusive) and/or `until_unix_nanos`
+  (exclusive), or only `reference_unix_nanos`, the instant the question is asked
+  at, against which the dates the cue writes are read (a date without a year is
+  its latest occurrence on or before the reference). Each is signed Unix
+  nanoseconds. Memories said inside the window rank higher; none is removed.
+  Without a window, dates the cue writes with a year still form one. A window
+  naming neither form or both, or a range whose `from_unix_nanos` is not before
+  `until_unix_nanos`, is refused 400 `request.invalid`; any other key is refused
+  422.
 
 `memories` carries hits in Brain's returned ranking order. `evidence_complete`
 is false when the answer rests on more evidence than the response includes.
@@ -399,7 +409,13 @@ subject), `label` `speaker`, `addressee`, `reader`, `speaker_group`,
 `audience_group`, `organization`, `source`), `{ basis: "composer" }`,
 `{ basis: "identity", rule: "short_form" }` or `{ basis: "unresolved" }`. An
 assertion's `modality` is `asked` when the source asks whether it holds and
-states nothing about it. An assertion's `predicate`
+states nothing about it. A fact's text is the memory's derivation text: the
+stored text, then each nonblank attachment description after a blank line, so a
+span may point past the stored text into a description. An `attribution` item's
+`basis` is `stated`, `observed`, `reported`, `recorded`, `inferred` or `shared`;
+a fact quoted from an attachment description is held by the creator with basis
+`shared`. A quantity's `bound` is `exact`, `approximate`, `at_least` or
+`at_most`: how its stated amount bounds the value. An assertion's `predicate`
 carries `symmetric`, true when the relation holds the same with its
 participants swapped (`friend`, `married to`). Inspect `statements` items and
 statement reads carry `polarity`: `negative` is a value the subject does not

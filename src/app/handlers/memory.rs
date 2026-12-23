@@ -230,6 +230,7 @@ pub async fn recall(
         .transpose()
         .map_err(ApiError::bad_request)?;
     req.claims_cursor = claims_cursor;
+    req.time_window = body.time_window.map(Into::into);
     ident.scope(&mut req);
     let options = call_options(&headers, &ident, client.connection())?;
     let out = client.recall_frames(&req, &options).await;
