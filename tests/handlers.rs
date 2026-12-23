@@ -39,9 +39,9 @@ use brain_db_sdk::wire::types::{
     GetCapabilitiesResponse, GraphEdge, GraphEdgeKindWire, GraphFetchResponseFrame, GraphNode,
     GraphNodeKindWire, HelloPayload, InferenceKind, InferenceStep, Known, LinkResponse,
     MatchedQuestion, MatchedQuestionSourceWire, MemoryEdgeWire, MemoryGetRequest,
-    MemoryGetResponse, MemoryHistoryEntry, MemoryHistoryKind, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire,
-    MemoryLifecycleReason, MemoryLifecycleWire, MemoryListDirWire, MemoryListItem,
+    MemoryGetResponse, MemoryHistoryActorKind, MemoryHistoryEntry, MemoryHistoryKind,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryInspectRequest, MemoryInspectResponse,
+    MemoryKindWire, MemoryLifecycleReason, MemoryLifecycleWire, MemoryListDirWire, MemoryListItem,
     MemoryListPipelineWire, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
     MemoryListStateWire, MemoryListTotalWire, MemoryPipelineCauseWire, MemoryPipelineDetailWire,
     MemoryPipelineStageRecordWire, MemoryPipelineStageStateWire, MemoryPipelineStageWire,
@@ -1465,6 +1465,9 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
     let sid = f.stream_id;
     let op = f.opcode;
 
+    if answer_feedback_or_speakers(sock, f).await || answer_type_lists(sock, f).await {
+        return;
+    }
     if op == Opcode::LlmCredentialPutReq.as_u16() {
         answer_credential_put(sock, f, sid).await;
     } else if op == Opcode::Ping.as_u16() {
@@ -1895,6 +1898,7 @@ async fn dispatch_memory_history(sock: &mut TcpStream, frame: &Frame) {
                     object_id: Some([0x12; 16]),
                     by_memory: Some(131_072),
                     actor: Some([0x34; 16]),
+                    actor_kind: Some(MemoryHistoryActorKind::Subject),
                 },
                 MemoryHistoryEntry {
                     at: cutoff + 2,
@@ -1902,6 +1906,7 @@ async fn dispatch_memory_history(sock: &mut TcpStream, frame: &Frame) {
                     object_id: None,
                     by_memory: None,
                     actor: None,
+                    actor_kind: Some(MemoryHistoryActorKind::Extraction),
                 },
             ],
             vec![0x0a, 0xff],
@@ -1915,6 +1920,7 @@ async fn dispatch_memory_history(sock: &mut TcpStream, frame: &Frame) {
                 object_id: None,
                 by_memory: Some(196_608),
                 actor: None,
+                actor_kind: None,
             }],
             Vec::new(),
         )
@@ -1968,12 +1974,14 @@ async fn dispatch_memory_detail(sock: &mut TcpStream, f: &Frame, source: Option<
                             state: MemoryPipelineStageStateWire::Failed { cause: failed },
                             attempt: 2,
                             at: Some(12),
+                            queued_at: Some(10),
                         },
                         MemoryPipelineStageRecordWire {
                             stage: MemoryPipelineStageWire::EntityResolution,
                             state: MemoryPipelineStageStateWire::Skipped,
                             attempt: 0,
                             at: None,
+                            queued_at: None,
                         },
                     ],
                 },
@@ -2085,6 +2093,7 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
     send_frame(sock, Opcode::MemoryInspectResp, f.stream_id, &response).await;
 }
 
+#[allow(clippy::too_many_lines)]
 fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
     use brain_db_sdk::wire::types::{
         ExchangeMember, InspectEntityWire, InspectIndexNameWire, InspectIndexWire,
@@ -2168,6 +2177,7 @@ fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
             index: InspectIndexNameWire::Graph,
             state: MemoryPipelineWire::Processing { stage: None },
             at: None,
+            holds: None,
         })),
         exchange: Some(section(ExchangeMember {
             attachments: Vec::new(),
@@ -2561,9 +2571,11 @@ fn space_create_response(created: bool) -> SpaceCreateResponse {
 /// The name a key bound by name gives its space in the mock namespace.
 const NAMED_KEY_SPACE: &str = "01a26961-64f5-7c00-bb01-0def32cfc36b";
 
-/// The SPACE_LIST answer for the `acme` namespace: one space named by the
-/// control-plane id a key bound by name carries, and one by a slug.
-fn space_list_response() -> SpaceListResponse {
+/// The SPACE_LIST page for the `acme` namespace, whose two spaces are one
+/// named by the control-plane id a key bound by name carries, and one by a
+/// slug. A non-empty `spaces` keeps only the named ones, as Brain does.
+/// Paged as [`page_of`] pages.
+fn space_list_response(request: &SpaceListRequest) -> SpaceListResponse {
     let view = |space: &str| SpaceView {
         space: space.into(),
         created_at_unix_nanos: 1_700_000_000,
@@ -2571,8 +2583,15 @@ fn space_list_response() -> SpaceListResponse {
         memory_count: 3,
         session_count: 1,
     };
+    let listed: Vec<SpaceView> = ["acme:prod", NAMED_KEY_SPACE]
+        .into_iter()
+        .filter(|space| request.spaces.is_empty() || request.spaces.iter().any(|s| s == space))
+        .map(view)
+        .collect();
+    let (spaces, next_cursor) = page_of(&listed, request.limit, &request.cursor);
     SpaceListResponse {
-        spaces: vec![view("acme:prod"), view(NAMED_KEY_SPACE)],
+        spaces,
+        next_cursor,
         cross_shard_complete: true,
     }
 }
@@ -2604,7 +2623,7 @@ async fn answer_space_read(sock: &mut TcpStream, f: &Frame) {
             sock,
             Opcode::SpaceListResp,
             f.stream_id,
-            &space_list_response(),
+            &space_list_response(&from_cbor_bytes(request_body(f)).expect("decode space list")),
         )
         .await;
     }
@@ -2698,19 +2717,25 @@ async fn dispatch_space_ops(sock: &mut TcpStream, f: &Frame) {
     } else if f.opcode == Opcode::SessionGetReq.as_u16() {
         answer_session_get(sock, f).await;
     } else if f.opcode == Opcode::SessionListReq.as_u16() {
+        let request: SessionListRequest =
+            from_cbor_bytes(request_body(f)).expect("decode session list");
+        let view = |session_id| SessionView {
+            session_id,
+            created_at_unix_nanos: 1,
+            last_active_unix_nanos: 2,
+            title: None,
+            memory_count: 0,
+        };
+        let (sessions, next_cursor) =
+            page_of(&[view(9), view(8), view(7)], request.limit, &request.cursor);
         send_frame(
             sock,
             Opcode::SessionListResp,
             f.stream_id,
             &SessionListResponse {
                 space_id: SESSION_BRAIN_SPACE,
-                sessions: vec![SessionView {
-                    session_id: 9,
-                    created_at_unix_nanos: 1,
-                    last_active_unix_nanos: 2,
-                    title: None,
-                    memory_count: 0,
-                }],
+                sessions,
+                next_cursor,
             },
         )
         .await;
@@ -3358,12 +3383,13 @@ async fn session_responses(state: EdgeState) -> Vec<(StatusCode, serde_json::Val
         Some(r#"{"session_id":"9"}"#),
     )
     .await;
-    let list = send(state.clone(), "GET", "/v1/sessions", None).await;
+    let (list_status, list) = send(state.clone(), "GET", "/v1/sessions", None).await;
     let erase = send(state, "DELETE", "/v1/sessions/9", None).await;
     assert_eq!(provision.1["session_id"], "9", "{}", provision.1);
-    assert_eq!(list.1["sessions"][0]["session_id"], "9", "{}", list.1);
+    assert_eq!(list["data"][0]["session_id"], "9", "{list}");
     assert_eq!(erase.1["session_id"], "9", "{}", erase.1);
-    vec![provision, list, erase]
+    // A page names its space in `meta`.
+    vec![provision, (list_status, list["meta"].clone()), erase]
 }
 
 #[tokio::test]
@@ -3390,6 +3416,30 @@ async fn memories_session_projects_bare_resource() {
     let actor = request.act_as.expect("delegated session read");
     assert_eq!(actor.namespace, "acme");
     assert_eq!(actor.space, "support-bot");
+}
+
+#[tokio::test]
+async fn list_pages_outside_brains_ceiling_are_refused_before_dispatch() {
+    let (addr, script) = spawn_scripted_mock(Script::default()).await;
+    let state = mock_state_for(addr);
+    for (route, ceiling) in [
+        ("/v1/sessions", "1..=1000"),
+        ("/v1/spaces", "1..=1000"),
+        ("/v1/schemas", "1..=1000"),
+    ] {
+        for limit in ["0", "1001", "4294967295"] {
+            let path = format!("{route}?limit={limit}");
+            let (status, headers, body) =
+                send_with_headers(state.clone(), "GET", &path, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert!(
+                body["detail"].as_str().unwrap().contains(ceiling),
+                "{path}: {body}"
+            );
+        }
+    }
+    assert_eq!(script.opcodes(), Vec::<u16>::new());
 }
 
 #[tokio::test]
@@ -3699,7 +3749,11 @@ async fn memories_recall_forwards_filters_and_projects_question() {
     assert_eq!(first["memory_id"], "170");
     assert_eq!(first["session_id"], WIDE_SESSION_DECIMAL);
     assert_eq!(first.get("session_ordinal"), Some(&serde_json::Value::Null));
-    assert_eq!(second["session_id"], "0");
+    assert_eq!(
+        second["session_id"],
+        serde_json::Value::Null,
+        "a sessionless hit has no session"
+    );
     assert_eq!(first["score"], 4.25);
     assert_eq!(second["score"], second["fused_score"]);
     assert_eq!(first["creator"], "Ada");
@@ -4081,9 +4135,10 @@ async fn memories_history_projects_order_cursor_and_truncation() {
                     "change": "fact_retracted",
                     "object_id": "12121212-1212-1212-1212-121212121212",
                     "by_memory": "131072",
-                    "actor": "34343434-3434-3434-3434-343434343434"
+                    "actor": "34343434-3434-3434-3434-343434343434",
+                    "actor_kind": "subject"
                 },
-                {"at": cutoff + 2, "change": "linked"}
+                {"at": cutoff + 2, "change": "linked", "actor_kind": "extraction"}
             ],
             "meta": {
                 "next_cursor": "0aff",
@@ -5135,7 +5190,7 @@ async fn memories_detail_projects_restore_window_and_pipeline() {
             "settled": false,
             "halted": true,
             "stages": [
-                {"stage":"extraction","state":"failed","cause":"permanent_provider_failure","attempt":2,"at":12},
+                {"stage":"extraction","state":"failed","cause":"permanent_provider_failure","attempt":2,"at":12,"queued_at":10},
                 {"stage":"entity_resolution","state":"skipped","attempt":0,"at":null},
             ],
         }),
@@ -9953,4 +10008,777 @@ async fn settlement_subscribe_http_live() {
     })
     .await
     .expect("live subscription deadline");
+}
+
+// --- memory feedback and speakers -------------------------------------------
+
+use brain_db_sdk::wire::types::{
+    FeedbackVerdictWire, MemoryFeedbackRequest, MemoryFeedbackResponse, MemorySpeakersRequest,
+    MemorySpeakersResponse,
+};
+
+/// Memory ids at or above this are absent from the mock's space.
+const UNKNOWN_FLOOR: u128 = 1 << 100;
+/// The mock space's speaker registry, in registry order.
+const SPEAKERS: [&str; 3] = ["Ada", "Grace", "Linus"];
+const FEEDBACK_PATH: &str = "/v1/memories/feedback";
+const CLAIM: &str = "019faf38-50f1-7202-a06f-fc1813453d61";
+
+/// Answer MEMORY_FEEDBACK and MEMORY_SPEAKERS; `false` for any other op.
+///
+/// Feedback records every item below [`UNKNOWN_FLOOR`] and names the claim
+/// of each recorded `Wrong` item. Speakers pages through [`SPEAKERS`] with
+/// a one-byte index cursor.
+async fn answer_feedback_or_speakers(sock: &mut TcpStream, f: &Frame) -> bool {
+    if f.opcode == Opcode::MemoryFeedbackReq.as_u16() {
+        let request: MemoryFeedbackRequest =
+            from_cbor_bytes(request_body(f)).expect("decode feedback");
+        let (known, unknown): (Vec<_>, Vec<_>) = request
+            .items()
+            .iter()
+            .partition(|item| item.memory_id < UNKNOWN_FLOOR);
+        let wrong_claims = known
+            .iter()
+            .filter(|item| item.verdict == FeedbackVerdictWire::Wrong)
+            .filter_map(|item| item.statement_id)
+            .collect();
+        let response = MemoryFeedbackResponse::new(
+            u32::try_from(known.len()).expect("bounded"),
+            unknown.iter().map(|item| item.memory_id).collect(),
+            wrong_claims,
+            1_700_000_000_000,
+        )
+        .expect("bounded reply");
+        send_frame(sock, Opcode::MemoryFeedbackResp, f.stream_id, &response).await;
+        true
+    } else if f.opcode == Opcode::MemorySpeakersReq.as_u16() {
+        let request: MemorySpeakersRequest =
+            from_cbor_bytes(request_body(f)).expect("decode speakers");
+        let start = request.cursor.first().map_or(0, |at| usize::from(*at));
+        let end = (start + request.limit as usize).min(SPEAKERS.len());
+        let response = MemorySpeakersResponse {
+            speakers: SPEAKERS[start..end]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            next_cursor: if end < SPEAKERS.len() {
+                vec![u8::try_from(end).expect("small registry")]
+            } else {
+                Vec::new()
+            },
+        };
+        send_frame(sock, Opcode::MemorySpeakersResp, f.stream_id, &response).await;
+        true
+    } else {
+        false
+    }
+}
+
+mod feedback_speakers {
+    use super::*;
+
+    async fn http(
+        state: EdgeState,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = brain_edge::app::router(state)
+            .oneshot(
+                request
+                    .body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned())))
+                    .expect("build request"),
+            )
+            .await
+            .expect("router response");
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .expect("read body");
+        (
+            parts.status,
+            parts.headers,
+            serde_json::from_slice(&bytes).expect("JSON body"),
+        )
+    }
+
+    fn delegated_state(addr: std::net::SocketAddr) -> EdgeState {
+        EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver))
+    }
+
+    #[tokio::test]
+    async fn feedback_records_verdicts_under_the_delegated_identity() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let unknown = UNKNOWN_FLOOR.to_string();
+        let input = json!({"items": [
+            {"memory_id": "65536", "verdict": "used"},
+            {"memory_id": "131072", "verdict": "not_used"},
+            {"memory_id": "196608", "verdict": "wrong", "statement_id": CLAIM},
+            {"memory_id": unknown, "verdict": "used"},
+        ]})
+        .to_string();
+        let (status, headers, body) = http(
+            delegated_state(addr),
+            "POST",
+            FEEDBACK_PATH,
+            Some(&input),
+            &[
+                ("x-brain-subject", "end-user-42"),
+                ("idempotency-key", "feedback-key"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(
+            body,
+            json!({
+                "recorded": 3,
+                "unknown": [unknown],
+                "wrong_claims": [CLAIM],
+                "recorded_at_unix_nanos": 1_700_000_000_000_u64,
+            })
+        );
+
+        assert_eq!(handle.opcodes(), [Opcode::MemoryFeedbackReq.as_u16()]);
+        let request: MemoryFeedbackRequest = sent(&handle, Opcode::MemoryFeedbackReq);
+        assert_eq!(request.recall_request_id(), None);
+        let items: Vec<_> = request
+            .items()
+            .iter()
+            .map(|item| (item.memory_id, item.verdict, item.statement_id.is_some()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (65_536, FeedbackVerdictWire::Used, false),
+                (131_072, FeedbackVerdictWire::NotUsed, false),
+                (196_608, FeedbackVerdictWire::Wrong, true),
+                (UNKNOWN_FLOOR, FeedbackVerdictWire::Used, false),
+            ]
+        );
+        let actor = request.act_as().expect("delegated identity");
+        assert_eq!(actor.namespace, "acme");
+        assert_eq!(actor.space, "support-bot");
+        assert_eq!(actor.subject, "end-user-42");
+        let options = captured_options(&handle, Opcode::MemoryFeedbackReq);
+        assert_eq!(
+            options[0].idempotency_key,
+            Some(brain_db_sdk::idempotency::native_key(
+                "acme",
+                "support-bot",
+                "feedback-key",
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn feedback_refuses_malformed_verdicts_before_dispatch() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let item = |id: usize| json!({"memory_id": id.to_string(), "verdict": "used"});
+        let over: Vec<_> = (1..=65).map(item).collect();
+        let subject = [("x-brain-subject", "end-user-42")];
+        for (input, status, code, detail) in [
+            (
+                json!({"items": []}),
+                400,
+                "request.invalid",
+                "items: must hold 1..=64 verdicts",
+            ),
+            (
+                json!({"items": over}),
+                400,
+                "request.invalid",
+                "items: must hold 1..=64 verdicts",
+            ),
+            (
+                json!({"items": [item(7), item(8), item(7)]}),
+                400,
+                "request.invalid",
+                "items: names memory 7 more than once",
+            ),
+            (
+                json!({"items": [item(7), {"memory_id": "7x", "verdict": "used"}]}),
+                400,
+                "request.invalid",
+                "items[1].memory_id: must be a decimal memory id",
+            ),
+            (
+                json!({"items": [{"memory_id": "7", "verdict": "wrong", "statement_id": "nope"}]}),
+                400,
+                "request.invalid",
+                "items[0].statement_id: must be a UUID",
+            ),
+            (
+                json!({"items": [{"memory_id": "7", "verdict": "maybe"}]}),
+                422,
+                "validation.failed",
+                "unknown variant `maybe`",
+            ),
+            (
+                json!({"items": [item(7)], "recall_request_id": CLAIM}),
+                422,
+                "validation.failed",
+                "unknown field `recall_request_id`",
+            ),
+            (json!({}), 422, "validation.failed", "missing field `items`"),
+        ] {
+            let (got, headers, problem) = http(
+                delegated_state(addr),
+                "POST",
+                FEEDBACK_PATH,
+                Some(&input.to_string()),
+                &subject,
+            )
+            .await;
+            assert_eq!(got.as_u16(), status, "{input}: {problem}");
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(problem["code"], code, "{input}");
+            assert_eq!(problem["instance"], FEEDBACK_PATH);
+            let text = problem["detail"].as_str().expect("detail");
+            assert!(text.contains(detail), "{input}: {text}");
+        }
+
+        let (status, _, problem) = http(
+            delegated_state(addr),
+            "POST",
+            FEEDBACK_PATH,
+            Some(&json!({"items": [item(7)]}).to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], "scope.subject_required");
+        assert_eq!(handle.opcodes(), Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn feedback_refused_by_brain_names_its_operation() {
+        let refusal = ErrorResponse {
+            code: ErrorCodeWire::PermissionDenied,
+            category: ErrorCategoryWire::Authorization,
+            message: "ENCODE is required".into(),
+            details: None,
+            retry_after_ms: None,
+        };
+        let (addr, handle) = spawn_scripted_mock(Script::refusing(&refusal)).await;
+        let (status, _, problem) = http(
+            delegated_state(addr),
+            "POST",
+            FEEDBACK_PATH,
+            Some(r#"{"items":[{"memory_id":"7","verdict":"used"}]}"#),
+            &[("x-brain-subject", "end-user-42")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "auth.forbidden");
+        assert_eq!(problem["receipt"]["op"], "memory_feedback");
+        assert_eq!(handle.opcodes(), [Opcode::MemoryFeedbackReq.as_u16()]);
+    }
+
+    #[tokio::test]
+    async fn speakers_page_through_the_space_registry() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let (status, headers, first) = http(
+            state.clone(),
+            "GET",
+            "/v1/memories/speakers?limit=2",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert!(headers.contains_key("x-request-id"));
+        assert_eq!(
+            first,
+            json!({"data": [{"name": "Ada"}, {"name": "Grace"}], "meta": {"next_cursor": "02"}})
+        );
+        let (status, _, last) = http(
+            state.clone(),
+            "GET",
+            "/v1/memories/speakers?limit=2&cursor=02",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{last}");
+        assert_eq!(last, json!({"data": [{"name": "Linus"}], "meta": {}}));
+        let (status, _, all) = http(state, "GET", "/v1/memories/speakers", None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        assert_eq!(all["data"].as_array().map(Vec::len), Some(3));
+        assert_eq!(all["meta"], json!({}));
+
+        let requests: Vec<MemorySpeakersRequest> = handle
+            .frames()
+            .iter()
+            .filter(|frame| frame.opcode == Opcode::MemorySpeakersReq.as_u16())
+            .map(|frame| from_cbor_bytes(request_body(frame)).expect("decode speakers"))
+            .collect();
+        let pages: Vec<_> = requests
+            .iter()
+            .map(|request| (request.limit, request.cursor.clone()))
+            .collect();
+        assert_eq!(pages, [(2, vec![]), (2, vec![2]), (50, vec![])]);
+        for request in &requests {
+            let actor = request.act_as.as_ref().expect("delegated identity");
+            assert_eq!(actor.namespace, "acme");
+            assert_eq!(actor.space, "support-bot");
+        }
+    }
+
+    #[tokio::test]
+    async fn speakers_refuse_bad_paging_before_dispatch() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        for (query, status, code, detail) in [
+            (
+                "limit=0",
+                400,
+                "request.invalid",
+                "limit: must be in 1..=100",
+            ),
+            (
+                "limit=101",
+                400,
+                "request.invalid",
+                "limit: must be in 1..=100",
+            ),
+            (
+                "limit=ten",
+                400,
+                "request.invalid",
+                "limit: must be an unsigned integer",
+            ),
+            (
+                "cursor=zz",
+                400,
+                "request.invalid",
+                "cursor: must be a hex continuation token",
+            ),
+            (
+                "cursor=abc",
+                400,
+                "request.invalid",
+                "cursor: must be a hex continuation token",
+            ),
+            (
+                "speaker=Ada",
+                422,
+                "validation.failed",
+                "unknown field `speaker`",
+            ),
+        ] {
+            let uri = format!("/v1/memories/speakers?{query}");
+            let (got, headers, problem) = http(delegated_state(addr), "GET", &uri, None, &[]).await;
+            assert_eq!(got.as_u16(), status, "{query}: {problem}");
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(problem["code"], code, "{query}");
+            assert_eq!(problem["instance"], "/v1/memories/speakers");
+            let text = problem["detail"].as_str().expect("detail");
+            assert!(text.contains(detail), "{query}: {text}");
+        }
+        assert_eq!(handle.opcodes(), Vec::<u16>::new());
+    }
+}
+
+// --- cursor pages of sessions, spaces, entity types and extractors ----------
+
+use brain_db_sdk::wire::types::{
+    EntityTypeListItem, EntityTypeListRequest, EntityTypeListResponseFrame, ExtractorListItem,
+    ExtractorListRequest, ExtractorListResponseFrame, SessionListRequest, SpaceListRequest,
+};
+
+/// One page of `rows` from a one-byte index cursor, as the mock answers every
+/// cursor list: the next cursor is the index after the page, empty at the end.
+fn page_of<T: Clone>(rows: &[T], limit: u32, cursor: &[u8]) -> (Vec<T>, Vec<u8>) {
+    let start = cursor
+        .first()
+        .map_or(0, |at| usize::from(*at))
+        .min(rows.len());
+    let end = (start + limit as usize).min(rows.len());
+    let next = if end < rows.len() {
+        vec![u8::try_from(end).expect("small fixture")]
+    } else {
+        Vec::new()
+    };
+    (rows[start..end].to_vec(), next)
+}
+
+/// The mock scope's entity types, ascending by qualified name.
+const ENTITY_TYPES: [&str; 3] = ["acme:Device", "brain:Organization", "brain:Person"];
+/// The mock scope's extractors, ascending by `<namespace>:<name>`.
+const EXTRACTORS: [&str; 3] = ["llm", "pattern", "zone"];
+
+/// Answer ENTITY_TYPE_LIST and EXTRACTOR_LIST with [`page_of`] pages of
+/// [`ENTITY_TYPES`] and [`EXTRACTORS`]; `false` for any other op.
+async fn answer_type_lists(sock: &mut TcpStream, f: &Frame) -> bool {
+    if f.opcode == Opcode::EntityTypeListReq.as_u16() {
+        let request: EntityTypeListRequest =
+            from_cbor_bytes(request_body(f)).expect("decode entity type list");
+        let rows: Vec<_> = (1u32..)
+            .zip(ENTITY_TYPES)
+            .map(|(entity_type_id, qname)| EntityTypeListItem {
+                entity_type_id,
+                type_qname: qname.into(),
+                declared: qname.starts_with("acme:"),
+                created_at_unix_nanos: 5,
+            })
+            .collect();
+        let (items, next_cursor) = page_of(&rows, request.limit, &request.cursor);
+        let page = EntityTypeListResponseFrame { items, next_cursor };
+        send_frame(sock, Opcode::EntityTypeListResp, f.stream_id, &page).await;
+        true
+    } else if f.opcode == Opcode::ExtractorListReq.as_u16() {
+        let request: ExtractorListRequest =
+            from_cbor_bytes(request_body(f)).expect("decode extractor list");
+        let rows: Vec<_> = (1u32..)
+            .zip(EXTRACTORS)
+            .map(|(extractor_id, name)| ExtractorListItem {
+                extractor_id,
+                namespace: "acme".into(),
+                name: name.into(),
+                kind: if name == "llm" { 2 } else { 0 },
+                schema_version: 1,
+                created_at_unix_nanos: 6,
+            })
+            .collect();
+        let (items, next_cursor) = page_of(&rows, request.limit, &request.cursor);
+        let page = ExtractorListResponseFrame { items, next_cursor };
+        send_frame(sock, Opcode::ExtractorListResp, f.stream_id, &page).await;
+        true
+    } else {
+        false
+    }
+}
+
+mod list_cursors {
+    use super::*;
+
+    fn delegated_state(addr: std::net::SocketAddr) -> EdgeState {
+        EdgeState::with_resolver(config(addr), Arc::new(DelegatingResolver))
+    }
+
+    /// GET `path` and return the status and body, asserting a JSON body.
+    async fn get(state: &EdgeState, path: &str) -> (StatusCode, serde_json::Value) {
+        let (status, headers, body) = send_with_headers(state.clone(), "GET", path, None).await;
+        if status.is_success() {
+            assert!(headers.contains_key("brain-server-request-id"), "{path}");
+        }
+        (status, body)
+    }
+
+    /// The `(limit, cursor)` and delegated identity of every request `opcode`
+    /// carried, in order.
+    fn pages<T: serde::de::DeserializeOwned>(
+        handle: &Script,
+        opcode: Opcode,
+        page: impl Fn(T) -> (u32, Vec<u8>, Option<ActAs>),
+    ) -> Vec<(u32, Vec<u8>)> {
+        handle
+            .frames()
+            .iter()
+            .filter(|frame| frame.opcode == opcode.as_u16())
+            .map(|frame| page(from_cbor_bytes(request_body(frame)).expect("decode list")))
+            .map(|(limit, cursor, act_as)| {
+                let actor = act_as.expect("delegated identity");
+                assert_eq!(
+                    (actor.namespace.as_str(), actor.space.as_str()),
+                    ("acme", "support-bot")
+                );
+                (limit, cursor)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sessions_page_with_the_cursor_the_previous_page_returned() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let (status, first) = get(&state, "/v1/sessions?limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let ids = |page: &serde_json::Value| {
+            page["data"]
+                .as_array()
+                .expect("data")
+                .iter()
+                .map(|row| row["session_id"].as_str().expect("id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ["9", "8"]);
+        assert_eq!(
+            first["meta"],
+            json!({"space_id": "support-bot", "next_cursor": "02"})
+        );
+        assert!(first.get("receipt").is_none(), "{first}");
+        let (status, last) = get(&state, "/v1/sessions?limit=2&cursor=02").await;
+        assert_eq!(status, StatusCode::OK, "{last}");
+        assert_eq!(ids(&last), ["7"]);
+        assert_eq!(last["meta"], json!({"space_id": "support-bot"}));
+        let requests = pages(&handle, Opcode::SessionListReq, |r: SessionListRequest| {
+            (r.limit, r.cursor, r.act_as)
+        });
+        assert_eq!(requests, [(2, vec![]), (2, vec![2])]);
+    }
+
+    #[tokio::test]
+    async fn spaces_page_with_the_cursor_the_previous_page_returned() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let (status, first) = get(&state, "/v1/spaces?limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["data"][0]["space_id"], "acme:prod", "{first}");
+        assert_eq!(first["data"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            first["meta"],
+            json!({"next_cursor": "01", "cross_shard_complete": true})
+        );
+        let (status, last) = get(&state, "/v1/spaces?limit=1&cursor=01").await;
+        assert_eq!(status, StatusCode::OK, "{last}");
+        assert_eq!(last["data"][0]["space_id"], NAMED_KEY_SPACE, "{last}");
+        assert_eq!(last["meta"], json!({"cross_shard_complete": true}));
+        let (status, all) = get(&state, "/v1/spaces").await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        assert_eq!(all["data"].as_array().map(Vec::len), Some(2));
+        let requests: Vec<_> = handle
+            .frames
+            .lock()
+            .expect("frame log")
+            .iter()
+            .filter(|frame| frame.opcode == Opcode::SpaceListReq.as_u16())
+            .map(|frame| {
+                let r: SpaceListRequest =
+                    from_cbor_bytes(request_body(frame)).expect("decode space list");
+                (r.limit, r.cursor)
+            })
+            .collect();
+        assert_eq!(requests, [(1, vec![]), (1, vec![1]), (50, vec![])]);
+    }
+
+    #[tokio::test]
+    async fn spaces_by_ids_list_only_the_named_spaces_of_the_namespace() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let path = format!("/v1/spaces?ids={NAMED_KEY_SPACE},elsewhere&limit=5");
+        let (status, page) = get(&state, &path).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let listed: Vec<_> = page["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .map(|row| row["space_id"].as_str().expect("space_id").to_owned())
+            .collect();
+        assert_eq!(listed, [NAMED_KEY_SPACE]);
+        assert_eq!(page["meta"], json!({"cross_shard_complete": true}));
+
+        let (status, first) = get(&state, "/v1/spaces?ids=acme:prod,elsewhere&limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["data"][0]["space_id"], "acme:prod", "{first}");
+        let (status, next) = get(
+            &state,
+            "/v1/spaces?ids=acme:prod,elsewhere&limit=1&cursor=01",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next["data"], json!([]), "{next}");
+
+        let requests: Vec<_> = handle
+            .frames
+            .lock()
+            .expect("frame log")
+            .iter()
+            .filter(|frame| frame.opcode == Opcode::SpaceListReq.as_u16())
+            .map(|frame| {
+                let r: SpaceListRequest =
+                    from_cbor_bytes(request_body(frame)).expect("decode space list");
+                let actor = r.act_as.expect("delegated identity");
+                assert_eq!(
+                    (actor.namespace.as_str(), actor.space.as_str()),
+                    ("acme", "support-bot")
+                );
+                (r.limit, r.cursor, r.spaces)
+            })
+            .collect();
+        let named = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            [
+                (5, vec![], named(&[NAMED_KEY_SPACE, "elsewhere"])),
+                (1, vec![], named(&["acme:prod", "elsewhere"])),
+                (1, vec![1], named(&["acme:prod", "elsewhere"])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spaces_by_ids_refuse_a_bad_filter_before_dispatch() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let too_many: Vec<String> = (0..=200).map(|i| format!("s{i}")).collect();
+        let too_many = format!("ids={}", too_many.join(","));
+        for (query, detail) in [
+            (
+                "ids=",
+                "ids: must contain comma-separated non-blank space ids",
+            ),
+            (
+                "ids=a,,b",
+                "ids: must contain comma-separated non-blank space ids",
+            ),
+            (
+                "ids=a,%20",
+                "ids: must contain comma-separated non-blank space ids",
+            ),
+            ("ids=a,b,a", "ids: must not name a space twice"),
+            (too_many.as_str(), "ids: must name at most 200 spaces"),
+        ] {
+            let path = format!("/v1/spaces?{query}");
+            let (got, headers, problem) =
+                send_with_headers(state.clone(), "GET", &path, None).await;
+            assert_eq!(got, StatusCode::BAD_REQUEST, "{query}: {problem}");
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(problem["code"], "request.invalid", "{query}");
+            assert_eq!(problem["instance"], "/v1/spaces", "{query}");
+            assert_eq!(problem["detail"], detail, "{query}");
+        }
+        assert_eq!(handle.opcodes(), Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn entity_types_page_with_the_cursor_the_previous_page_returned() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let (status, first) = get(&state, "/v1/entity-types?limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(
+            first,
+            json!({
+                "data": [
+                    {"entity_type_id": 1, "type_qname": "acme:Device", "declared": true,
+                     "created_at_unix_nanos": 5},
+                    {"entity_type_id": 2, "type_qname": "brain:Organization", "declared": false,
+                     "created_at_unix_nanos": 5}
+                ],
+                "meta": {"next_cursor": "02"}
+            })
+        );
+        let (status, last) = get(&state, "/v1/entity-types?limit=2&cursor=02").await;
+        assert_eq!(status, StatusCode::OK, "{last}");
+        assert_eq!(last["data"][0]["type_qname"], "brain:Person", "{last}");
+        assert_eq!(last["data"].as_array().map(Vec::len), Some(1));
+        assert_eq!(last["meta"], json!({}));
+        let requests = pages(
+            &handle,
+            Opcode::EntityTypeListReq,
+            |r: EntityTypeListRequest| (r.limit, r.cursor, r.act_as),
+        );
+        assert_eq!(requests, [(2, vec![]), (2, vec![2])]);
+    }
+
+    #[tokio::test]
+    async fn extractors_page_with_the_cursor_the_previous_page_returned() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        let (status, first) = get(&state, "/v1/extractors?limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let names = |page: &serde_json::Value| {
+            page["data"]
+                .as_array()
+                .expect("data")
+                .iter()
+                .map(|row| row["name"].as_str().expect("name").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&first), ["llm", "pattern"]);
+        assert_eq!(first["data"][0]["kind"], "llm");
+        assert_eq!(first["meta"], json!({"next_cursor": "02"}));
+        let (status, last) = get(&state, "/v1/extractors?limit=2&cursor=02").await;
+        assert_eq!(status, StatusCode::OK, "{last}");
+        assert_eq!(names(&last), ["zone"]);
+        assert_eq!(last["meta"], json!({}));
+        let (status, all) = get(&state, "/v1/extractors").await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        assert_eq!(names(&all), ["llm", "pattern", "zone"]);
+        let requests = pages(
+            &handle,
+            Opcode::ExtractorListReq,
+            |r: ExtractorListRequest| (r.limit, r.cursor, r.act_as),
+        );
+        assert_eq!(requests, [(2, vec![]), (2, vec![2]), (50, vec![])]);
+    }
+
+    #[tokio::test]
+    async fn list_cursors_refuse_bad_paging_before_dispatch() {
+        let (addr, handle) = spawn_scripted_mock(Script::default()).await;
+        let state = delegated_state(addr);
+        for route in [
+            "/v1/sessions",
+            "/v1/spaces",
+            "/v1/entity-types",
+            "/v1/extractors",
+        ] {
+            for (query, status, code, detail) in [
+                (
+                    "limit=0",
+                    400,
+                    "request.invalid",
+                    "limit: must be in 1..=1000",
+                ),
+                (
+                    "limit=1001",
+                    400,
+                    "request.invalid",
+                    "limit: must be in 1..=1000",
+                ),
+                (
+                    "limit=ten",
+                    400,
+                    "request.invalid",
+                    "limit: must be an unsigned integer",
+                ),
+                (
+                    "cursor=zz",
+                    400,
+                    "request.invalid",
+                    "cursor: must be a hex continuation token",
+                ),
+                (
+                    "cursor=",
+                    400,
+                    "request.invalid",
+                    "cursor: must be a hex continuation token",
+                ),
+                (
+                    "cursor=abc",
+                    400,
+                    "request.invalid",
+                    "cursor: must be a hex continuation token",
+                ),
+                (
+                    "offset=2",
+                    422,
+                    "validation.failed",
+                    "unknown field `offset`",
+                ),
+            ] {
+                let path = format!("{route}?{query}");
+                let (got, headers, problem) =
+                    send_with_headers(state.clone(), "GET", &path, None).await;
+                assert_eq!(got.as_u16(), status, "{path}: {problem}");
+                assert_eq!(headers["content-type"], "application/problem+json");
+                assert_eq!(problem["code"], code, "{path}");
+                assert_eq!(problem["instance"], route, "{path}");
+                let text = problem["detail"].as_str().expect("detail");
+                assert!(text.contains(detail), "{path}: {text}");
+            }
+        }
+        assert_eq!(handle.opcodes(), Vec::<u16>::new());
+    }
 }

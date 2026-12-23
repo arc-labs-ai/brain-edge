@@ -2,14 +2,15 @@
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Json, Response};
 
 use crate::app::extract::{ApiJson, ApiQuery};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::schema::{
-    ListExtractorsResponseDto, ListSchemasQuery, ListSchemasResponseDto, SchemaDropQuery,
-    SchemaDropResponseDto, SchemaDto, SchemaErrorDto, SchemaGetQuery, SchemaReplaceBody,
-    SchemaReplaceDto, SchemaUploadBody, SchemaUploadDto, SchemaValidateBody, SchemaValidateDto,
-    extractor_list_request,
+    ListExtractorsQuery, ListExtractorsResponseDto, ListSchemasQuery, ListSchemasResponseDto,
+    SchemaDropQuery, SchemaDropResponseDto, SchemaDto, SchemaErrorDto, SchemaGetQuery,
+    SchemaReplaceBody, SchemaReplaceDto, SchemaUploadBody, SchemaUploadDto, SchemaValidateBody,
+    SchemaValidateDto,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -180,32 +181,37 @@ pub async fn list(
     Ok(metadata.json(ListSchemasResponseDto::from_frames(frames)))
 }
 
-/// `GET /v1/extractors` — the extractors registered on the shard
-/// (`EXTRACTOR_LIST`).
+/// `GET /v1/extractors` — one cursor page of the extractors the caller's
+/// scope resolves (`EXTRACTOR_LIST`).
 ///
 /// Read-only: extraction is always-on and cannot be toggled. It is here so a
 /// caller reading `extractor_id` on a statement can find out what produced it.
 pub async fn extractors(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<ReceiptJson<ListExtractorsResponseDto>, ApiError> {
-    let mut req = extractor_list_request();
+    ApiQuery(query): ApiQuery<ListExtractorsQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request()?;
     let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.extractor_list(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
-    let dto = match ListExtractorsResponseDto::try_from(resp) {
-        Ok(dto) => dto,
-        Err(message) => {
-            return Err(metadata.refusal(ApiError::from_brain(
-                &brain_db_sdk::BrainError::Protocol(message),
-            )));
-        }
-    };
-    Ok(metadata.json(dto))
+    let (frame, metadata) = split_answer(client.extractor_list(&req, &options).await)?;
+    let receipt = metadata.receipt().clone();
+    let mut answered = HeaderMap::new();
+    metadata.apply_headers(&mut answered);
+    let mut response = Json(
+        ListExtractorsResponseDto::try_from(frame).map_err(|message| {
+            metadata.refusal(ApiError::from_brain(&brain_db_sdk::BrainError::Protocol(
+                message,
+            )))
+        })?,
+    )
+    .into_response();
+    response.headers_mut().extend(answered);
+    response.extensions_mut().insert(receipt);
+    Ok(response)
 }
 
 /// `DELETE /v1/schema/{kind}/{name}` — drop one declared predicate or

@@ -12,13 +12,21 @@
 
 use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
-    SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
-    SessionListRequest, SessionListResponse, SessionView,
+    SESSION_LIST_MAX_LIMIT, SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest,
+    SessionDeleteResponse, SessionListRequest, SessionListResponse, SessionView,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::dto::uuid_string;
+use crate::error::ApiError;
 use crate::port::ResolvedCredential;
+
+/// A memory row's session as JSON: a decimal string, or `null` for a
+/// sessionless memory (Brain's session `0` names no session).
+#[must_use]
+pub fn row_session_id(session_id: u64) -> Option<String> {
+    (session_id != 0).then(|| session_id.to_string())
+}
 
 /// Default page size for `GET /v1/sessions` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -28,7 +36,8 @@ pub struct CreateSessionBody {
     /// The session id to provision. Client-chosen so a caller can make its
     /// own conversation id the session id rather than keeping a mapping; the
     /// op is idempotent on it.
-    /// Canonical decimal string; `"0"` = the default session.
+    /// Canonical decimal string. `"0"`, also what an omitted id decodes to,
+    /// names no session, and Brain refuses it on create (`InvalidField`).
     #[serde(default)]
     pub session_id: DecimalU64,
     /// Optional human label.
@@ -49,20 +58,36 @@ impl CreateSessionBody {
     }
 }
 
+/// `GET /v1/sessions` query parameters: one cursor page of the caller's
+/// space's sessions, most recently active first.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListSessionsQuery {
-    /// Requested page size, forwarded to Brain.
-    #[serde(default)]
-    pub limit: Option<u32>,
+    /// Page size in `1..=1000`; omitted → 50.
+    limit: Option<String>,
+    /// The hex `meta.next_cursor` of the previous page; omitted → first page.
+    cursor: Option<String>,
 }
 
 impl ListSessionsQuery {
-    #[must_use]
-    pub fn to_request(&self) -> SessionListRequest {
-        SessionListRequest {
-            limit: self.limit.unwrap_or(DEFAULT_LIST_LIMIT),
+    /// The native request, unscoped.
+    ///
+    /// # Errors
+    /// `400 request.invalid` naming `limit` outside `1..=1000` or not an
+    /// unsigned integer, and naming `cursor` when it is not the hex token a
+    /// previous page returned.
+    pub fn into_request(self) -> Result<SessionListRequest, ApiError> {
+        let (limit, cursor) = super::page_query(
+            self.limit.as_deref(),
+            self.cursor.as_deref(),
+            DEFAULT_LIST_LIMIT,
+            SESSION_LIST_MAX_LIMIT,
+        )?;
+        Ok(SessionListRequest {
+            limit,
+            cursor,
             act_as: None,
-        }
+        })
     }
 }
 
@@ -146,10 +171,20 @@ pub struct SessionSummaryDto {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ListSessionsResponseDto {
+pub struct ListSessionsMetaDto {
     /// The id the deployment names the space by, as `WhoamiDto::space_id`.
     pub space_id: String,
-    pub sessions: Vec<SessionSummaryDto>,
+    /// Hex continuation token; absent on the last page. A page may hold
+    /// fewer than `limit` sessions, even none, and still carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One cursor page of sessions, most recently active first.
+#[derive(Debug, Serialize)]
+pub struct ListSessionsResponseDto {
+    pub data: Vec<SessionSummaryDto>,
+    pub meta: ListSessionsMetaDto,
 }
 
 impl ListSessionsResponseDto {
@@ -157,8 +192,11 @@ impl ListSessionsResponseDto {
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionListResponse) -> Self {
         Self {
-            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
-            sessions: r
+            meta: ListSessionsMetaDto {
+                space_id: ident.public_space_id(&uuid_string(&r.space_id)),
+                next_cursor: super::next_cursor(&r.next_cursor),
+            },
+            data: r
                 .sessions
                 .into_iter()
                 .map(|s| SessionSummaryDto {
@@ -224,20 +262,62 @@ mod session_tests {
         }
     }
 
+    fn list(raw: &str) -> Result<SessionListRequest, String> {
+        let pairs: serde_json::Map<String, serde_json::Value> = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), serde_json::Value::from(value))
+            })
+            .collect();
+        let query: ListSessionsQuery =
+            serde_json::from_value(pairs.into()).map_err(|error| error.to_string())?;
+        query
+            .into_request()
+            .map_err(|error| error.message().to_owned())
+    }
+
     #[test]
-    fn list_limit_defaults_and_forwards() {
+    fn list_defaults_to_fifty_from_the_first_page() {
+        let request = list("").expect("defaults");
+        assert_eq!(request.limit, 50);
+        assert_eq!(request.cursor, Vec::<u8>::new());
+        assert!(request.act_as.is_none());
+    }
+
+    #[test]
+    fn list_limit_is_bounded_by_brains_ceiling() {
+        assert_eq!(list("limit=1").expect("lower bound").limit, 1);
         assert_eq!(
-            ListSessionsQuery { limit: None }.to_request().limit,
-            DEFAULT_LIST_LIMIT
+            list("limit=1000").expect("upper bound").limit,
+            SESSION_LIST_MAX_LIMIT
         );
+        for raw in ["limit=0", "limit=1001", "limit=100000"] {
+            assert_eq!(list(raw).expect_err(raw), "limit: must be in 1..=1000");
+        }
+        for raw in ["limit=-1", "limit=ten", "limit="] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "limit: must be an unsigned integer"
+            );
+        }
+    }
+
+    #[test]
+    fn list_cursor_is_the_hex_token_a_page_returned() {
         assert_eq!(
-            ListSessionsQuery {
-                limit: Some(100_000)
-            }
-            .to_request()
-            .limit,
-            100_000
+            list("limit=2&cursor=00ff10").expect("hex cursor").cursor,
+            vec![0x00, 0xff, 0x10]
         );
+        for raw in ["cursor=", "cursor=zz", "cursor=abc", "cursor=0x10"] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "cursor: must be a hex continuation token"
+            );
+        }
+        let unknown = list("limit=5&space=other").expect_err("unknown parameter");
+        assert!(unknown.contains("unknown field"), "{unknown}");
     }
 
     #[test]
@@ -259,6 +339,16 @@ mod session_tests {
             act_as: None,
             key_space: None,
         }
+    }
+
+    #[test]
+    fn a_sessionless_row_has_a_null_session() {
+        assert_eq!(row_session_id(0), None);
+        assert_eq!(row_session_id(9).as_deref(), Some("9"));
+        assert_eq!(
+            row_session_id(u64::MAX).as_deref(),
+            Some("18446744073709551615")
+        );
     }
 
     #[test]
@@ -313,6 +403,7 @@ mod session_tests {
             &self_host(),
             SessionListResponse {
                 space_id: [1u8; 16],
+                next_cursor: Vec::new(),
                 sessions: vec![
                     brain_db_sdk::wire::types::SessionView {
                         session_id: 1,
@@ -331,8 +422,45 @@ mod session_tests {
                 ],
             },
         );
-        assert_eq!(page.sessions.len(), 2);
-        assert_eq!(page.sessions[0].title.as_deref(), Some("a"));
-        assert!(page.sessions[1].title.is_none());
+        assert_eq!(page.data.len(), 2);
+        assert_eq!(page.data[0].title.as_deref(), Some("a"));
+        assert!(page.data[1].title.is_none());
+    }
+
+    #[test]
+    fn a_page_names_its_space_and_omits_the_cursor_on_the_last_page() {
+        let page = |next_cursor| {
+            serde_json::to_value(ListSessionsResponseDto::for_identity(
+                &self_host(),
+                SessionListResponse {
+                    space_id: [0u8; 16],
+                    sessions: vec![brain_db_sdk::wire::types::SessionView {
+                        session_id: 7,
+                        created_at_unix_nanos: 1,
+                        last_active_unix_nanos: 2,
+                        title: None,
+                        memory_count: 3,
+                    }],
+                    next_cursor,
+                },
+            ))
+            .unwrap()
+        };
+        let row = serde_json::json!({
+            "session_id": "7",
+            "created_at_unix_nanos": 1,
+            "last_active_unix_nanos": 2,
+            "title": null,
+            "memory_count": 3
+        });
+        let space = "00000000-0000-0000-0000-000000000000";
+        assert_eq!(
+            page(Vec::new()),
+            serde_json::json!({"data": [row], "meta": {"space_id": space}})
+        );
+        assert_eq!(
+            page(vec![0xab, 0x01]),
+            serde_json::json!({"data": [row], "meta": {"space_id": space, "next_cursor": "ab01"}})
+        );
     }
 }

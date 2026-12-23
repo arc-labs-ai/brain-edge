@@ -271,7 +271,7 @@ fn the_formerly_non_delegable_verbs_now_carry_an_identity() {
         cursor: Vec::new(),
         act_as: None,
     };
-    let mut extractors = ExtractorListRequest::default();
+    let mut extractors = ExtractorListRequest::new(10);
 
     ident.scope(&mut update);
     ident.scope(&mut history);

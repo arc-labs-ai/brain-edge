@@ -753,8 +753,8 @@ having believed it, and `retract` destroys the content outright.
 | `PUT`  | `/v1/schema`          | `{ schema_document, force_drop_existing }`     | `{ namespace, schema_version, dropped_count, validation_errors }` |
 | `GET`  | `/v1/schemas`         | `limit?`, `cursor?`                            | `{ namespace, items, total, next_cursor }` — the version history, as opposed to `/v1/schema`'s one active document |
 | `DELETE` | `/v1/schema/{kind}/{name}` | `force?`                                  | `{ namespace, schema_version, target_kind, target_name, dropped, live_rows, validation_errors }` |
-| `GET`  | `/v1/entity-types`    | —                                              | `{ items, total }` — every entity type this caller can use, each with the `entity_type_id` that `POST /v1/entities` takes in its body and `GET /v1/entities` takes as the `type_id` query parameter, its `<namespace>:<Name>` qname, and whether a schema declared it or extraction coined it. |
-| `GET`  | `/v1/extractors`      | —                                              | `{ items, total }` — what reads a new memory and what it may produce |
+| `GET`  | `/v1/entity-types`    | `limit?` (1–1000, default 50), `cursor?`       | `{ data, meta: { next_cursor? } }` — one cursor page of the entity types this caller can use, ascending by qname, each with the `entity_type_id` that `POST /v1/entities` takes in its body and `GET /v1/entities` takes as the `type_id` query parameter, its `<namespace>:<Name>` qname, and whether a schema declared it or extraction coined it. |
+| `GET`  | `/v1/extractors`      | `limit?` (1–1000, default 50), `cursor?`       | `{ data, meta: { next_cursor? } }` — one cursor page of what reads a new memory and what it may produce, ascending by `<namespace>:<name>` |
 
 `POST` **merges** into the active schema — additive and versioned. A
 `schema_version` of `0` in the reply means the upload was rejected: either
@@ -781,14 +781,22 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | Method   | Path                | Body / query        | Returns |
 | -------- | ------------------- | ------------------- | ------- |
 | `POST` | `/v1/sessions` | `{ session_id, title? }` | `{ space_id, brain_space_id, session_id, created, created_at_unix_nanos, last_active_unix_nanos, memory_count }` — `session_id` is a canonical decimal string in both directions. Creation is idempotent on the ID you choose; `title` is capped at **256 bytes** (bytes, not characters — a multi-byte label reaches the cap sooner) and a longer one is refused, not truncated |
-| `GET` | `/v1/sessions` | `{ limit? }` | `{ space_id, brain_space_id, sessions }` — each `session_id` is a canonical decimal string |
+| `GET` | `/v1/sessions` | `limit?` (1–1000, default 50), `cursor?` | `{ data, meta: { space_id, next_cursor? } }` — one cursor page, most recently active first; each `session_id` is a canonical decimal string |
 | `GET` | `/v1/sessions/{id}` | Canonical unsigned 64-bit decimal session ID | `{ session_id, title?, memory_count, created_at, last_active }` — `session_id` is a decimal string. `memory_count` and the Unix-nanosecond timestamps are JSON numbers |
 | `DELETE` | `/v1/sessions/{id}` | `{ hard? }` | `{ space_id, brain_space_id, session_id, existed, memories_forgotten }` — the path ID and returned `session_id` use canonical decimal strings. Removes the session after forgetting its memories, softly by default or immediately with `hard` |
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
-| `GET` | `/v1/spaces` | `{ limit? }` | `{ spaces, cross_shard_complete }` — `cross_shard_complete` is false when a shard did not answer |
+| `GET` | `/v1/spaces` | `limit?` (1–1000, default 50), `cursor?` | `{ data, meta: { next_cursor?, cross_shard_complete } }` — one cursor page; `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, by_kind, stored_bytes, stats_epoch }` — space census and logical storage sizes |
 | `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, auto_edges_pending, temporal_edges_pending, failed_writes, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
+
+`GET /v1/sessions`, `GET /v1/spaces`, `GET /v1/entity-types` and
+`GET /v1/extractors` page by cursor: send a page's `meta.next_cursor` back as
+`cursor` for the next one. A page may hold fewer than `limit` rows, even none,
+and still carry `next_cursor`; the list ends when `next_cursor` is absent. A
+`limit` outside 1–1000, a non-integer `limit`, or a `cursor` that is empty or
+not hex is `400 request.invalid` naming the parameter; an unknown query
+parameter is `422 validation.failed`.
 
 The census wraps each of `counts`, `by_kind` and `stored_bytes` in
 `{ state: "exact", value }` or `{ state: "unknown", reason }`. The unknown

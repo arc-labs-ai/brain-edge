@@ -18,11 +18,11 @@
 #![allow(missing_docs)]
 
 use brain_db_sdk::wire::types::{
-    ExtractorListRequest, ExtractorListResponseFrame, SchemaDropRequest, SchemaDropResponse,
-    SchemaGetRequest, SchemaGetResponse, SchemaListRequest, SchemaListResponseFrame,
-    SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope, SchemaUploadRequest,
-    SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse, SchemaValidationErrorWire,
-    schema_drop_target,
+    EXTRACTOR_LIST_MAX_LIMIT, ExtractorListRequest, ExtractorListResponseFrame, SchemaDropRequest,
+    SchemaDropResponse, SchemaGetRequest, SchemaGetResponse, SchemaListRequest,
+    SchemaListResponseFrame, SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope,
+    SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
+    SchemaValidationErrorWire, schema_drop_target,
 };
 use serde::{Deserialize, Serialize};
 
@@ -547,17 +547,19 @@ pub struct ListSchemasQuery {
 
 /// Default page size for `GET /v1/schemas`.
 const DEFAULT_SCHEMA_PAGE: u32 = 100;
+/// Largest `GET /v1/schemas` page.
+pub const MAX_SCHEMA_PAGE: u32 = 1000;
 
 impl ListSchemasQuery {
     /// Build the wire request for `namespace`, which the handler reads from
     /// the credential Brain resolved — never from the request.
     ///
     /// # Errors
-    /// The cursor is not hex.
+    /// `limit` is outside `1..=1000`, or the cursor is not hex.
     pub fn to_request(&self, namespace: &str) -> Result<SchemaListRequest, String> {
         Ok(SchemaListRequest {
             namespace: namespace.to_owned(),
-            limit: self.limit.unwrap_or(DEFAULT_SCHEMA_PAGE),
+            limit: super::bounded("limit", self.limit, DEFAULT_SCHEMA_PAGE, MAX_SCHEMA_PAGE)?,
             cursor: match self.cursor.as_deref() {
                 Some(c) => hex_decode(c)?,
                 None => Vec::new(),
@@ -654,14 +656,24 @@ impl TryFrom<u8> for ExtractorKindDto {
     }
 }
 
-/// `GET /v1/extractors` response.
+#[derive(Debug, Serialize)]
+pub struct ListExtractorsMetaDto {
+    /// Hex continuation token; absent on the last page. A page may hold
+    /// fewer than `limit` extractors, even none, and still carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `GET /v1/extractors` response: one cursor page.
 ///
 /// Read-only: extraction is always-on and cannot be toggled, so there is
 /// nothing here to write.
 #[derive(Debug, Serialize)]
 pub struct ListExtractorsResponseDto {
-    pub items: Vec<ExtractorDto>,
-    pub total: u32,
+    /// Extractors ascending by `<namespace>:<name>`. Where the caller's space
+    /// and its namespace base both register a name, the space's is listed.
+    pub data: Vec<ExtractorDto>,
+    pub meta: ListExtractorsMetaDto,
 }
 
 impl TryFrom<ExtractorListResponseFrame> for ListExtractorsResponseDto {
@@ -669,8 +681,10 @@ impl TryFrom<ExtractorListResponseFrame> for ListExtractorsResponseDto {
 
     fn try_from(f: ExtractorListResponseFrame) -> Result<Self, Self::Error> {
         Ok(Self {
-            total: f.total,
-            items: f
+            meta: ListExtractorsMetaDto {
+                next_cursor: super::next_cursor(&f.next_cursor),
+            },
+            data: f
                 .items
                 .into_iter()
                 .map(|i| {
@@ -688,12 +702,40 @@ impl TryFrom<ExtractorListResponseFrame> for ListExtractorsResponseDto {
     }
 }
 
-/// The wire request listing the shard's extractors. It takes no arguments —
-/// every registered extractor comes back — and is a struct rather than a unit
-/// type only so the CBOR encoding matches every other request body.
-#[must_use]
-pub fn extractor_list_request() -> ExtractorListRequest {
-    ExtractorListRequest { act_as: None }
+/// Default page size for `GET /v1/extractors` when the client omits `limit`.
+const DEFAULT_EXTRACTOR_PAGE: u32 = 50;
+
+/// `GET /v1/extractors` query parameters: one cursor page of the extractors
+/// the caller's scope resolves.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListExtractorsQuery {
+    /// Page size in `1..=1000`; omitted → 50.
+    limit: Option<String>,
+    /// The hex `meta.next_cursor` of the previous page; omitted → first page.
+    cursor: Option<String>,
+}
+
+impl ListExtractorsQuery {
+    /// The native request, unscoped.
+    ///
+    /// # Errors
+    /// `400 request.invalid` naming `limit` outside `1..=1000` or not an
+    /// unsigned integer, and naming `cursor` when it is not the hex token a
+    /// previous page returned.
+    pub fn into_request(self) -> Result<ExtractorListRequest, ApiError> {
+        let (limit, cursor) = super::page_query(
+            self.limit.as_deref(),
+            self.cursor.as_deref(),
+            DEFAULT_EXTRACTOR_PAGE,
+            EXTRACTOR_LIST_MAX_LIMIT,
+        )?;
+        Ok(ExtractorListRequest {
+            limit,
+            cursor,
+            act_as: None,
+        })
+    }
 }
 
 // --- Drop -------------------------------------------------------------------
@@ -858,13 +900,25 @@ mod schema_introspection_tests {
         );
 
         let q = ListSchemasQuery {
-            limit: Some(99_999),
+            limit: Some(MAX_SCHEMA_PAGE),
             cursor: Some("0a0b".into()),
         }
         .to_request("mirror")
         .unwrap();
-        assert_eq!(q.limit, 99_999);
+        assert_eq!(q.limit, MAX_SCHEMA_PAGE);
         assert_eq!(q.cursor, vec![0x0a, 0x0b]);
+
+        for refused in [0, MAX_SCHEMA_PAGE + 1, 99_999] {
+            assert!(
+                ListSchemasQuery {
+                    limit: Some(refused),
+                    cursor: None,
+                }
+                .to_request("mirror")
+                .is_err(),
+                "{refused}: Brain reads every version for a zero limit"
+            );
+        }
 
         assert!(
             ListSchemasQuery {
@@ -896,28 +950,88 @@ mod schema_introspection_tests {
         assert!(page.items.is_empty());
     }
 
+    fn extractors(raw: &str) -> Result<ExtractorListRequest, String> {
+        let pairs: serde_json::Map<String, serde_json::Value> = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), serde_json::Value::from(value))
+            })
+            .collect();
+        let query: ListExtractorsQuery =
+            serde_json::from_value(pairs.into()).map_err(|error| error.to_string())?;
+        query
+            .into_request()
+            .map_err(|error| error.message().to_owned())
+    }
+
     #[test]
-    fn extractor_list_takes_no_filters() {
-        // The wire request is an empty map; it is a struct only so the
-        // encoding matches every other request body.
-        let _ = extractor_list_request();
-        let dto = ListExtractorsResponseDto::try_from(ExtractorListResponseFrame {
-            items: vec![brain_db_sdk::wire::types::ExtractorListItem {
-                extractor_id: 7,
-                namespace: "mirror".into(),
-                name: "llm".into(),
-                kind: 2,
-                schema_version: 1,
-                created_at_unix_nanos: 3,
-            }],
-            total: 1,
-            is_final: true,
-        })
-        .unwrap();
-        assert_eq!(dto.total, 1);
-        assert_eq!(dto.items[0].extractor_id, 7);
-        assert_eq!(dto.items[0].kind, ExtractorKindDto::Llm);
-        assert_eq!(serde_json::to_value(dto.items[0].kind).unwrap(), "llm");
+    fn extractor_list_pages_from_fifty_and_validates_its_query() {
+        let first = extractors("").expect("defaults");
+        assert_eq!(first.limit, 50);
+        assert_eq!(first.cursor, Vec::<u8>::new());
+        assert!(first.act_as.is_none());
+        assert_eq!(
+            extractors("limit=1000").expect("upper bound").limit,
+            EXTRACTOR_LIST_MAX_LIMIT
+        );
+        for raw in ["limit=0", "limit=1001"] {
+            assert_eq!(
+                extractors(raw).expect_err(raw),
+                "limit: must be in 1..=1000"
+            );
+        }
+        assert_eq!(
+            extractors("limit=-3").expect_err("negative"),
+            "limit: must be an unsigned integer"
+        );
+        assert_eq!(
+            extractors("limit=2&cursor=6d3a6c6c6d").expect("hex").cursor,
+            b"m:llm".to_vec()
+        );
+        for raw in ["cursor=", "cursor=zz", "cursor=6d3"] {
+            assert_eq!(
+                extractors(raw).expect_err(raw),
+                "cursor: must be a hex continuation token"
+            );
+        }
+        let unknown = extractors("kind=llm").expect_err("unknown parameter");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+    }
+
+    #[test]
+    fn extractor_page_omits_the_cursor_on_the_last_page() {
+        let page = |next_cursor| {
+            ListExtractorsResponseDto::try_from(ExtractorListResponseFrame {
+                items: vec![brain_db_sdk::wire::types::ExtractorListItem {
+                    extractor_id: 7,
+                    namespace: "mirror".into(),
+                    name: "llm".into(),
+                    kind: 2,
+                    schema_version: 1,
+                    created_at_unix_nanos: 3,
+                }],
+                next_cursor,
+            })
+            .map(|dto| serde_json::to_value(dto).unwrap())
+        };
+        let row = serde_json::json!({
+            "extractor_id": 7,
+            "namespace": "mirror",
+            "name": "llm",
+            "kind": "llm",
+            "schema_version": 1,
+            "created_at_unix_nanos": 3
+        });
+        assert_eq!(
+            page(Vec::new()).unwrap(),
+            serde_json::json!({"data": [row], "meta": {}})
+        );
+        assert_eq!(
+            page(b"mirror:llm".to_vec()).unwrap(),
+            serde_json::json!({"data": [row], "meta": {"next_cursor": "6d6972726f723a6c6c6d"}})
+        );
     }
 
     #[test]

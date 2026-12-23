@@ -123,13 +123,15 @@ class CurrentEdgeDeclarations(unittest.TestCase):
     def test_routes_and_declaration_closure(self):
         self.assertEqual(self.manifest["unparsed"], [])
         routes = {(r["method"], r["path"], r["plane"]) for r in self.manifest["routes"]}
-        self.assertEqual(len(routes), 68)
+        self.assertEqual(len(routes), 70)
         self.assertEqual(len(self.manifest["routes"]), len(routes))
         self.assertIn(("POST", "/v1/memories/vector", "data"), routes)
         self.assertIn(("GET", "/v1/llm-credential", "credential"), routes)
         self.assertIn(("GET", "/v1/llm-credential/defaults", "credential"), routes)
         self.assertIn(("POST", "/v1/memories/{id}/supersede", "data"), routes)
         self.assertIn(("GET", "/v1/memories/{id}/history", "data"), routes)
+        self.assertIn(("POST", "/v1/memories/feedback", "data"), routes)
+        self.assertIn(("GET", "/v1/memories/speakers", "data"), routes)
         self.assertEqual(collect(SOURCE), self.manifest)
 
     def test_response_helpers_name_their_json_dto(self):
@@ -137,6 +139,19 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             (r["method"], r["path"]): (r["response"], r.get("streaming"))
             for r in self.manifest["routes"]
         }
+        # The cursor lists answer a bare `{data, meta}` page.
+        pages = {
+            (r["path"], r["query"], r["response"])
+            for r in self.manifest["routes"]
+            if r["method"] == "GET"
+        }
+        for page in (
+            ("/v1/sessions", "ListSessionsQuery", "ListSessionsResponseDto"),
+            ("/v1/spaces", "ListSpacesQuery", "ListSpacesResponseDto"),
+            ("/v1/entity-types", "ListEntityTypesQuery", "ListEntityTypesResponseDto"),
+            ("/v1/extractors", "ListExtractorsQuery", "ListExtractorsResponseDto"),
+        ):
+            self.assertIn(page, pages)
         self.assertEqual(
             responses[("POST", "/v1/memories/{id}/supersede")],
             ("MemorySupersedeResponseDto", None),

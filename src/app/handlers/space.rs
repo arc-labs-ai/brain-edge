@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Json;
+use axum::response::{IntoResponse, Json, Response};
 use brain_db_sdk::BrainClient;
 use brain_db_sdk::wire::types::{SpaceStateRequest, SpaceStatusRequest};
 
@@ -53,21 +53,24 @@ pub async fn create(
     Ok((status, metadata.json(SpaceProvisionDto::from(resp))))
 }
 
-/// `GET /v1/spaces` — the caller's namespace's spaces (`SPACE_LIST`).
+/// `GET /v1/spaces` — one cursor page of the caller's namespace's spaces
+/// (`SPACE_LIST`).
 pub async fn list(
     State(edge): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<ListSpacesQuery>,
-) -> Result<ReceiptJson<ListSpacesResponseDto>, ApiError> {
-    let mut req = query.to_request();
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request()?;
     let ident = edge.resolve(&headers).await?;
     ident.scope(&mut req);
     let client = edge.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.list_spaces(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(ListSpacesResponseDto::from(resp)))
+    let (page, metadata) = split_answer(client.list_spaces(&req, &options).await)?;
+    let mut response = Json(ListSpacesResponseDto::from(page)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }
 
 /// The erasure route, for the refusal of a body it cannot act on.

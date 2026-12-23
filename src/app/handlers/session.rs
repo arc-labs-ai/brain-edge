@@ -45,21 +45,24 @@ pub async fn create(
     ))
 }
 
-/// `GET /v1/sessions` — the sessions in the caller's space (`SESSION_LIST`).
+/// `GET /v1/sessions` — one cursor page of the sessions in the caller's
+/// space, most recently active first (`SESSION_LIST`).
 pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<ListSessionsQuery>,
-) -> Result<ReceiptJson<ListSessionsResponseDto>, ApiError> {
-    let mut req = query.to_request();
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request()?;
     let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.list_sessions(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(ListSessionsResponseDto::for_identity(&ident, resp)))
+    let (page, metadata) = split_answer(client.list_sessions(&req, &options).await)?;
+    let mut response = Json(ListSessionsResponseDto::for_identity(&ident, page)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }
 
 /// `GET /v1/sessions/{id}` — read one session in the caller's space (`SESSION_GET`).

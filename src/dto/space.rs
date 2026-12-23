@@ -24,17 +24,19 @@
 
 use brain_db_sdk::wire::types::{
     Count, ExtractionMode, Known, LifecycleFailureCause, LifecycleStage, MemoryKindCounts,
-    SchemaRederivationState, SchemaRederivationStatus, SpaceCounts, SpaceCreateRequest,
-    SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest,
-    SpaceListResponse, SpaceStateResponse, SpaceStatusFailure, SpaceStatusResponse,
-    StoreClassBytes, UnknownReason,
+    SPACE_LIST_MAX_LIMIT, SPACE_LIST_MAX_SPACES, SchemaRederivationState, SchemaRederivationStatus,
+    SpaceCounts, SpaceCreateRequest, SpaceCreateResponse, SpaceDeleteRequest, SpaceDeleteResponse,
+    SpaceListRequest, SpaceListResponse, SpaceStateResponse, SpaceStatusFailure,
+    SpaceStatusResponse, StoreClassBytes, UnknownReason,
 };
 use serde::{Deserialize, Serialize};
 
 use super::hex_encode;
+use crate::error::ApiError;
 
 /// Default page size for `GET /v1/spaces` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
+
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateSpaceBody {
     /// Opaque caller metadata (quota hints, labels), sent as a UTF-8 string
@@ -62,21 +64,75 @@ impl CreateSpaceBody {
     }
 }
 
+/// `GET /v1/spaces` query parameters: one cursor page of the caller's
+/// namespace's spaces, or of the named ones among them.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListSpacesQuery {
-    /// Requested page size, forwarded to Brain.
-    #[serde(default)]
-    pub limit: Option<u32>,
+    /// Page size in `1..=1000`; omitted → 50.
+    limit: Option<String>,
+    /// The hex `meta.next_cursor` of the previous page; omitted → first page.
+    cursor: Option<String>,
+    /// Comma-separated `space_id`s, 1 to 200 distinct and non-blank: the
+    /// page holds only those of them in the caller's namespace. Omitted →
+    /// every space.
+    ids: Option<String>,
 }
 
 impl ListSpacesQuery {
-    #[must_use]
-    pub fn to_request(&self) -> SpaceListRequest {
-        SpaceListRequest {
-            limit: self.limit.unwrap_or(DEFAULT_LIST_LIMIT),
+    /// The native request, unscoped.
+    ///
+    /// # Errors
+    /// `400 request.invalid` naming `limit` outside `1..=1000` or not an
+    /// unsigned integer, naming `cursor` when it is not the hex token a
+    /// previous page returned, and naming `ids` when it is empty, holds a
+    /// blank or repeated id, or more than 200 ids.
+    pub fn into_request(self) -> Result<SpaceListRequest, ApiError> {
+        let (limit, cursor) = super::page_query(
+            self.limit.as_deref(),
+            self.cursor.as_deref(),
+            DEFAULT_LIST_LIMIT,
+            SPACE_LIST_MAX_LIMIT,
+        )?;
+        let spaces = match self.ids.as_deref() {
+            Some(raw) => space_ids(raw)?,
+            None => Vec::new(),
+        };
+        Ok(SpaceListRequest {
+            limit,
+            cursor,
+            spaces,
             act_as: None,
-        }
+        })
     }
+}
+
+/// The `ids` filter as the wire's `spaces`, in the order given: 1 to
+/// [`SPACE_LIST_MAX_SPACES`] distinct, non-blank space ids.
+fn space_ids(raw: &str) -> Result<Vec<String>, ApiError> {
+    let mut spaces: Vec<String> = Vec::new();
+    for id in raw.split(',') {
+        if spaces.len() == SPACE_LIST_MAX_SPACES {
+            return Err(ApiError::invalid_field(
+                "ids",
+                &format!("must name at most {SPACE_LIST_MAX_SPACES} spaces"),
+            ));
+        }
+        if id.trim().is_empty() {
+            return Err(ApiError::invalid_field(
+                "ids",
+                "must contain comma-separated non-blank space ids",
+            ));
+        }
+        if spaces.iter().any(|named| named == id) {
+            return Err(ApiError::invalid_field(
+                "ids",
+                "must not name a space twice",
+            ));
+        }
+        spaces.push(id.to_owned());
+    }
+    Ok(spaces)
 }
 
 /// The wire request for an erasure. Carries no target for the reason in the
@@ -129,8 +185,11 @@ pub struct SpaceSummaryDto {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ListSpacesResponseDto {
-    pub spaces: Vec<SpaceSummaryDto>,
+pub struct ListSpacesMetaDto {
+    /// Hex continuation token; absent on the last page. A page may hold
+    /// fewer than `limit` spaces, even none, and still carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     /// `false` when the listing covered only the caller's shard.
     ///
     /// Surfaced rather than smoothed over: Brain lists one shard, and a partial
@@ -139,10 +198,21 @@ pub struct ListSpacesResponseDto {
     pub cross_shard_complete: bool,
 }
 
+/// One cursor page of spaces, ascending by Brain's space id.
+#[derive(Debug, Serialize)]
+pub struct ListSpacesResponseDto {
+    pub data: Vec<SpaceSummaryDto>,
+    pub meta: ListSpacesMetaDto,
+}
+
 impl From<SpaceListResponse> for ListSpacesResponseDto {
     fn from(r: SpaceListResponse) -> Self {
         Self {
-            spaces: r
+            meta: ListSpacesMetaDto {
+                next_cursor: super::next_cursor(&r.next_cursor),
+                cross_shard_complete: r.cross_shard_complete,
+            },
+            data: r
                 .spaces
                 .into_iter()
                 .map(|s| SpaceSummaryDto {
@@ -153,7 +223,6 @@ impl From<SpaceListResponse> for ListSpacesResponseDto {
                     session_count: s.session_count,
                 })
                 .collect(),
-            cross_shard_complete: r.cross_shard_complete,
         }
     }
 }
@@ -209,22 +278,99 @@ mod space_tests {
         assert!(bare.metadata.is_none(), "absent, not an empty blob");
     }
 
+    fn list(raw: &str) -> Result<SpaceListRequest, String> {
+        let pairs: serde_json::Map<String, serde_json::Value> = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), serde_json::Value::from(value))
+            })
+            .collect();
+        let query: ListSpacesQuery =
+            serde_json::from_value(pairs.into()).map_err(|error| error.to_string())?;
+        query
+            .into_request()
+            .map_err(|error| error.message().to_owned())
+    }
+
     #[test]
-    fn list_limit_defaults_and_forwards_explicit_values() {
+    fn list_defaults_to_fifty_from_the_first_page() {
+        let request = list("").expect("defaults");
+        assert_eq!(request.limit, 50);
+        assert_eq!(request.cursor, Vec::<u8>::new());
+        assert!(request.act_as.is_none());
+    }
+
+    #[test]
+    fn list_limit_is_bounded_by_brains_ceiling() {
+        assert_eq!(list("limit=7").expect("in range").limit, 7);
         assert_eq!(
-            ListSpacesQuery { limit: None }.to_request().limit,
-            DEFAULT_LIST_LIMIT
+            list("limit=1000").expect("upper bound").limit,
+            SPACE_LIST_MAX_LIMIT
         );
-        assert_eq!(ListSpacesQuery { limit: Some(0) }.to_request().limit, 0);
-        assert_eq!(ListSpacesQuery { limit: Some(7) }.to_request().limit, 7);
+        for raw in ["limit=0", "limit=1001", "limit=100000"] {
+            assert_eq!(list(raw).expect_err(raw), "limit: must be in 1..=1000");
+        }
+        for raw in ["limit=x", "limit="] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "limit: must be an unsigned integer"
+            );
+        }
+    }
+
+    #[test]
+    fn list_cursor_is_the_hex_token_a_page_returned() {
         assert_eq!(
-            ListSpacesQuery {
-                limit: Some(100_000)
-            }
-            .to_request()
-            .limit,
-            100_000,
-            "the requested limit is forwarded unchanged"
+            list("cursor=0A0b").expect("hex cursor").cursor,
+            vec![0x0a, 0x0b]
+        );
+        for raw in ["cursor=", "cursor=zz", "cursor=0a0"] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "cursor: must be a hex continuation token"
+            );
+        }
+        let unknown = list("namespace=other").expect_err("unknown parameter");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+    }
+
+    #[test]
+    fn list_ids_name_the_spaces_in_the_order_given() {
+        let request = list("ids=b,a&limit=2&cursor=0a").expect("ids page");
+        assert_eq!(request.spaces, ["b", "a"]);
+        assert_eq!((request.limit, request.cursor), (2, vec![0x0a]));
+        assert_eq!(list("").expect("no ids").spaces, Vec::<String>::new());
+        let most: Vec<String> = (0..SPACE_LIST_MAX_SPACES)
+            .map(|i| format!("s{i}"))
+            .collect();
+        assert_eq!(
+            list(&format!("ids={}", most.join(",")))
+                .expect("200 ids")
+                .spaces,
+            most
+        );
+    }
+
+    #[test]
+    fn list_ids_are_one_to_two_hundred_distinct_non_blank_ids() {
+        let too_many: Vec<String> = (0..=SPACE_LIST_MAX_SPACES)
+            .map(|i| format!("s{i}"))
+            .collect();
+        assert_eq!(
+            list(&format!("ids={}", too_many.join(","))).expect_err("201 ids"),
+            "ids: must name at most 200 spaces"
+        );
+        for raw in ["ids=", "ids=a,,b", "ids=a,", "ids=,a", "ids= ", "ids=a, "] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "ids: must contain comma-separated non-blank space ids"
+            );
+        }
+        assert_eq!(
+            list("ids=a,b,a").expect_err("repeat"),
+            "ids: must not name a space twice"
         );
     }
 
@@ -259,14 +405,45 @@ mod space_tests {
     fn a_partial_listing_says_so() {
         let page = ListSpacesResponseDto::from(SpaceListResponse {
             spaces: vec![view("a", 1), view("b", 2)],
+            next_cursor: Vec::new(),
             cross_shard_complete: false,
         });
-        assert_eq!(page.spaces.len(), 2);
-        assert_eq!(page.spaces[1].memory_count, 2);
+        assert_eq!(page.data.len(), 2);
+        assert_eq!(page.data[1].memory_count, 2);
         assert!(
-            !page.cross_shard_complete,
+            !page.meta.cross_shard_complete,
             "passed through, not smoothed over: a partial listing presented \
              as complete is how a caller concludes a space is gone"
+        );
+    }
+
+    #[test]
+    fn a_page_omits_the_cursor_on_the_last_page() {
+        let page = |next_cursor| {
+            serde_json::to_value(ListSpacesResponseDto::from(SpaceListResponse {
+                spaces: vec![view("a", 1)],
+                next_cursor,
+                cross_shard_complete: true,
+            }))
+            .unwrap()
+        };
+        let row = serde_json::json!({
+            "space_id": "a",
+            "created_at_unix_nanos": 1,
+            "last_active_unix_nanos": 2,
+            "memory_count": 1,
+            "session_count": 3
+        });
+        assert_eq!(
+            page(Vec::new()),
+            serde_json::json!({"data": [row], "meta": {"cross_shard_complete": true}})
+        );
+        assert_eq!(
+            page(vec![0u8; 16]),
+            serde_json::json!({"data": [row], "meta": {
+                "next_cursor": "00000000000000000000000000000000",
+                "cross_shard_complete": true
+            }})
         );
     }
 

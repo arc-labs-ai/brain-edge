@@ -3,16 +3,17 @@
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Json, Response};
 
 use crate::app::extract::{ApiJson, ApiQuery};
 use crate::dto::entity::{
     CreateEntityBody, CreateEntityResponseDto, EntityDetailDto, ListEntitiesQuery,
-    ListEntitiesResponseDto, ListEntityTypesResponseDto, MergeEntityBody, MergeEntityResponseDto,
-    RenameEntityBody, ResolveEntityBody, ResolveEntityResponseDto, TombstoneEntityQuery,
-    TombstoneEntityResponseDto, TraverseBody, TraverseResponseDto, UnmergeEntityResponseDto,
-    UpdateEntityBody, get_request_from_id, tombstone_request, unmerge_request,
+    ListEntitiesResponseDto, ListEntityTypesQuery, ListEntityTypesResponseDto, MergeEntityBody,
+    MergeEntityResponseDto, RenameEntityBody, ResolveEntityBody, ResolveEntityResponseDto,
+    TombstoneEntityQuery, TombstoneEntityResponseDto, TraverseBody, TraverseResponseDto,
+    UnmergeEntityResponseDto, UpdateEntityBody, get_request_from_id, tombstone_request,
+    unmerge_request,
 };
-use brain_db_sdk::wire::types::EntityTypeListRequest;
 
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::error::ApiError;
@@ -230,8 +231,8 @@ pub async fn tombstone(
     Ok(metadata.json(TombstoneEntityResponseDto::from(resp)))
 }
 
-/// `GET /v1/entity-types` — the entity types this caller can use, with the
-/// ids every other entity route takes (`ENTITY_TYPE_LIST`).
+/// `GET /v1/entity-types` — one cursor page of the entity types this caller
+/// can use, with the ids every other entity route takes (`ENTITY_TYPE_LIST`).
 ///
 /// Read-only. `entity_type_id` is a number the registry assigns and nothing
 /// else reports it: a schema document names its types without ids, and a type
@@ -242,14 +243,17 @@ pub async fn tombstone(
 pub async fn entity_types(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<ReceiptJson<ListEntityTypesResponseDto>, ApiError> {
-    let mut req = EntityTypeListRequest::default();
+    ApiQuery(query): ApiQuery<ListEntityTypesQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request()?;
     let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
     let options = call_options(&headers, &ident, client.connection())?;
-    let out = client.entity_type_list(&req, &options).await;
-    let (resp, metadata) = split_answer(out)?;
-    Ok(metadata.json(ListEntityTypesResponseDto::from(resp)))
+    let (page, metadata) = split_answer(client.entity_type_list(&req, &options).await)?;
+    let mut response = Json(ListEntityTypesResponseDto::from(page)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }

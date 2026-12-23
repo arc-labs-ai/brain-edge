@@ -5,18 +5,20 @@
 //! fields, 16-byte entity/relation ids as hyphenated UUID strings.
 
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityCreateResponse, EntityGetRequest, EntityGetResponse,
-    EntityListRequest, EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse,
-    EntityRenameRequest, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
-    EntityTombstoneResponse, EntityTypeListResponseFrame, EntityUnmergeRequest,
-    EntityUnmergeResponse, EntityUpdateRequest, EntityView, Modality, Polarity, Recurrence,
-    RelationTraverseRequest, RelationTraverseResponseFrame, ResolutionOutcomeWire,
-    StepDirectionWire, TraversalNodeWire, TraversalPathWire,
+    ENTITY_TYPE_LIST_MAX_LIMIT, EntityCreateRequest, EntityCreateResponse, EntityGetRequest,
+    EntityGetResponse, EntityListRequest, EntityListResponseFrame, EntityMergeRequest,
+    EntityMergeResponse, EntityRenameRequest, EntityResolveRequest, EntityResolveResponse,
+    EntityTombstoneRequest, EntityTombstoneResponse, EntityTypeListRequest,
+    EntityTypeListResponseFrame, EntityUnmergeRequest, EntityUnmergeResponse, EntityUpdateRequest,
+    EntityView, Modality, Polarity, Recurrence, RelationTraverseRequest,
+    RelationTraverseResponseFrame, ResolutionOutcomeWire, StepDirectionWire, TraversalNodeWire,
+    TraversalPathWire,
 };
 use serde::{Deserialize, Serialize};
 
 use super::relation::RelationIdentityDto;
 use super::{hex_decode, hex_encode, parse_uuid, uuid_string};
+use crate::error::ApiError;
 
 /// Default page size for `GET /v1/entities` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -1581,6 +1583,42 @@ mod entity_authoring_tests {
 // Entity types
 // ---------------------------------------------------------------------------
 
+/// Default page size for `GET /v1/entity-types` when the client omits `limit`.
+const DEFAULT_TYPE_LIST_LIMIT: u32 = 50;
+
+/// `GET /v1/entity-types` query parameters: one cursor page of the types the
+/// caller's scope resolves, ascending by qualified name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListEntityTypesQuery {
+    /// Page size in `1..=1000`; omitted → 50.
+    limit: Option<String>,
+    /// The hex `meta.next_cursor` of the previous page; omitted → first page.
+    cursor: Option<String>,
+}
+
+impl ListEntityTypesQuery {
+    /// The native request, unscoped.
+    ///
+    /// # Errors
+    /// `400 request.invalid` naming `limit` outside `1..=1000` or not an
+    /// unsigned integer, and naming `cursor` when it is not the hex token a
+    /// previous page returned.
+    pub fn into_request(self) -> Result<EntityTypeListRequest, ApiError> {
+        let (limit, cursor) = super::page_query(
+            self.limit.as_deref(),
+            self.cursor.as_deref(),
+            DEFAULT_TYPE_LIST_LIMIT,
+            ENTITY_TYPE_LIST_MAX_LIMIT,
+        )?;
+        Ok(EntityTypeListRequest {
+            limit,
+            cursor,
+            act_as: None,
+        })
+    }
+}
+
 /// One entity type in `GET /v1/entity-types`.
 #[derive(Debug, Serialize)]
 pub struct EntityTypeDto {
@@ -1599,7 +1637,16 @@ pub struct EntityTypeDto {
     pub created_at_unix_nanos: u64,
 }
 
-/// `GET /v1/entity-types` response.
+/// A page's continuation, as every cursor list reports it.
+#[derive(Debug, Serialize)]
+pub struct ListEntityTypesMetaDto {
+    /// Hex continuation token; absent on the last page. A page may hold
+    /// fewer than `limit` types, even none, and still carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `GET /v1/entity-types` response: one cursor page.
 ///
 /// The types a caller may use, with the ids the rest of the API takes. Every
 /// other entity route identifies a type by number, and nothing else reports
@@ -1607,19 +1654,21 @@ pub struct EntityTypeDto {
 /// in no document at all.
 #[derive(Debug, Serialize)]
 pub struct ListEntityTypesResponseDto {
-    /// Every type the caller's scope resolves, narrowest scope first: a
-    /// space's own overlay, then the tenant's base, then the built-ins.
-    pub items: Vec<EntityTypeDto>,
-    /// How many were returned. The registry is bounded by a domain rather
-    /// than by corpus size, so this is a single frame with no cursor.
-    pub total: u32,
+    /// Types ascending by `type_qname`. Where a space's own overlay, the
+    /// tenant's base and the built-ins share a name, the narrowest scope's
+    /// type is the one listed.
+    pub data: Vec<EntityTypeDto>,
+    /// The page's continuation.
+    pub meta: ListEntityTypesMetaDto,
 }
 
 impl From<EntityTypeListResponseFrame> for ListEntityTypesResponseDto {
     fn from(f: EntityTypeListResponseFrame) -> Self {
         Self {
-            total: f.total,
-            items: f
+            meta: ListEntityTypesMetaDto {
+                next_cursor: super::next_cursor(&f.next_cursor),
+            },
+            data: f
                 .items
                 .into_iter()
                 .map(|i| EntityTypeDto {
@@ -1630,5 +1679,95 @@ impl From<EntityTypeListResponseFrame> for ListEntityTypesResponseDto {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod entity_type_list_tests {
+    use super::*;
+    use brain_db_sdk::wire::types::EntityTypeListItem;
+
+    fn list(raw: &str) -> Result<EntityTypeListRequest, String> {
+        let pairs: serde_json::Map<String, serde_json::Value> = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), serde_json::Value::from(value))
+            })
+            .collect();
+        let query: ListEntityTypesQuery =
+            serde_json::from_value(pairs.into()).map_err(|error| error.to_string())?;
+        query
+            .into_request()
+            .map_err(|error| error.message().to_owned())
+    }
+
+    #[test]
+    fn entity_types_default_to_fifty_from_the_first_page() {
+        let request = list("").expect("defaults");
+        assert_eq!(request.limit, 50);
+        assert_eq!(request.cursor, Vec::<u8>::new());
+        assert!(request.act_as.is_none());
+    }
+
+    #[test]
+    fn entity_types_limit_and_cursor_are_validated() {
+        assert_eq!(list("limit=1").expect("lower bound").limit, 1);
+        assert_eq!(
+            list("limit=1000").expect("upper bound").limit,
+            ENTITY_TYPE_LIST_MAX_LIMIT
+        );
+        for raw in ["limit=0", "limit=1001"] {
+            assert_eq!(list(raw).expect_err(raw), "limit: must be in 1..=1000");
+        }
+        assert_eq!(
+            list("limit=many").expect_err("text"),
+            "limit: must be an unsigned integer"
+        );
+        assert_eq!(
+            list("cursor=61636d653a446576696365").expect("hex").cursor,
+            b"acme:Device".to_vec()
+        );
+        for raw in ["cursor=", "cursor=zz", "cursor=abc"] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "cursor: must be a hex continuation token"
+            );
+        }
+        let unknown = list("total=1").expect_err("unknown parameter");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+    }
+
+    #[test]
+    fn entity_types_page_omits_the_cursor_on_the_last_page() {
+        let page = |next_cursor| {
+            serde_json::to_value(ListEntityTypesResponseDto::from(
+                EntityTypeListResponseFrame {
+                    items: vec![EntityTypeListItem {
+                        entity_type_id: 7,
+                        type_qname: "acme:Device".into(),
+                        declared: true,
+                        created_at_unix_nanos: 9,
+                    }],
+                    next_cursor,
+                },
+            ))
+            .unwrap()
+        };
+        let row = serde_json::json!({
+            "entity_type_id": 7,
+            "type_qname": "acme:Device",
+            "declared": true,
+            "created_at_unix_nanos": 9
+        });
+        assert_eq!(
+            page(Vec::new()),
+            serde_json::json!({"data": [row], "meta": {}})
+        );
+        assert_eq!(
+            page(b"acme:Device".to_vec()),
+            serde_json::json!({"data": [row], "meta": {"next_cursor": "61636d653a446576696365"}})
+        );
     }
 }
