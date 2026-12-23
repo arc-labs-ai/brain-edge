@@ -321,6 +321,14 @@
           "name": "at",
           "serde": {},
           "shape": "opt(int)"
+        },
+        {
+          "name": "queued_at",
+          "serde": {
+            "default": true,
+            "skip_serializing_if": "Option::is_none"
+          },
+          "shape": "opt(int)"
         }
       ]
     },

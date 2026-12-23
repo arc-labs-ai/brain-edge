@@ -208,6 +208,9 @@ define_data_routes! {
                 .get(handlers::memory::list)
                 .delete(handlers::memory::forget),
         )
+        // Static segments under /v1/memories, matched before `{id}`.
+        .route("/v1/memories/feedback", post(handlers::memory::feedback))
+        .route("/v1/memories/speakers", get(handlers::memory::speakers))
         .route("/v1/memories/{id}", get(handlers::memory::detail))
         .route("/v1/memories/{id}/inspect", get(handlers::memory::inspect))
         .route("/v1/memories/{id}/history", get(handlers::memory::history))

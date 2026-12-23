@@ -96,6 +96,8 @@ pub const ROUTE_LABELS: &[&str] = &[
     "/v1/sessions",
     "/v1/sessions/{id}",
     "/v1/subscribe",
+    "/v1/memories/feedback",
+    "/v1/memories/speakers",
     "/health/live",
     "/health/ready",
     "/metrics",
@@ -147,10 +149,12 @@ pub fn route_index(path: &str) -> usize {
         "/v1/sessions" => 38,
         "/v1/sessions/{id}" => 39,
         "/v1/subscribe" => 40,
-        "/health/live" => 41,
-        "/health/ready" => 42,
-        "/metrics" => 43,
-        _ => 44,
+        "/v1/memories/feedback" => 41,
+        "/v1/memories/speakers" => 42,
+        "/health/live" => 43,
+        "/health/ready" => 44,
+        "/metrics" => 45,
+        _ => 46,
     }
 }
 
@@ -269,6 +273,9 @@ mod tests {
         assert_eq!(ROUTE_LABELS.last(), Some(&"other"));
         for (index, label) in ROUTE_LABELS.iter().enumerate() {
             assert!(!ROUTE_LABELS[..index].contains(label));
+            if *label != "other" {
+                assert_eq!(route_index(label), index, "{label}");
+            }
         }
     }
 

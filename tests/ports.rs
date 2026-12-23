@@ -70,6 +70,12 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
     ("POST", "/v1/memories/1/supersede", Some(r#"{"text":"x"}"#)),
     ("POST", "/v1/memories/1/restore", None),
     ("POST", "/v1/memories/1/reextract", None),
+    (
+        "POST",
+        "/v1/memories/feedback",
+        Some(r#"{"items":[{"memory_id":"1","verdict":"used"}]}"#),
+    ),
+    ("GET", "/v1/memories/speakers", None),
     ("POST", "/v1/recall", Some(r#"{"query":"x"}"#)),
     (
         "POST",
@@ -356,8 +362,8 @@ async fn the_route_table_covers_the_whole_surface() {
     //
     // Both consts up front: clippy's `items_after_statements` (denied here)
     // will not have a `const` introduced partway down a function body.
-    const REGISTERED_PATHS: usize = 51;
-    const SERVED_COMBOS: usize = 68;
+    const REGISTERED_PATHS: usize = 53;
+    const SERVED_COMBOS: usize = 70;
 
     let router_src = include_str!("../src/app/mod.rs");
     let registrations = router_src.matches(".route(").count();
@@ -472,7 +478,8 @@ fn every_request_carrying_act_as_is_scoped() {
         return;
     };
 
-    // Collect `pub struct X { … pub act_as: … }` across the file.
+    // Collect `pub struct X { … act_as: … }` across the file, public field or
+    // private. A private struct (a decode helper) is never a request type.
     let mut carries_act_as: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
     for line in types_rs.lines() {
@@ -482,7 +489,9 @@ fn every_request_carrying_act_as_is_scoped() {
                 .split([' ', '{', '<', '(', ';'])
                 .next()
                 .map(str::to_string);
-        } else if t.starts_with("pub act_as:") {
+        } else if t.starts_with("struct ") {
+            current = None;
+        } else if t.starts_with("pub act_as:") || t.starts_with("act_as:") {
             if let Some(name) = current.take() {
                 carries_act_as.push(name);
             }
@@ -501,14 +510,23 @@ fn every_request_carrying_act_as_is_scoped() {
         .map(|(inner, _)| inner)
         .expect("src/port/scoped.rs must invoke impl_scoped!");
 
+    // A request with private fields is scoped by a hand-written
+    // `impl Scoped for X` that calls its own setter.
     let missing: Vec<&String> = carries_act_as
         .iter()
         .filter(|name| {
             !list
                 .lines()
                 .any(|l| l.trim().trim_end_matches(',') == name.as_str())
+                && !scoped_rs.contains(&format!("impl Scoped for {name} {{"))
         })
         .collect();
+    assert!(
+        carries_act_as
+            .iter()
+            .any(|name| name == "MemoryFeedbackRequest"),
+        "the private-field request is no longer seen, so the parse narrowed"
+    );
     assert!(
         missing.is_empty(),
         "these requests carry `act_as` but are not Scoped, so they would run as \

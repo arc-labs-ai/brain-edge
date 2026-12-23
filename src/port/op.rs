@@ -36,6 +36,8 @@ ops! {
     Recall => "recall",
     MemoryList => "memory_list",
     MemoryInspect => "memory_inspect",
+    MemoryFeedback => "memory_feedback",
+    MemorySpeakers => "memory_speakers",
     Forget => "forget",
     Subscribe => "subscribe",
     // reasoning

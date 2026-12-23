@@ -521,8 +521,8 @@ pub struct SubscriptionEventDto {
     /// Decimal string: a memory id exceeds the JS safe-integer range.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_id: Option<String>,
-    /// Session ID as a decimal string.
-    pub session_id: String,
+    /// Session ID as a decimal string; `null` when the event carries no session.
+    pub session_id: Option<String>,
     pub text: String,
     pub kind: MemoryKindDto,
     pub salience: f32,
@@ -546,7 +546,7 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
         Self {
             event_type: event_type_str(e.event_type),
             memory_id: e.memory_id.map(|id| id.to_string()),
-            session_id: e.session_id.to_string(),
+            session_id: crate::dto::session::row_session_id(e.session_id),
             text: e.text,
             kind: MemoryKindDto::from(e.kind),
             salience: e.salience,

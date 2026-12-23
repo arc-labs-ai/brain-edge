@@ -33,20 +33,21 @@ use brain_db_sdk::wire::types::{
     EntityTombstoneRequest, EntityTypeListRequest, EntityUnmergeRequest, EntityUpdateRequest,
     ExtractorListRequest, ForgetRequest, GetCapabilitiesRequest, GraphFetchRequest, LinkRequest,
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
-    LlmCredentialVerifyRequest, MaterializeProceduralRequest, MemoryGetRequest,
-    MemoryHistoryRequest, MemoryInspectRequest, MemoryListRequest, MemoryRelatedRequest,
-    MemorySimilarRequest, MemorySupersedeRequest, PlanRequest, QueryExplainRequest,
-    QueryTraceRequest, ReasonRequest, RecallRequest, ReceiptLookupRequest, ReextractRequest,
-    RelationCreateRequest, RelationGetRequest, RelationListFromRequest, RelationListToRequest,
-    RelationSupersedeRequest, RelationTombstoneRequest, RelationTraverseRequest, RestoreRequest,
-    SchemaDropRequest, SchemaGetRequest, SchemaListRequest, SchemaReplaceRequest,
-    SchemaUploadRequest, SchemaValidateRequest, SessionCreateRequest, SessionDeleteRequest,
-    SessionGetRequest, SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest,
-    SpaceListRequest, SpaceStateRequest, SpaceStatusRequest, StatementCreateRequest,
-    StatementGetRequest, StatementHistoryRequest, StatementListRequest,
-    StatementResolveConflictRequest, StatementRetierRequest, StatementRetractRequest,
-    StatementSupersedeRequest, StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest,
-    TxnBeginRequest, UnlinkRequest,
+    LlmCredentialVerifyRequest, MaterializeProceduralRequest, MemoryFeedbackRequest,
+    MemoryGetRequest, MemoryHistoryRequest, MemoryInspectRequest, MemoryListRequest,
+    MemoryRelatedRequest, MemorySimilarRequest, MemorySpeakersRequest, MemorySupersedeRequest,
+    PlanRequest, QueryExplainRequest, QueryTraceRequest, ReasonRequest, RecallRequest,
+    ReceiptLookupRequest, ReextractRequest, RelationCreateRequest, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
+    RelationTombstoneRequest, RelationTraverseRequest, RestoreRequest, SchemaDropRequest,
+    SchemaGetRequest, SchemaListRequest, SchemaReplaceRequest, SchemaUploadRequest,
+    SchemaValidateRequest, SessionCreateRequest, SessionDeleteRequest, SessionGetRequest,
+    SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
+    SpaceStateRequest, SpaceStatusRequest, StatementCreateRequest, StatementGetRequest,
+    StatementHistoryRequest, StatementListRequest, StatementResolveConflictRequest,
+    StatementRetierRequest, StatementRetractRequest, StatementSupersedeRequest,
+    StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest, TxnBeginRequest,
+    UnlinkRequest,
 };
 
 /// A wire request that can be run on behalf of a tenant other than the one the
@@ -100,6 +101,7 @@ impl_scoped!(
     MemoryListRequest,
     MemoryRelatedRequest,
     MemorySimilarRequest,
+    MemorySpeakersRequest,
     MemorySupersedeRequest,
     RestoreRequest,
     ReextractRequest,
@@ -163,3 +165,12 @@ impl_scoped!(
     EmbedCredentialGetRequest,
     EmbedCredentialDeleteRequest,
 );
+
+// A request whose fields are private keeps its bounds through its own setter.
+// `every_request_carrying_act_as_is_scoped` in `tests/ports.rs` accepts an
+// `impl Scoped for` here in place of a name in `impl_scoped!`.
+impl Scoped for MemoryFeedbackRequest {
+    fn set_act_as(&mut self, act_as: Option<ActAs>) {
+        Self::set_act_as(self, act_as);
+    }
+}

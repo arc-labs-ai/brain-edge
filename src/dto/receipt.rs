@@ -47,6 +47,8 @@ const OPERATIONS: &[(Opcode, &str)] = &[
     (Opcode::UnlinkReq, "unlink"),
     (Opcode::MemoryListReq, "memory_list"),
     (Opcode::MemoryInspectReq, "memory_inspect"),
+    (Opcode::MemoryFeedbackReq, "memory_feedback"),
+    (Opcode::MemorySpeakersReq, "memory_speakers"),
     (Opcode::EncodeVectorDirectReq, "encode_vector_direct"),
     (Opcode::SubscribeReq, "subscribe"),
     (Opcode::UnsubscribeReq, "unsubscribe"),

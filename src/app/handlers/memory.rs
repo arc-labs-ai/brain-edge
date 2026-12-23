@@ -16,6 +16,7 @@ use crate::app::telemetry::{
     Metadata, ReceiptJson, call_options, call_options_with_client_request_id, split_answer,
 };
 use crate::dto::DecimalU64;
+use crate::dto::feedback::{MemoryFeedbackBody, MemoryFeedbackResponseDto};
 use crate::dto::memory::{
     EncodeBody, EncodeResponseDto, EncodeVectorBody, ForgetBody, ForgetResponseDto,
     MaterializeProceduralBody, MaterializeProceduralResponseDto, MemoryDetailDto,
@@ -26,6 +27,7 @@ use crate::dto::memory::{
     SourceContextDto,
 };
 use crate::dto::parse_memory_id;
+use crate::dto::speaker::{MemorySpeakersPageDto, MemorySpeakersQuery};
 use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 use crate::state::EdgeState;
@@ -176,6 +178,45 @@ pub async fn reextract(
         MemoryReextractResponseDto::from(response),
         &metadata,
     ))
+}
+
+/// `POST /v1/memories/feedback` — record the caller's verdicts on memories a
+/// recall returned. A replay with the same `Idempotency-Key` counts once.
+pub async fn feedback(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<MemoryFeedbackBody>,
+) -> Result<Response, ApiError> {
+    let mut request = body.into_request()?;
+    let ident = state.resolve(&headers).await?;
+    ident.require_encode_subject()?;
+    ident.scope(&mut request);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (response, metadata) = split_answer(client.memory_feedback(&request, &options).await)?;
+    Ok(lifecycle_response(
+        MemoryFeedbackResponseDto::from(response),
+        &metadata,
+    ))
+}
+
+/// `GET /v1/memories/speakers` — one page of the speaker names the caller's
+/// space's live memories carry.
+pub async fn speakers(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<MemorySpeakersQuery>,
+) -> Result<Response, ApiError> {
+    let mut request = query.into_request()?;
+    let ident = state.resolve(&headers).await?;
+    ident.scope(&mut request);
+    let client = state.client_for(&ident.credential).await?;
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (page, metadata) = split_answer(client.memory_speakers(&request, &options).await)?;
+    let mut response = Json(MemorySpeakersPageDto::from(page)).into_response();
+    metadata.apply_headers(response.headers_mut());
+    response.extensions_mut().insert(metadata.receipt().clone());
+    Ok(response)
 }
 
 fn lifecycle_response<T: Serialize>(value: T, metadata: &Metadata) -> Response {

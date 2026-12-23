@@ -66,9 +66,10 @@ use super::receipt::{AssertionIdDto, DerivationReceiptDto, InspectPageDto, Inspe
 use super::statement::StatementObjectDto;
 use super::{DecimalU64, hex_decode, hex_encode, parse_memory_id, uuid_string};
 use brain_db_sdk::wire::types::{
-    InspectEntityWire, InspectIndexNameWire, InspectIndexWire, InspectKeywordWire,
-    InspectQuestionWire, InspectRelationStateWire, InspectRelationWire, InspectStatementWire,
-    MemoryInspectInclude, MemoryInspectSection, MemoryInspectSectionName, StatementKindWire,
+    InspectEntityWire, InspectIndexHoldsWire, InspectIndexNameWire, InspectIndexWire,
+    InspectKeywordWire, InspectQuestionWire, InspectRelationStateWire, InspectRelationWire,
+    InspectStatementWire, MemoryHistoryActorKind, MemoryInspectInclude, MemoryInspectSection,
+    MemoryInspectSectionName, StatementKindWire,
 };
 
 // ---- names ----------------------------------------------------------------
@@ -1214,8 +1215,8 @@ pub struct EncodeResponseDto {
     pub lsn: String,
     /// The space the memory was written to, as the deployment names it.
     pub space_id: String,
-    /// Session ID as a decimal string.
-    pub session_id: String,
+    /// Session ID as a decimal string; `null` for a sessionless write.
+    pub session_id: Option<String>,
     pub edges_out_count: u32,
     pub embedding_model_fp: String,
     pub pending_stages: Vec<StageKindDto>,
@@ -1235,7 +1236,7 @@ impl EncodeResponseDto {
         Self {
             lsn: r.lsn.to_string(),
             space_id,
-            session_id: r.session_id.to_string(),
+            session_id: super::session::row_session_id(r.session_id),
             edges_out_count: r.edges_out_count,
             embedding_model_fp: hex_encode(&r.embedding_model_fp),
             pending_stages: r.pending_stages.into_iter().map(Into::into).collect(),
@@ -1397,7 +1398,8 @@ pub struct MemoryHit {
     /// The deployment's name for the memory's space, or `null` if the edge
     /// cannot determine the name.
     pub space_id: Option<String>,
-    pub session_id: String,
+    /// `null` for a sessionless memory.
+    pub session_id: Option<String>,
     pub session_ordinal: Option<u64>,
     pub lifecycle: MemoryLifecycleDto,
     pub counts: Known<MemoryRowCounts>,
@@ -1437,6 +1439,8 @@ pub struct ExchangeMemberDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assertion: Option<PromotedAssertionDto>,
     pub ingested_at: String,
+    /// The creator the turn's source context names; `null` when its write
+    /// declared none.
     pub creator: Option<String>,
     /// What the turn's attachments are described as, in the order they were
     /// supplied. Omitted when it has none or when its text is withheld.
@@ -1969,7 +1973,7 @@ impl MemoryHit {
         Self {
             creator: m.speaker,
             space_id: spaces.name(&m.space_id),
-            session_id: m.session_id.to_string(),
+            session_id: super::session::row_session_id(m.session_id),
             session_ordinal: m.session_ordinal,
             lifecycle: m.lifecycle.into(),
             counts: m.counts,
@@ -2715,7 +2719,8 @@ pub struct MemoryListItemDto {
     pub kind: MemoryKindDto,
     pub speaker: Option<String>,
     pub space_id: String,
-    pub session_id: String,
+    /// `null` for a sessionless memory.
+    pub session_id: Option<String>,
     pub session_ordinal: Option<u64>,
     pub lifecycle: MemoryLifecycleDto,
     /// Brain ingestion time in Unix nanoseconds, as a decimal string.
@@ -2740,7 +2745,7 @@ impl MemoryListItemDto {
             kind: MemoryKindDto::from_byte(m.kind),
             speaker: m.speaker,
             space_id,
-            session_id: m.session_id.to_string(),
+            session_id: super::session::row_session_id(m.session_id),
             session_ordinal: m.session_ordinal,
             lifecycle: m.lifecycle.into(),
             ingested_at: m.ingested_at.to_string(),
@@ -2865,8 +2870,31 @@ pub struct MemoryHistoryEntryDto {
     pub object_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_memory: Option<String>,
+    /// The subject id a `subject` change acted as; absent for any other actor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// `extraction` or `subject`; absent when the change recorded no actor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<MemoryHistoryActorKindDto>,
+}
+
+/// Who made a history change.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryHistoryActorKindDto {
+    /// Brain's extraction derived the change from the memory's text.
+    Extraction,
+    /// A caller's write; `actor` names the subject it acted as.
+    Subject,
+}
+
+impl From<MemoryHistoryActorKind> for MemoryHistoryActorKindDto {
+    fn from(kind: MemoryHistoryActorKind) -> Self {
+        match kind {
+            MemoryHistoryActorKind::Extraction => Self::Extraction,
+            MemoryHistoryActorKind::Subject => Self::Subject,
+        }
+    }
 }
 
 impl From<MemoryHistoryEntry> for MemoryHistoryEntryDto {
@@ -2877,6 +2905,7 @@ impl From<MemoryHistoryEntry> for MemoryHistoryEntryDto {
             object_id: entry.object_id.as_ref().map(uuid_string),
             by_memory: entry.by_memory.map(|id| id.to_string()),
             actor: entry.actor.as_ref().map(uuid_string),
+            actor_kind: entry.actor_kind.map(Into::into),
         }
     }
 }
@@ -3103,7 +3132,8 @@ pub struct MemoryDetailDto {
     pub kind: MemoryKindDto,
     pub speaker: Option<String>,
     pub space_id: String,
-    pub session_id: String,
+    /// `null` for a sessionless memory.
+    pub session_id: Option<String>,
     pub session_ordinal: Option<u64>,
     pub lifecycle: MemoryLifecycleDto,
     /// Brain ingestion time in Unix nanoseconds, as a decimal string.
@@ -3451,6 +3481,40 @@ pub struct InspectIndexDto {
     pub index: InspectIndexNameWire,
     pub state: &'static str,
     pub at: Option<u64>,
+    /// What the index holds for this memory; present once it is settled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<InspectIndexHoldsDto>,
+}
+
+/// What one index holds, shaped by the row's `index`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum InspectIndexHoldsDto {
+    Text { terms: u64, fields: u32 },
+    Meaning { dims: u32 },
+    Question { questions: u64 },
+    Graph { entities: u64, relations: u64 },
+    RelationshipSearch { links: u64 },
+}
+
+impl From<InspectIndexHoldsWire> for InspectIndexHoldsDto {
+    fn from(holds: InspectIndexHoldsWire) -> Self {
+        match holds {
+            InspectIndexHoldsWire::Text { terms, fields } => Self::Text { terms, fields },
+            InspectIndexHoldsWire::Meaning { dims } => Self::Meaning { dims },
+            InspectIndexHoldsWire::Question { questions } => Self::Question { questions },
+            InspectIndexHoldsWire::Graph {
+                entities,
+                relations,
+            } => Self::Graph {
+                entities,
+                relations,
+            },
+            InspectIndexHoldsWire::RelationshipSearch { links } => {
+                Self::RelationshipSearch { links }
+            }
+        }
+    }
 }
 
 impl From<InspectIndexWire> for InspectIndexDto {
@@ -3465,6 +3529,7 @@ impl From<InspectIndexWire> for InspectIndexDto {
             index: row.index,
             state,
             at: row.at,
+            holds: row.holds.map(Into::into),
         }
     }
 }

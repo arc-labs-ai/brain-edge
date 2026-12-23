@@ -29,6 +29,7 @@
 
 mod decimal;
 pub mod entity;
+pub mod feedback;
 pub mod graph;
 pub mod identity;
 pub mod llm_credential;
@@ -41,10 +42,13 @@ pub mod relation;
 pub mod schema;
 pub mod session;
 pub mod space;
+pub mod speaker;
 pub mod statement;
 pub mod subscribe;
 
 use brain_db_sdk::wire::types::WireMemoryId;
+
+use crate::error::ApiError;
 
 pub use decimal::DecimalU64;
 
@@ -194,6 +198,47 @@ pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
             u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "cursor: invalid hex".to_string())
         })
         .collect()
+}
+
+/// A cursor-paged list's `limit` and `cursor` query parameters, as the wire
+/// request's `(limit, cursor)`.
+///
+/// An omitted `limit` is `default`; a sent one must be an unsigned integer in
+/// `1..=max`. An omitted `cursor` is the first page (an empty wire cursor); a
+/// sent one must be the non-empty hex token a previous page returned.
+///
+/// # Errors
+/// `400 request.invalid` naming `limit` or `cursor`.
+pub fn page_query(
+    limit: Option<&str>,
+    cursor: Option<&str>,
+    default: u32,
+    max: u32,
+) -> Result<(u32, Vec<u8>), ApiError> {
+    let limit = limit
+        .map(str::parse::<u32>)
+        .transpose()
+        .map_err(|_| ApiError::invalid_field("limit", "must be an unsigned integer"))?;
+    let limit = bounded("limit", limit, default, max)
+        .map_err(|_| ApiError::invalid_field("limit", &format!("must be in 1..={max}")))?;
+    let cursor = match cursor {
+        None => Vec::new(),
+        Some(raw) => {
+            let invalid = || ApiError::invalid_field("cursor", "must be a hex continuation token");
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            hex_decode(raw).map_err(|_| invalid())?
+        }
+    };
+    Ok((limit, cursor))
+}
+
+/// A page's `meta.next_cursor`: the hex token for the next page, or `None`
+/// when Brain's empty cursor says the list is exhausted.
+#[must_use]
+pub fn next_cursor(cursor: &[u8]) -> Option<String> {
+    (!cursor.is_empty()).then(|| hex_encode(cursor))
 }
 
 /// Parse a canonical UUID string (hyphenated or not) into a raw 16-byte id.

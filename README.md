@@ -80,6 +80,8 @@ subject there, and erasing a subject means destroying that key's data set.
 | `POST`   | `/v1/memories`    | `{ text, source_context?, session?, wait?, allow_duplicates?, client_request_id? }`         | `{ memory_id, was_deduplicated, salience, kind, ingested_at, auto_edges_added, lsn, space_id, session_id, edges_out_count, embedding_model_fp, pending_stages, has_active_schema, processing_lag, trace? }` — optional `session` and returned `memory_id`, `lsn` and `session_id` are decimal strings; `processing_lag` is a JSON number. See [Write acknowledgement](#write-acknowledgement) |
 | `GET`    | `/v1/memories`    | `limit?` (1–100, default 50), `cursor?`, `sort?` (`created`), `dir?` (`desc` default \| `asc`), `q?`, `kinds?`, `state?`, `pipeline?`, `speaker?`, `entity?`, `session?`, `ids?`, `ingested_from?`, `ingested_to?` | `{ data, meta }` — memory rows and pagination metadata. Each row carries `ingested_at` (decimal string, Brain ingestion time) and optional `created_at` (the source's creation time at its stated precision); `ingested_from` and `ingested_to` bound ingestion time in Unix nanoseconds |
 | `DELETE` | `/v1/memories`    | `{ memory_id, hard? }`                     | `{ memory_id, was_already_forgotten, edges_removed, restore_until }` — `restore_until` is the restore deadline in Unix nanoseconds, `null` when there is none |
+| `POST` | `/v1/memories/feedback` | `{ items: [{ memory_id, verdict, statement_id? }] }` — 1–64 items on distinct memories; `verdict` is `used`, `not_used` or `wrong` | `{ recorded, unknown, wrong_claims, recorded_at_unix_nanos }` — see [Feedback and speakers](#feedback-and-speakers) |
+| `GET` | `/v1/memories/speakers` | `limit?` (1–100, default 50), `cursor?` | `{ data: [{ name }], meta: { next_cursor? } }` — the speakers live memories name; see [Feedback and speakers](#feedback-and-speakers) |
 | `GET` | `/v1/memories/{id}` | — | The memory list row plus `text_len`, `lsn`, `stored_at`, `supersedes?`, `superseded_by?`, `restore_until?`, `pipeline` and `source?` — see [Memory lifecycle writes](#memory-lifecycle-writes) |
 | `POST` | `/v1/memories/{id}/supersede` | `{ text, source_context?, session?, client_request_id? }` | `{ memory_id, superseded_id, lsn, pending_stages }` — writes the replacement and retires `{id}` in one transaction |
 | `POST` | `/v1/memories/{id}/restore` | — | `{ memory_id, outcome }` — `outcome` is `restored` or `already_active` |
@@ -587,6 +589,29 @@ queued `queued`, and changes nothing. The same key with a different request is
 | Restore | `400 request.malformed` for an invalid memory ID. `409 memory.hard_forgotten`, `409 memory.restore_window_closed` |
 | Reextract | `400 request.malformed` for an invalid memory ID. `409 memory.forgotten` |
 | Encode | `400 request.invalid` for `client_request_id` |
+
+### Feedback and speakers
+
+`POST /v1/memories/feedback` records what the caller did with memories a
+recall returned: `used`, `not_used` or `wrong`. A verdict feeds Brain's
+ranking; it changes no memory and no claim. `wrong` answers with
+`wrong_claims`, the statement UUIDs the memory evidences, for the caller to
+supersede or retract. `recorded` counts the verdicts applied; `unknown` names,
+as decimal ids, the memories the space does not hold, whose verdicts were not
+recorded. An empty list, more than 64 items or a memory named twice is
+`400 request.invalid` naming `items`; a malformed `memory_id` or
+`statement_id` is `400 request.invalid` naming `items[i].memory_id` or
+`items[i].statement_id`; an unknown `verdict` or field is
+`422 validation.failed`. A delegated call needs `X-Brain-Subject`, as the
+memory writes do. Requires the ENCODE permission. A replay with the same
+`Idempotency-Key` counts once and answers the first `recorded_at_unix_nanos`.
+
+`GET /v1/memories/speakers` pages through the speaker names the space's live
+memories carry. Each `name` is exactly what `GET /v1/memories?speaker=`
+accepts. The order is stable and carries no meaning; a page can hold fewer
+than `limit` names and still carry `next_cursor`. `next_cursor` is absent on
+the last page. A `limit` outside 1–100 or a cursor that is not hex is
+`400 request.invalid`. Requires the same permission as `GET /v1/memories`.
 
 Each lifecycle problem also carries `lifecycle_reason` (`already_superseded`,
 `forgotten`, `hard_forgotten` or `restore_window_closed`) and the native
