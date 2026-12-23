@@ -444,6 +444,29 @@
       },
       "source": "relation"
     },
+    "RoleReferenceView": {
+      "fields": [
+        {
+          "name": "span",
+          "serde": {},
+          "shape": "opt(Span)"
+        },
+        {
+          "name": "label",
+          "serde": {},
+          "shape": "ReferenceLabelView"
+        },
+        {
+          "name": "resolution",
+          "serde": {},
+          "shape": "ReferenceResolutionView"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
+    },
     "SlotDowngradeView": {
       "fields": [
         {
@@ -853,6 +876,32 @@
         }
       ]
     },
+    "DeclaredAgentView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Creator"
+        },
+        {
+          "name": "SegmentCreator"
+        },
+        {
+          "name": "Audience"
+        },
+        {
+          "name": "AudienceGroup"
+        },
+        {
+          "name": "Organization"
+        },
+        {
+          "name": "Source"
+        }
+      ]
+    },
     "DetectFailure": {
       "serde": {
         "rename_all": "snake_case"
@@ -919,6 +968,17 @@
         },
         {
           "name": "Qualifier"
+        }
+      ]
+    },
+    "IdentityRuleView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "ShortForm"
         }
       ]
     },
@@ -1281,6 +1341,9 @@
         },
         {
           "name": "Recommended"
+        },
+        {
+          "name": "Asked"
         }
       ]
     },
@@ -1310,6 +1373,39 @@
         },
         {
           "name": "Open"
+        }
+      ]
+    },
+    "PremiseBasisWire": {
+      "serde": {
+        "deny_unknown_fields": true,
+        "rename_all": "snake_case",
+        "tag": "basis"
+      },
+      "source": "memory",
+      "variants": [
+        {
+          "fields": [
+            {
+              "name": "agent",
+              "serde": {},
+              "shape": "DeclaredAgentView"
+            }
+          ],
+          "name": "Declared"
+        },
+        {
+          "fields": [
+            {
+              "name": "label",
+              "serde": {},
+              "shape": "opt(ReferenceLabelView)"
+            }
+          ],
+          "name": "Composer"
+        },
+        {
+          "name": "Unrecorded"
         }
       ]
     },
@@ -1437,6 +1533,74 @@
         }
       ]
     },
+    "ReferenceLabelView": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Speaker"
+        },
+        {
+          "name": "Addressee"
+        },
+        {
+          "name": "Reader"
+        },
+        {
+          "name": "SpeakerGroup"
+        },
+        {
+          "name": "Narrator"
+        },
+        {
+          "name": "Named"
+        },
+        {
+          "name": "ProForm"
+        },
+        {
+          "name": "Described"
+        }
+      ]
+    },
+    "ReferenceResolutionView": {
+      "serde": {
+        "deny_unknown_fields": true,
+        "rename_all": "snake_case",
+        "tag": "basis"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "fields": [
+            {
+              "name": "agent",
+              "serde": {},
+              "shape": "DeclaredAgentView"
+            }
+          ],
+          "name": "Declared"
+        },
+        {
+          "name": "Composer"
+        },
+        {
+          "fields": [
+            {
+              "name": "rule",
+              "serde": {},
+              "shape": "IdentityRuleView"
+            }
+          ],
+          "name": "Identity"
+        },
+        {
+          "name": "Unresolved"
+        }
+      ]
+    },
     "SchemaRederivationState": {
       "serde": {
         "rename_all": "snake_case"
@@ -1550,13 +1714,18 @@
   "sources": {
     "assertion": {
       "path": "crates/brain-protocol/src/ops/assertion_read.rs",
-      "revision": "051f436286390eabf9682bd8606e9432068317ba",
-      "sha256": "ec052e8d976cd86bfc35a321822deaa986388fe7d4f52b2196eab2d293ca7380"
+      "revision": "7eaff3a71d9a801bb6375a29bf965ec77fbbe214",
+      "sha256": "64837e3d0e4073dea72b83d00f7b473dac628094acdecdfc870dfc239fd72757"
     },
     "assertion_path": {
       "path": "crates/brain-core/src/nodes/assertion_derivation/field_path.rs",
       "revision": "b62faa98b50001c33f037dfcb2eff716c20d53a4",
       "sha256": "c6a1cef1b629ba3e4281d406a13993be6d8c99c15ab8ce2d6d6156439435c130"
+    },
+    "memory": {
+      "path": "crates/brain-protocol/src/ops/memory.rs",
+      "revision": "7eaff3a71d9a801bb6375a29bf965ec77fbbe214",
+      "sha256": "458e12e98a80df6646f3c42059f3d3df28ea5a0e0d90ab3bb19296a48a6ff604"
     },
     "relation": {
       "path": "crates/brain-core/src/nodes/relation.rs",

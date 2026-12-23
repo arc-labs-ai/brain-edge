@@ -1070,6 +1070,7 @@ fn cited_rack_quantity(
             end: unit_span.end,
         }),
         schema_role: None,
+        reference: None,
         label: None,
         question: None,
         purpose: None,
@@ -1180,6 +1181,7 @@ fn asserted_event_row(
                 })),
                 citation: Citation::Span(time_span),
                 schema_role: None,
+                reference: None,
                 label: None,
                 question: None,
                 purpose: None,
@@ -4493,8 +4495,8 @@ fn assert_inspected_assertions(
             },
             "roles": [],
             "circumstances": [
-                {"slot": "quantity", "value": {"quantity": quantity}, "citation": {"span": {"start": 35, "end": 42}}},
-                {"slot": "time", "value": {"time": time}, "citation": {"span": {"start": 43, "end": 51}}}
+                {"slot": "quantity", "value": {"quantity": quantity}, "citation": {"span": {"start": 35, "end": 42}}, "reference": null},
+                {"slot": "time", "value": {"time": time}, "citation": {"span": {"start": 43, "end": 51}}, "reference": null}
             ],
             "polarity": "positive", "modality": "actual", "recurrence": "single",
             "property": {"name": "rack count", "values": "one"},

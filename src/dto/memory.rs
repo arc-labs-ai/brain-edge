@@ -9,7 +9,10 @@
 #![allow(missing_docs)]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use brain_db_sdk::wire::types::{AgentKindWire, PremiseStateWire, PremiseWire};
+use brain_db_sdk::wire::types::{
+    AgentKindWire, PremiseBasisWire, PremiseClaimWire, PremiseContradictionWire,
+    PremiseExtractionWire, PremiseMemoryWire, PremiseStateWire, PremiseUnknownWire, PremiseWire,
+};
 use brain_db_sdk::wire::types::{
     AnchorOffsetView, AnchorRelation, AssertionFallbackView, AssertionFillerView,
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
@@ -17,8 +20,9 @@ use brain_db_sdk::wire::types::{
     AssertionTimeView, AssertionValueView, Attachment, AttributionAgent, AttributionBasis,
     AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
     PromotedAssertion, PromotedTime, QuantityOfView, QuantityRefView, QuantitySpans, QuantityUnit,
-    QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, SegmentSource, Source,
-    SourceContext, SourceKindWire, Span, StructuralSlot, TimePoint, TimePrecision, Zone,
+    QuantityValue, QuantityView, QuestionView, Recurrence, ReferenceBasis, RoleReferenceView,
+    SegmentSource, Source, SourceContext, SourceKindWire, Span, StructuralSlot, TimePoint,
+    TimePrecision, Zone,
 };
 use brain_db_sdk::wire::types::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EdgeDirectionWire, EdgeView, EmptyReasonWire,
@@ -341,17 +345,31 @@ impl From<RecallDegradedWire> for RecallDegradedDto {
 }
 
 /// Whether the entities a recall query names hold the facts that answer it,
-/// judged by entity id against the subjects of the matching facts.
+/// judged by entity id against the subjects of the matching facts, with the
+/// claims and memories the judgement rests on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecallPremiseDto {
     pub state: PremiseStateDto,
     /// The entity ids the query names, as the recall resolved them.
     pub asked: Vec<String>,
     /// For `supported`, the named entities that hold a matching fact; for
-    /// `contradicted`, the other subjects that hold the fact the query asks
-    /// about; for `contested`, the entities whose facts disagree; empty for
-    /// `no_evidence`.
+    /// `contradicted` by another subject, the other subjects that hold the
+    /// fact the query asks about; for `contested`, the entities whose facts
+    /// disagree; empty otherwise.
     pub found: Vec<String>,
+    /// What contradicts the premise; present exactly when `state` is
+    /// `contradicted`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contradiction: Option<PremiseContradictionDto>,
+    /// Why the premise could not be judged; present exactly when `state` is
+    /// `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<PremiseUnknownDto>,
+    /// The claims the judgement rests on, each with how its subject was
+    /// decided. Empty for `no_evidence` and `unknown`.
+    pub claims: Vec<RecallPremiseClaimDto>,
+    /// Each memory the judgement read, strongest first.
+    pub memories: Vec<RecallPremiseMemoryDto>,
 }
 
 impl From<PremiseWire> for RecallPremiseDto {
@@ -360,6 +378,10 @@ impl From<PremiseWire> for RecallPremiseDto {
             state: premise.state.into(),
             asked: premise.asked.iter().map(uuid_string).collect(),
             found: premise.found.iter().map(uuid_string).collect(),
+            contradiction: premise.contradiction.map(Into::into),
+            unknown: premise.unknown.map(Into::into),
+            claims: premise.claims.into_iter().map(Into::into).collect(),
+            memories: premise.memories.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -367,18 +389,24 @@ impl From<PremiseWire> for RecallPremiseDto {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PremiseStateDto {
-    /// A matching fact has a named entity as its subject.
+    /// A matching fact has a named entity as its subject, bound by a declared
+    /// or model-derived resolution.
     Supported,
-    /// The matching facts hold for other subjects and for none of the named
-    /// entities: the query attributes them wrongly.
+    /// Corroborated evidence conflicts with the premise; `contradiction` says
+    /// how.
     Contradicted,
-    /// No fact matched the query. An intent or an arrangement never supports
-    /// a premise: a premise held only as an intent has no evidence.
+    /// The memories read are settled and no fact matched the query. An
+    /// intent or an arrangement never supports a premise: a premise held only
+    /// as an intent has no evidence.
     NoEvidence,
     /// The answering memories hold facts that affirm the premise and facts
     /// that deny it, and nothing orders them in time. Every hit holding one of
     /// them carries the `contested` hit flag (`0x10`).
     Contested,
+    /// Nothing bound supports or contradicts the premise, and the memories
+    /// read cannot show that nothing matches; `unknown` says why. Unknown is
+    /// neither "no" nor "no evidence".
+    Unknown,
 }
 
 impl From<PremiseStateWire> for PremiseStateDto {
@@ -388,6 +416,130 @@ impl From<PremiseStateWire> for PremiseStateDto {
             PremiseStateWire::Contradicted => Self::Contradicted,
             PremiseStateWire::NoEvidence => Self::NoEvidence,
             PremiseStateWire::Contested => Self::Contested,
+            PremiseStateWire::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// What contradicts a premise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PremiseContradictionDto {
+    /// Another subject, and no named one, holds the fact the query asks
+    /// about; `found` names it.
+    OtherSubject,
+    /// The named subject holds the asked relation with another value, and
+    /// the relation holds one value at a time.
+    Value,
+    /// The named subjects' own claims deny the premise.
+    Denied,
+}
+
+impl From<PremiseContradictionWire> for PremiseContradictionDto {
+    fn from(contradiction: PremiseContradictionWire) -> Self {
+        match contradiction {
+            PremiseContradictionWire::OtherSubject => Self::OtherSubject,
+            PremiseContradictionWire::Value => Self::Value,
+            PremiseContradictionWire::Denied => Self::Denied,
+        }
+    }
+}
+
+/// Why a premise could not be judged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PremiseUnknownDto {
+    /// A memory read states a matching fact whose subject no reference
+    /// resolved.
+    Unresolved,
+    /// A memory read ranking above every settled one has not finished
+    /// extraction.
+    ExtractionPending,
+    /// A memory read ranking above every settled one failed extraction.
+    ExtractionFailed,
+    /// A memory read ranking above every settled one could not be read.
+    ReadFault,
+}
+
+impl From<PremiseUnknownWire> for PremiseUnknownDto {
+    fn from(unknown: PremiseUnknownWire) -> Self {
+        match unknown {
+            PremiseUnknownWire::Unresolved => Self::Unresolved,
+            PremiseUnknownWire::ExtractionPending => Self::ExtractionPending,
+            PremiseUnknownWire::ExtractionFailed => Self::ExtractionFailed,
+            PremiseUnknownWire::ReadFault => Self::ReadFault,
+        }
+    }
+}
+
+/// One claim a premise judgement rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecallPremiseClaimDto {
+    /// The statement id.
+    pub statement: String,
+    /// Decimal id of the memory evidencing the claim.
+    pub memory: String,
+    /// The entity id the claim binds as its subject.
+    pub subject: String,
+    /// How the subject was decided: `declared` with the source-context
+    /// `agent`, `composer` (model-derived) with the reference `label` or
+    /// `null`, or `unrecorded`.
+    pub basis: PremiseBasisWire,
+}
+
+impl From<PremiseClaimWire> for RecallPremiseClaimDto {
+    fn from(claim: PremiseClaimWire) -> Self {
+        Self {
+            statement: uuid_string(&claim.statement),
+            memory: claim.memory.to_string(),
+            subject: uuid_string(&claim.subject),
+            basis: claim.basis,
+        }
+    }
+}
+
+/// One memory a premise judgement read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecallPremiseMemoryDto {
+    /// Decimal memory id.
+    pub memory: String,
+    pub extraction: PremiseExtractionDto,
+    /// The memory's facts bearing on the premise whose subject no reference
+    /// resolved; never evidence.
+    pub unresolved: u32,
+}
+
+impl From<PremiseMemoryWire> for RecallPremiseMemoryDto {
+    fn from(memory: PremiseMemoryWire) -> Self {
+        Self {
+            memory: memory.memory.to_string(),
+            extraction: memory.extraction.into(),
+            unresolved: memory.unresolved,
+        }
+    }
+}
+
+/// Whether a memory's claims could be read as complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PremiseExtractionDto {
+    /// Extraction ended: every claim of the memory is stored.
+    Settled,
+    /// Extraction has not ended, or no pipeline is recorded.
+    Pending,
+    /// Extraction failed: claims may be missing.
+    Failed,
+    /// The memory's claims or assertions could not be read.
+    ReadFault,
+}
+
+impl From<PremiseExtractionWire> for PremiseExtractionDto {
+    fn from(extraction: PremiseExtractionWire) -> Self {
+        match extraction {
+            PremiseExtractionWire::Settled => Self::Settled,
+            PremiseExtractionWire::Pending => Self::Pending,
+            PremiseExtractionWire::Failed => Self::Failed,
+            PremiseExtractionWire::ReadFault => Self::ReadFault,
         }
     }
 }
@@ -1576,14 +1728,17 @@ impl RecallFacetMemberDto {
     }
 }
 
-/// One occurrence of a facet member: a citing memory on one day.
+/// One occurrence of a facet member: a citing memory on one day, or one
+/// undated citing memory.
 #[derive(Debug, Serialize)]
 pub struct RecallFacetOccurrenceDto {
     /// Decimal memory id.
     pub memory_id: String,
     pub session_ordinal: Option<u64>,
-    /// The claim's event time, else the citing memory's record time.
-    pub at_unix_nanos: u64,
+    /// The claim's event time, else when the citing memory happened as its
+    /// source says (a zone-less calendar time read as UTC); `null` when
+    /// neither is known.
+    pub at_unix_nanos: Option<u64>,
     /// The cited text, at most 160 UTF-8 bytes; `null` when the request set
     /// `include_text` to false.
     pub quote: Option<String>,
@@ -3292,6 +3447,9 @@ pub struct AssertionFillerDto {
     citation: Citation,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema_role: Option<Box<str>>,
+    /// The composer's label for the filler's words and how their referent
+    /// was decided; `null` when the composer labels no words for it.
+    reference: Option<RoleReferenceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3307,6 +3465,7 @@ impl From<AssertionFillerView> for AssertionFillerDto {
             value: filler.value.into(),
             citation: filler.citation,
             schema_role: filler.schema_role,
+            reference: filler.reference,
             label: filler.label,
             question: filler.question,
             purpose: filler.purpose,
@@ -4618,7 +4777,8 @@ pub struct RecallTraceEmbedDto {
 mod memory_tests {
     use super::*;
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, EncodeResponse, ForgetResponse, MemoryKindWire, MemoryResult,
+        AnswerShapeWire, DeclaredAgentView, EncodeResponse, ForgetResponse, MemoryKindWire,
+        MemoryResult,
     };
 
     #[test]
@@ -4830,6 +4990,86 @@ mod memory_tests {
         .expect("facets fixture")
     }
 
+    /// An occurrence whose citing memory states no time reaches the response
+    /// with a null `at_unix_nanos`, not a zero date.
+    #[test]
+    fn an_undated_facet_occurrence_reads_null() {
+        let mut facets = serde_json::to_value(facet_with_quote("undated")).unwrap();
+        facets[0]["members"][0]["occurrences"][0]["at_unix_nanos"] = serde_json::Value::Null;
+        let facets: brain_db_sdk::wire::types::Facets = serde_json::from_value(facets).unwrap();
+        let json = serde_json::to_value(RecallFacetDto::new(&facets[0], true)).unwrap();
+        assert_eq!(
+            json["members"][0]["occurrences"][0]["at_unix_nanos"],
+            serde_json::Value::Null
+        );
+    }
+
+    /// Each filler carries its reference record: the cited words, the
+    /// composer's label and how the referent was decided; a filler the
+    /// composer labels no words for carries `"reference": null`. An asked
+    /// assertion's modality reads `asked`.
+    #[test]
+    fn an_inspected_filler_carries_its_reference_record() {
+        use brain_db_sdk::wire::types::{
+            IdentityRuleView, ReferenceLabelView, ReferenceResolutionView,
+        };
+        let filler = |reference| AssertionFillerView {
+            slot: StructuralSlot::Subject,
+            value: AssertionValueView::Literal("Nate".into()),
+            citation: Citation::Span(Span { start: 0, end: 4 }),
+            schema_role: None,
+            reference,
+            label: None,
+            question: None,
+            purpose: None,
+        };
+        let cases = [
+            (
+                Some(RoleReferenceView {
+                    span: Some(Span { start: 0, end: 4 }),
+                    label: ReferenceLabelView::Named,
+                    resolution: ReferenceResolutionView::Identity {
+                        rule: IdentityRuleView::ShortForm,
+                    },
+                }),
+                serde_json::json!({
+                    "span": {"start": 0, "end": 4}, "label": "named",
+                    "resolution": {"basis": "identity", "rule": "short_form"}
+                }),
+            ),
+            (
+                Some(RoleReferenceView {
+                    span: None,
+                    label: ReferenceLabelView::Speaker,
+                    resolution: ReferenceResolutionView::Declared {
+                        agent: DeclaredAgentView::SegmentCreator,
+                    },
+                }),
+                serde_json::json!({
+                    "span": null, "label": "speaker",
+                    "resolution": {"basis": "declared", "agent": "segment_creator"}
+                }),
+            ),
+            (
+                Some(RoleReferenceView {
+                    span: Some(Span { start: 0, end: 2 }),
+                    label: ReferenceLabelView::ProForm,
+                    resolution: ReferenceResolutionView::Unresolved,
+                }),
+                serde_json::json!({
+                    "span": {"start": 0, "end": 2}, "label": "pro_form",
+                    "resolution": {"basis": "unresolved"}
+                }),
+            ),
+            (None, serde_json::Value::Null),
+        ];
+        for (reference, expected) in cases {
+            let json = serde_json::to_value(AssertionFillerDto::from(filler(reference))).unwrap();
+            assert_eq!(json.get("reference"), Some(&expected), "{json}");
+        }
+        assert_eq!(serde_json::to_value(Modality::Asked).unwrap(), "asked");
+    }
+
     #[test]
     fn recall_facets_come_from_the_final_frame_and_quote_only_with_text() {
         let mut earlier = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
@@ -5012,6 +5252,21 @@ mod memory_tests {
             state: PremiseStateWire::Contradicted,
             asked: vec![[0x11; 16]],
             found: vec![[0x22; 16], [0x33; 16]],
+            contradiction: Some(PremiseContradictionWire::OtherSubject),
+            unknown: None,
+            claims: vec![PremiseClaimWire {
+                statement: [0x77; 16],
+                memory: 9,
+                subject: [0x22; 16],
+                basis: PremiseBasisWire::Declared {
+                    agent: DeclaredAgentView::Creator,
+                },
+            }],
+            memories: vec![PremiseMemoryWire {
+                memory: 9,
+                extraction: PremiseExtractionWire::Settled,
+                unresolved: 0,
+            }],
         });
         let json =
             serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
@@ -5024,13 +5279,22 @@ mod memory_tests {
                 "found": [
                     "22222222-2222-2222-2222-222222222222",
                     "33333333-3333-3333-3333-333333333333"
-                ]
+                ],
+                "contradiction": "other_subject",
+                "claims": [{
+                    "statement": "77777777-7777-7777-7777-777777777777",
+                    "memory": "9",
+                    "subject": "22222222-2222-2222-2222-222222222222",
+                    "basis": {"basis": "declared", "agent": "creator"}
+                }],
+                "memories": [{"memory": "9", "extraction": "settled", "unresolved": 0}]
             })
         );
         for (state, name) in [
             (PremiseStateWire::Supported, "supported"),
             (PremiseStateWire::NoEvidence, "no_evidence"),
             (PremiseStateWire::Contested, "contested"),
+            (PremiseStateWire::Unknown, "unknown"),
         ] {
             assert_eq!(
                 serde_json::to_value(PremiseStateDto::from(state)).unwrap(),
@@ -5044,6 +5308,80 @@ mod memory_tests {
         ))
         .unwrap();
         assert!(unchecked.get("premise").is_none(), "{unchecked}");
+    }
+
+    /// A premise that cannot be judged reaches the response as `unknown` with
+    /// its reason and the memories read, never as `no_evidence`; a composer
+    /// basis without a label carries an explicit null.
+    #[test]
+    fn recall_reports_an_unknown_premise_with_its_reason_and_the_memories_read() {
+        let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+        frame.premise = Some(PremiseWire {
+            state: PremiseStateWire::Unknown,
+            asked: vec![[0x11; 16]],
+            found: Vec::new(),
+            contradiction: None,
+            unknown: Some(PremiseUnknownWire::ExtractionPending),
+            claims: Vec::new(),
+            memories: vec![
+                PremiseMemoryWire {
+                    memory: 3,
+                    extraction: PremiseExtractionWire::Pending,
+                    unresolved: 0,
+                },
+                PremiseMemoryWire {
+                    memory: 4,
+                    extraction: PremiseExtractionWire::ReadFault,
+                    unresolved: 2,
+                },
+            ],
+        });
+        let json =
+            serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                .unwrap();
+        assert_eq!(
+            json["premise"],
+            serde_json::json!({
+                "state": "unknown",
+                "asked": ["11111111-1111-1111-1111-111111111111"],
+                "found": [],
+                "unknown": "extraction_pending",
+                "claims": [],
+                "memories": [
+                    {"memory": "3", "extraction": "pending", "unresolved": 0},
+                    {"memory": "4", "extraction": "read_fault", "unresolved": 2}
+                ]
+            })
+        );
+        let composer = RecallPremiseClaimDto::from(PremiseClaimWire {
+            statement: [0x01; 16],
+            memory: 5,
+            subject: [0x02; 16],
+            basis: PremiseBasisWire::Composer { label: None },
+        });
+        assert_eq!(
+            serde_json::to_value(composer).unwrap()["basis"],
+            serde_json::json!({"basis": "composer", "label": null})
+        );
+        for (contradiction, name) in [
+            (PremiseContradictionWire::Value, "value"),
+            (PremiseContradictionWire::Denied, "denied"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PremiseContradictionDto::from(contradiction)).unwrap(),
+                name
+            );
+        }
+        for (unknown, name) in [
+            (PremiseUnknownWire::Unresolved, "unresolved"),
+            (PremiseUnknownWire::ExtractionFailed, "extraction_failed"),
+            (PremiseUnknownWire::ReadFault, "read_fault"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(PremiseUnknownDto::from(unknown)).unwrap(),
+                name
+            );
+        }
     }
 
     /// Every enumerated value is a snake_case name and the claims cursor is

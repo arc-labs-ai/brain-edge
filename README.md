@@ -188,7 +188,8 @@ members past the hit limit, from the final frame: at most six facets, each
 `kind` `relation`, `class` or `holds`; each member is `{ claim, occurrences }`,
 the claim shaped as on a hit, with at most eight occurrences
 `{ memory_id, session_ordinal, at_unix_nanos, quote }` (at most 64 across
-the response). `quote`, at most 160 UTF-8 bytes of the citing memory, is null
+the response). `at_unix_nanos` is the claim's event time, else when the citing
+memory happened as its source says (a zone-less time read as UTC), else `null`. `quote`, at most 160 UTF-8 bytes of the citing memory, is null
 when `include_text` is false. A facet lists at most 32 members; `total` is
 the scanned count, equal to the members listed unless `truncated`. `facets`
 is empty when the query binds none.
@@ -200,12 +201,28 @@ unlike an empty space or an over-narrow filter, which answer `unjudged`), and
 populations. Ranking does not change.
 `premise`, when present, says whether the entities the query names hold the
 facts that answer it, judged by entity id: `state` is `supported` (a matching
-fact has a named entity as its subject), `contradicted` (the matching facts
-hold for other subjects and none of the named ones) or `no_evidence` (no fact
-matched); `asked` lists the named entities' UUIDs, and `found` the named
-entities holding a matching fact (`supported`) or the other subjects holding
-it (`contradicted`), empty for `no_evidence`. It is absent for a cell, event
-or scalar answer and for a query that names no known entity.
+fact has a named entity as its subject, bound by a declared or model-derived
+resolution), `contradicted` (corroborated evidence conflicts with the premise),
+`no_evidence` (the memories read are settled and no fact matched), `contested`
+(facts affirm and deny it with nothing ordering them) or `unknown` (nothing
+bound decides it and the memories read cannot show that nothing matches —
+not a "no"). `contradiction`, present exactly when `contradicted`, is
+`other_subject` (another subject holds the fact), `value` (the named subject
+holds another value of a one-valued relation) or `denied` (the named subjects'
+own claims deny it). `unknown`, present exactly when `unknown`, is
+`unresolved` (a matching fact whose subject no reference resolved),
+`extraction_pending`, `extraction_failed` or `read_fault` (a memory ranking
+above every settled one). `asked` lists the named entities' UUIDs, and `found`
+the named entities holding a matching fact (`supported`), the other subjects
+holding it (`contradicted` by `other_subject`) or the disagreeing entities
+(`contested`). `claims` lists `{ statement, memory, subject, basis }` the
+judgement rests on — `basis` is `{ basis: "declared", agent }`,
+`{ basis: "composer", label }` (model-derived; `label` nullable) or
+`{ basis: "unrecorded" }` — and `memories` lists each memory read, strongest
+first, as `{ memory, extraction, unresolved }` with `extraction` `settled`,
+`pending`, `failed` or `read_fault`. Memory ids are decimal strings. `premise`
+is absent for a cell, event or scalar answer and for a query that names no
+known entity.
 Each hit carries:
 
 - Decimal strings `memory_id` and `session_id`, a nullable numeric
@@ -373,7 +390,16 @@ without a quote that names nothing the memory or its source says is left out
 with the admission diagnostic `ungrounded_value` at `facts[i].roles[j].value`.
 A fact another affirmed fact links to with `corrects` or `instead_of` is the
 replaced value: composed `positive`, it is kept `negative` with the diagnostic
-`replaced_value_denied` at `facts[i].polarity`. An assertion's `predicate`
+`replaced_value_denied` at `facts[i].polarity`. Each role and circumstance filler
+carries `reference`: `null` when the composer labels no words for it, else
+`{ span, label, resolution }` — `span` the cited words (`null` for an implied
+subject), `label` `speaker`, `addressee`, `reader`, `speaker_group`,
+`narrator`, `named`, `pro_form` or `described`, and `resolution`
+`{ basis: "declared", agent }` (`creator`, `segment_creator`, `audience`,
+`audience_group`, `organization`, `source`), `{ basis: "composer" }`,
+`{ basis: "identity", rule: "short_form" }` or `{ basis: "unresolved" }`. An
+assertion's `modality` is `asked` when the source asks whether it holds and
+states nothing about it. An assertion's `predicate`
 carries `symmetric`, true when the relation holds the same with its
 participants swapped (`friend`, `married to`). Inspect `statements` items and
 statement reads carry `polarity`: `negative` is a value the subject does not
