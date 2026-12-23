@@ -952,12 +952,15 @@ fn sample_hit_claims() -> brain_db_sdk::wire::types::HitClaims {
     .expect("hit claims fixture")
 }
 
-/// One truncated facet in Brain's native shape: Ada's pets, two scanned and
-/// one listed with one dated, quoted occurrence.
-fn sample_facets() -> brain_db_sdk::wire::types::Facets {
+/// One budget-truncated set in Brain's native shape: Ada's pets, two found
+/// and one listed, with one dated occurrence its quote cites.
+fn sample_sets() -> brain_db_sdk::wire::types::Sets {
     serde_json::from_value(json!([{
         "holder": {"id": vec![17_u8; 16], "name": "Ada", "kind": "person"},
-        "key": {"label": "pet", "kind": "relation"},
+        "spans": [{
+            "readings": [{"label": "pet", "kind": "relation"}],
+            "relaxed": false
+        }],
         "members": [{
             "claim": {
                 "holder": {"id": vec![17_u8; 16], "name": "Ada", "kind": "person"},
@@ -968,16 +971,18 @@ fn sample_facets() -> brain_db_sdk::wire::types::Facets {
                 "event_at_unix_nanos": null, "currency": "ended",
                 "sources": {"count": 0, "first": []}
             },
+            "role": "object",
             "occurrences": [{
                 "memory_id": 171, "session_ordinal": 3,
-                "at_unix_nanos": 1_700_000_000_000_000_000_u64,
-                "quote": "Ada adopted Rex"
-            }]
+                "at_unix_nanos": 1_700_000_000_000_000_000_u64
+            }],
+            "occurrence_total": 1,
+            "evidence": {"quote": {"memory_id": 171, "text": "Ada adopted Rex"}}
         }],
         "total": 2,
-        "truncated": true
+        "truncation": "budget"
     }]))
-    .expect("facets fixture")
+    .expect("sets fixture")
 }
 
 /// Two graph paths in Brain's native shape from Ada: a complete one through
@@ -1589,7 +1594,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete: true,
-            facets: sample_facets(),
+            sets: sample_sets(),
             paths: sample_paths(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Matched,
             premise: None,
@@ -8842,7 +8847,7 @@ async fn passthrough_recall_keeps_every_field() {
     // The hit lives in a space that is not the request's own and that no
     // name Brain lists derives, so its space is unnamed rather than Brain's
     // storage id.
-    // `claims` is asserted by the facets-and-evidence recall test.
+    // `claims` is asserted by the sets-and-evidence recall test.
     let mut first_hit = body["memories"][0].clone();
     assert!(
         first_hit
@@ -8877,7 +8882,7 @@ async fn passthrough_recall_keeps_every_field() {
 }
 
 #[tokio::test]
-async fn recall_carries_the_final_frames_facets_and_the_evidence_a_fault_omitted() {
+async fn recall_carries_the_final_frames_sets_and_the_evidence_a_fault_omitted() {
     let (status, body) = send(
         mock_state().await,
         "POST",
@@ -8919,10 +8924,13 @@ async fn recall_carries_the_final_frames_facets_and_the_evidence_a_fault_omitted
     );
     assert_eq!(body["memories"][1]["claims"], json!([]));
     assert_eq!(
-        body["facets"],
+        body["sets"],
         json!([{
             "holder": {"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"},
-            "key": {"label": "pet", "kind": "relation"},
+            "spans": [{
+                "readings": [{"label": "pet", "kind": "relation"}],
+                "relaxed": false
+            }],
             "members": [{
                 "claim": {
                     "holder": {"id": "11111111-1111-1111-1111-111111111111", "name": "Ada", "kind": "person"},
@@ -8933,19 +8941,21 @@ async fn recall_carries_the_final_frames_facets_and_the_evidence_a_fault_omitted
                     "event_at_unix_nanos": null, "currency": "ended",
                     "sources": {"count": 0, "first": []}
                 },
+                "role": "object",
                 "occurrences": [{
                     "memory_id": "171", "session_ordinal": 3,
-                    "at_unix_nanos": 1_700_000_000_000_000_000_u64,
-                    "quote": "Ada adopted Rex"
-                }]
+                    "at_unix_nanos": 1_700_000_000_000_000_000_u64
+                }],
+                "occurrence_total": 1,
+                "evidence": {"type": "quote", "memory_id": "171", "text": "Ada adopted Rex"}
             }],
             "total": 2,
-            "truncated": true
+            "truncation": "budget"
         }])
     );
     assert_eq!(
         body["trace"]["diagnostics"]["omitted_evidence"],
-        json!(["facets"])
+        json!(["sets"])
     );
 }
 
@@ -9059,15 +9069,15 @@ async fn recall_text_opt_out_keeps_exchange_identity() {
             "ingested_at": "1", "creator": "Ada", "matched": true
         }])
     );
-    // A facet occurrence quotes the citing memory, so its quote is withheld
-    // with the text; the claim and the occurrence's identity stay.
-    let occurrence = &body["facets"][0]["members"][0]["occurrences"][0];
-    assert_eq!(occurrence["quote"], json!(null));
-    assert_eq!(occurrence["memory_id"], "171");
+    // A set member's quote cites the memory's text, so it is withheld with
+    // the text; the claim and the quoted memory's identity stay.
+    let member = &body["sets"][0]["members"][0];
     assert_eq!(
-        body["facets"][0]["members"][0]["claim"]["subject_text"],
-        "Ada"
+        member["evidence"],
+        json!({"type": "quote", "memory_id": "171", "text": null})
     );
+    assert_eq!(member["occurrences"][0]["memory_id"], "171");
+    assert_eq!(member["claim"]["subject_text"], "Ada");
 }
 
 fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
@@ -9082,7 +9092,7 @@ fn sample_recall_trace() -> brain_db_sdk::wire::types::RecallTrace {
                 }]
             }
         },
-        "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1,"omitted_evidence":["facets"]},
+        "diagnostics": {"lexical_terms":["kettl"],"scorer_promotions":[{"scorer":"claim:lexical","memory_ids":[170]}],"scores":[{"memory_id":170,"before_weight":0.5,"after_weight":0.25,"rank_before_diversity":0,"rank_after_diversity":1}],"graph_seed_ids":[170],"graph_peer_ids":[170],"graph_truncations":1,"omitted_evidence":["sets"]},
         "retrievers": [
             {"name": 1, "lane": "memory_lexical", "status": 0, "status_detail": "", "latency_ms": 0.5, "candidate_count": 1, "candidates": []},
             {"name": 0, "lane": "semantic", "status": 0, "status_detail": "", "latency_ms": 0.25, "candidate_count": 1, "candidates": []},

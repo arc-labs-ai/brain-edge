@@ -90,7 +90,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, facets, paths, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, sets, paths, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -199,18 +199,34 @@ walk of the query's chain of relations stopped at the deadline before its last
 relation, so `paths` includes partial paths stopped at `deadline`; a recall
 also read without the semantic lane reports `semantic_unavailable`. It is
 absent when the recall ran whole.
-`facets` lists, for each holder and key the query binds, the holder's live
-members past the hit limit, from the final frame: at most six facets, each
-`{ holder, key, members, total, truncated }`. `key` is `{ label, kind }` with
-`kind` `relation`, `class` or `holds`; each member is `{ claim, occurrences }`,
-the claim shaped as on a hit, with at most eight occurrences
-`{ memory_id, session_ordinal, at_unix_nanos, quote }` (at most 64 across
-the response). `at_unix_nanos` is the claim's event time, else the start of
-the time its own words cite (its occurred time), else when the citing
-memory happened as its source says (a zone-less time read as UTC), else `null`. `quote`, at most 160 UTF-8 bytes of the citing memory, is null
-when `include_text` is false. A facet lists at most 32 members; `total` is
-the scanned count, equal to the members listed unless `truncated`. `facets`
-is empty when the query binds none.
+`sets` lists, for each holder the query binds, what the holder has under the
+spans its cue binds, past the hit limit, from the final frame, in plan order.
+Each set is `{ holder, spans, members, total, truncation }`. `spans` lists
+every span the cue bound for the holder, in cue order, each
+`{ readings, relaxed, occurrences? }`: `readings` are the ways the span's words
+bound, each `{ label, kind }` with `kind` `relation` (the holder's claims as
+subject), `relation_of` (claims whose object is the holder; the members are
+their subjects), `class` (the holder's values of one entity class) or `holds`
+(everything the holder holds); `relaxed` marks a span the read dropped because
+no set satisfies it beside the others; `occurrences`, absent for holdings and
+facts, is `{ occurrences, open_ended, possibly_restated }`. Members satisfy
+every span not marked `relaxed`. Each member is
+`{ claim, role, occurrences, occurrence_total, evidence }`: the claim shaped as
+on a hit; `role` `object` when the member is what the holder has, `subject`
+when the holder is the claim's object; `occurrences` the earliest
+`{ memory_id, session_ordinal, at_unix_nanos }` that fit, out of
+`occurrence_total`; and `evidence` either `{ type: "hit", rank }`, the
+zero-based rank of the page hit that tells the member, or
+`{ type: "quote", memory_id, text }`, a quote of at most 160 UTF-8 bytes from
+one of the listed occurrences, `text` null when `include_text` is false.
+`at_unix_nanos` is the claim's event time, else when the citing memory
+happened as its source says (a zone-less time read as UTC), else `null`.
+`total` counts every member found. Sets are bounded by the response's encoded
+size, not by a fixed count: an untruncated set lists every member, and
+`truncation` is `null`; otherwise it is `budget` when the byte budget was spent
+(`total` is exact) or `deadline` when the request deadline stopped the read
+(`total` is a lower bound), and covers a member listing fewer occurrences than
+its `occurrence_total` too. `sets` is empty when the query binds none.
 `paths` lists the graph paths the query's chain of relations walked from the
 subjects it binds, from the final frame: at most six, complete paths before
 partial ones, each group by descending `score`; empty when the recall walked no
@@ -332,8 +348,8 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
 `diagnostics` and `occurrence: { seeds, admissions, reached, visited, cap, hop }`.
 `diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
-`facets`) a read fault left out; it is empty when the response carries every
-claim and facet the recall read.
+`sets`) a read fault left out; it is empty when the response carries every
+claim and set the recall read.
 `walk`, present only when the recall planned a chain of relations, is
 `{ depths, refused, cycles_skipped, witness_rejects, stop, reads, elapsed_us,
 slowest_read_us, paths }`: one `{ rows_allowed, rows_read, states_expanded,
@@ -470,7 +486,7 @@ carries `symmetric`, true when the relation holds the same with its
 participants swapped (`friend`, `married to`). Inspect `statements` items and
 statement reads carry `polarity`: `negative` is a value the subject does not
 hold (denied or replaced), never the value it has. Recall `claims` items,
-hit and facet-member `claims` items and graph-enrichment `statements` items, inspect
+hit and set-member `claims` items and graph-enrichment `statements` items, inspect
 `relations` items, `GET /v1/graph` edge `statement` objects and
 `statement_created` change events carry `polarity` too. A `negative` claim is
 never a member of a `singular`, `set` or `contested` answer, and a cell

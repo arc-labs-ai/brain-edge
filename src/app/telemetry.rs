@@ -53,6 +53,7 @@ pub fn call_options_with_client_request_id(
         idempotency_key,
         trace_context,
         client_request_id,
+        timeout_ms: None,
     })
 }
 

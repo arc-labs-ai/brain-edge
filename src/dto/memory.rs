@@ -48,9 +48,10 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
-    EntityRefWire, FacetKeyKindWire, FacetMemberWire, FacetView, HitClaim, PathCompletionWire,
+    EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire, PathCompletionWire,
     PathDirectionWire, PathEdgeWire, PathStopWire, PathView, PropertyCardinalityWire,
-    RecallTraceEvidencePart, RecallTraceWalk, RelationClassWire,
+    RecallTraceEvidencePart, RecallTraceWalk, RelationClassWire, SetMemberWire, SetOccurrencesWire,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -1473,7 +1474,7 @@ impl ExchangeMemberDto {
     }
 }
 
-/// An entity a recall claim or facet names.
+/// An entity a recall claim or set names.
 #[derive(Debug, Serialize)]
 pub struct RecallEntityRefDto {
     pub id: String,
@@ -1693,96 +1694,232 @@ pub struct RecallClaimSourceDto {
     pub session_ordinal: Option<u64>,
 }
 
-/// A facet: the live members one holder has under one key. `total` is the
-/// scanned member count; an untruncated facet lists every member, a
-/// truncated one lists at most 32.
+/// A set: the members one holder has under the spans its cue bound.
+/// Members satisfy every span not marked `relaxed`. `total` counts every
+/// member found; an untruncated set lists all of them, a truncated one lists
+/// fewer and `truncation` says why.
 #[derive(Debug, Serialize)]
-pub struct RecallFacetDto {
+pub struct RecallSetDto {
     pub holder: RecallEntityRefDto,
-    pub key: RecallFacetKeyDto,
-    pub members: Vec<RecallFacetMemberDto>,
+    /// Every span the cue bound for the holder, in cue order.
+    pub spans: Vec<RecallSetSpanDto>,
+    pub members: Vec<RecallSetMemberDto>,
     pub total: u32,
-    pub truncated: bool,
+    /// Why the set lists fewer members than `total`, or a member fewer
+    /// occurrences than its `occurrence_total`; `null` when nothing was cut.
+    pub truncation: Option<RecallSetTruncationDto>,
 }
 
-impl RecallFacetDto {
-    /// One facet; its occurrence quotes only when `include_text`.
+impl RecallSetDto {
+    /// One set; its member quotes carry text only when `include_text`.
     #[must_use]
-    pub fn new(facet: &FacetView, include_text: bool) -> Self {
+    pub fn new(set: &SetView, include_text: bool) -> Self {
         Self {
-            holder: facet.holder().clone().into(),
-            key: RecallFacetKeyDto {
-                label: facet.key().label.clone(),
-                kind: facet.key().kind.into(),
-            },
-            members: facet
+            holder: set.holder().clone().into(),
+            spans: set.spans().iter().cloned().map(Into::into).collect(),
+            members: set
                 .members()
                 .iter()
-                .map(|member| RecallFacetMemberDto::new(member.clone(), include_text))
+                .map(|member| RecallSetMemberDto::new(member, include_text))
                 .collect(),
-            total: facet.total(),
-            truncated: facet.truncated(),
+            total: set.total(),
+            truncation: set.truncation().map(Into::into),
         }
     }
 }
 
-/// What a facet groups its members by.
-#[derive(Debug, Serialize)]
-pub struct RecallFacetKeyDto {
-    /// The relation, class or holds label the facet was read under.
-    pub label: String,
-    pub kind: RecallFacetKeyKindDto,
-}
-
-/// Whether a facet key names one relation sense group, the values of one
-/// entity class, or everything the holder holds.
+/// Why a set lists fewer members, or a member fewer occurrences, than it
+/// has: `budget` when the response's byte budget was spent (`total` is
+/// exact), `deadline` when the request deadline stopped the read (`total` is
+/// a lower bound). A deadline outranks the budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RecallFacetKeyKindDto {
+pub enum RecallSetTruncationDto {
+    Budget,
+    Deadline,
+}
+
+impl From<SetTruncationWire> for RecallSetTruncationDto {
+    fn from(truncation: SetTruncationWire) -> Self {
+        match truncation {
+            SetTruncationWire::Budget => Self::Budget,
+            SetTruncationWire::Deadline => Self::Deadline,
+        }
+    }
+}
+
+/// One cue span of a set: the ways its words bound, and whether the read
+/// dropped it because no set satisfies it beside the others.
+#[derive(Debug, Serialize)]
+pub struct RecallSetSpanDto {
+    pub readings: Vec<RecallSetReadingDto>,
+    pub relaxed: bool,
+    /// The holder's occurrences under the span's readings; absent for
+    /// holdings and facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<RecallSetOccurrencesDto>,
+}
+
+impl From<SetSpanWire> for RecallSetSpanDto {
+    fn from(span: SetSpanWire) -> Self {
+        Self {
+            readings: span.readings.into_iter().map(Into::into).collect(),
+            relaxed: span.relaxed,
+            occurrences: span.occurrences.map(Into::into),
+        }
+    }
+}
+
+/// What the holder's occurrences under a span count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RecallSetOccurrencesDto {
+    /// Distinct occurrences, each counted once however often it was told.
+    pub occurrences: u32,
+    /// Repeating happenings told under the span ("every morning"): when any
+    /// is listed, the number of occurrences is open-ended.
+    pub open_ended: u32,
+    /// Occurrences only their telling keeps apart from an earlier one: told
+    /// in another conversation window with no overlapping stated day, so
+    /// each is possibly a restatement.
+    pub possibly_restated: u32,
+}
+
+impl From<SetOccurrencesWire> for RecallSetOccurrencesDto {
+    fn from(occurrences: SetOccurrencesWire) -> Self {
+        Self {
+            occurrences: occurrences.occurrences,
+            open_ended: occurrences.open_ended,
+            possibly_restated: occurrences.possibly_restated,
+        }
+    }
+}
+
+/// One way a span's words bound.
+#[derive(Debug, Serialize)]
+pub struct RecallSetReadingDto {
+    /// The relation, class or holds label read.
+    pub label: String,
+    pub kind: RecallSetReadingKindDto,
+}
+
+impl From<SetReadingWire> for RecallSetReadingDto {
+    fn from(reading: SetReadingWire) -> Self {
+        Self {
+            label: reading.label,
+            kind: reading.kind.into(),
+        }
+    }
+}
+
+/// How a reading binds: `relation` reads the holder's claims under a
+/// relation with the holder as subject, `relation_of` the claims under a
+/// relation whose object is the holder (the members are their subjects),
+/// `class` the holder's values of one entity class, `holds` everything the
+/// holder holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallSetReadingKindDto {
     Relation,
+    RelationOf,
     Class,
     Holds,
 }
 
-impl From<FacetKeyKindWire> for RecallFacetKeyKindDto {
-    fn from(kind: FacetKeyKindWire) -> Self {
+impl From<SetReadingKindWire> for RecallSetReadingKindDto {
+    fn from(kind: SetReadingKindWire) -> Self {
         match kind {
-            FacetKeyKindWire::Relation => Self::Relation,
-            FacetKeyKindWire::Class => Self::Class,
-            FacetKeyKindWire::Holds => Self::Holds,
+            SetReadingKindWire::Relation => Self::Relation,
+            SetReadingKindWire::RelationOf => Self::RelationOf,
+            SetReadingKindWire::Class => Self::Class,
+            SetReadingKindWire::Holds => Self::Holds,
         }
     }
 }
 
-/// One member of a facet and at most eight of its occurrences.
+/// One member of a set and where it occurred. `occurrence_total` counts
+/// every occurrence the reader may see; `occurrences` lists the earliest of
+/// them, as many as fit the budget.
 #[derive(Debug, Serialize)]
-pub struct RecallFacetMemberDto {
+pub struct RecallSetMemberDto {
     pub claim: RecallHitClaimDto,
-    pub occurrences: Vec<RecallFacetOccurrenceDto>,
+    pub role: RecallMemberRoleDto,
+    pub occurrences: Vec<RecallSetOccurrenceDto>,
+    pub occurrence_total: u32,
+    pub evidence: RecallMemberEvidenceDto,
 }
 
-impl RecallFacetMemberDto {
-    fn new(member: FacetMemberWire, include_text: bool) -> Self {
+impl RecallSetMemberDto {
+    fn new(member: &SetMemberWire, include_text: bool) -> Self {
         Self {
-            claim: member.claim.into(),
+            claim: member.claim().clone().into(),
+            role: member.role().into(),
             occurrences: member
-                .occurrences
-                .into_iter()
-                .map(|occurrence| RecallFacetOccurrenceDto {
+                .occurrences()
+                .iter()
+                .map(|occurrence| RecallSetOccurrenceDto {
                     memory_id: occurrence.memory_id.to_string(),
                     session_ordinal: occurrence.session_ordinal,
                     at_unix_nanos: occurrence.at_unix_nanos,
-                    quote: include_text.then(|| occurrence.quote.into()),
                 })
                 .collect(),
+            occurrence_total: member.occurrence_total(),
+            evidence: RecallMemberEvidenceDto::new(member.evidence(), include_text),
         }
     }
 }
 
-/// One occurrence of a facet member: a citing memory on one day, or one
+/// Which end of its claim a member holds: `object` when the member is what
+/// the holder has, `subject` when the holder is the claim's object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallMemberRoleDto {
+    Object,
+    Subject,
+}
+
+impl From<MemberRoleWire> for RecallMemberRoleDto {
+    fn from(role: MemberRoleWire) -> Self {
+        match role {
+            MemberRoleWire::Object => Self::Object,
+            MemberRoleWire::Subject => Self::Subject,
+        }
+    }
+}
+
+/// Where a member's words can be read, by `type`: `hit` names the
+/// zero-based `rank` of the page hit whose memory tells the member; `quote`
+/// quotes a memory telling it, one of the member's listed occurrences.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecallMemberEvidenceDto {
+    Hit {
+        rank: u32,
+    },
+    Quote {
+        /// Decimal memory id.
+        memory_id: String,
+        /// The cited text, at most 160 UTF-8 bytes; `null` when the request
+        /// set `include_text` to false.
+        text: Option<String>,
+    },
+}
+
+impl RecallMemberEvidenceDto {
+    fn new(evidence: &MemberEvidenceWire, include_text: bool) -> Self {
+        match evidence {
+            MemberEvidenceWire::Hit { rank } => Self::Hit { rank: *rank },
+            MemberEvidenceWire::Quote { memory_id, text } => Self::Quote {
+                memory_id: memory_id.to_string(),
+                text: include_text.then(|| text.as_str().to_owned()),
+            },
+        }
+    }
+}
+
+/// One occurrence of a set member: a citing memory on one day, or one
 /// undated citing memory.
 #[derive(Debug, Serialize)]
-pub struct RecallFacetOccurrenceDto {
+pub struct RecallSetOccurrenceDto {
     /// Decimal memory id.
     pub memory_id: String,
     pub session_ordinal: Option<u64>,
@@ -1790,9 +1927,6 @@ pub struct RecallFacetOccurrenceDto {
     /// source says (a zone-less calendar time read as UTC); `null` when
     /// neither is known.
     pub at_unix_nanos: Option<u64>,
-    /// The cited text, at most 160 UTF-8 bytes; `null` when the request set
-    /// `include_text` to false.
-    pub quote: Option<String>,
 }
 
 /// One graph path a query's chain of relations walked from a subject it
@@ -2266,10 +2400,10 @@ pub struct RecallResponseDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell: Option<RecallCellDto>,
     pub claims: Vec<RecallClaimDto>,
-    /// What each holder the query binds has under each key it binds, past
-    /// the hit limit: at most six facets, with at most 64 occurrences across
-    /// them. Empty when the recall bound none.
-    pub facets: Vec<RecallFacetDto>,
+    /// What each holder the query binds has under the spans its cue binds,
+    /// past the hit limit, in plan order; bounded by the response's encoded
+    /// size. Empty when the recall bound none.
+    pub sets: Vec<RecallSetDto>,
     /// The graph paths the query's chain of relations walked from the
     /// subjects it binds: at most six, complete paths before partial ones,
     /// each group by descending score. Empty when the recall walked no
@@ -2320,7 +2454,7 @@ impl RecallResponseDto {
             emptied_by_state: None,
             cell: None,
             claims: Vec::new(),
-            facets: Vec::new(),
+            sets: Vec::new(),
             paths: Vec::new(),
             claims_next_cursor: None,
             evidence_complete: false,
@@ -2355,10 +2489,10 @@ impl RecallResponseDto {
             response.evidence_complete = frame.evidence_complete;
             response.relevance = frame.relevance.into();
             response.premise = frame.premise.map(Into::into);
-            response.facets = frame
-                .facets
+            response.sets = frame
+                .sets
                 .iter()
-                .map(|facet| RecallFacetDto::new(facet, include_text))
+                .map(|set| RecallSetDto::new(set, include_text))
                 .collect();
             response.paths = frame
                 .paths
@@ -4412,24 +4546,24 @@ pub struct RecallTraceDiagnosticsDto {
     pub graph_peer_ids: Vec<String>,
     pub graph_truncations: u64,
     /// Parts of the response's evidence a read fault left out; empty when
-    /// it carries every claim and facet the recall read.
+    /// it carries every claim and set the recall read.
     pub omitted_evidence: Vec<RecallTraceEvidencePartDto>,
 }
 
 /// A part of a recall response's evidence: the claims on its hits, or its
-/// facets.
+/// sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallTraceEvidencePartDto {
     Claims,
-    Facets,
+    Sets,
 }
 
 impl From<RecallTraceEvidencePart> for RecallTraceEvidencePartDto {
     fn from(part: RecallTraceEvidencePart) -> Self {
         match part {
             RecallTraceEvidencePart::Claims => Self::Claims,
-            RecallTraceEvidencePart::Facets => Self::Facets,
+            RecallTraceEvidencePart::Sets => Self::Sets,
         }
     }
 }
@@ -5194,7 +5328,7 @@ mod memory_tests {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete,
-            facets: brain_db_sdk::wire::types::Facets::default(),
+            sets: brain_db_sdk::wire::types::Sets::default(),
             paths: brain_db_sdk::wire::types::Paths::default(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             premise: None,
@@ -5330,10 +5464,14 @@ mod memory_tests {
         assert_eq!(json["lsn"], "18446744073709551615");
     }
 
-    fn facet_with_quote(label: &str) -> brain_db_sdk::wire::types::Facets {
+    fn set_with_quote(label: &str) -> brain_db_sdk::wire::types::Sets {
         serde_json::from_value(serde_json::json!([{
             "holder": {"id": vec![1_u8; 16], "name": "Ada", "kind": "person"},
-            "key": {"label": label, "kind": "class"},
+            "spans": [{
+                "readings": [{"label": label, "kind": "class"}],
+                "relaxed": false,
+                "occurrences": {"occurrences": 2, "open_ended": 0, "possibly_restated": 1}
+            }],
             "members": [{
                 "claim": {
                     "holder": null, "subject_text": "Ada",
@@ -5343,28 +5481,61 @@ mod memory_tests {
                     "event_at_unix_nanos": null, "currency": "contested",
                     "sources": {"count": 0, "first": []}
                 },
+                "role": "object",
                 "occurrences": [{
-                    "memory_id": 9, "session_ordinal": null,
-                    "at_unix_nanos": 5, "quote": "Ada booked it"
-                }]
+                    "memory_id": 9, "session_ordinal": null, "at_unix_nanos": 5
+                }],
+                "occurrence_total": 3,
+                "evidence": {"quote": {"memory_id": 9, "text": "Ada booked it"}}
             }],
-            "total": 1, "truncated": false
+            "total": 4, "truncation": "deadline"
         }]))
-        .expect("facets fixture")
+        .expect("sets fixture")
     }
 
     /// An occurrence whose citing memory states no time reaches the response
     /// with a null `at_unix_nanos`, not a zero date.
     #[test]
-    fn an_undated_facet_occurrence_reads_null() {
-        let mut facets = serde_json::to_value(facet_with_quote("undated")).unwrap();
-        facets[0]["members"][0]["occurrences"][0]["at_unix_nanos"] = serde_json::Value::Null;
-        let facets: brain_db_sdk::wire::types::Facets = serde_json::from_value(facets).unwrap();
-        let json = serde_json::to_value(RecallFacetDto::new(&facets[0], true)).unwrap();
+    fn an_undated_set_occurrence_reads_null() {
+        let mut sets = serde_json::to_value(set_with_quote("undated")).unwrap();
+        sets[0]["members"][0]["occurrences"][0]["at_unix_nanos"] = serde_json::Value::Null;
+        let sets: brain_db_sdk::wire::types::Sets = serde_json::from_value(sets).unwrap();
+        let json = serde_json::to_value(RecallSetDto::new(&sets[0], true)).unwrap();
         assert_eq!(
             json["members"][0]["occurrences"][0]["at_unix_nanos"],
             serde_json::Value::Null
         );
+    }
+
+    /// A member whose words a page hit already shows names that hit's rank;
+    /// a span with no occurrence count leaves `occurrences` out.
+    #[test]
+    fn a_hit_evidenced_member_names_its_rank() {
+        let mut sets = serde_json::to_value(set_with_quote("pets")).unwrap();
+        sets[0]["members"][0]["evidence"] = serde_json::json!({"hit": {"rank": 2}});
+        sets[0]["spans"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("occurrences");
+        sets[0]["spans"][0]["readings"][0]["kind"] = serde_json::json!("relation_of");
+        sets[0]["members"][0]["role"] = serde_json::json!("subject");
+        sets[0]["truncation"] = serde_json::Value::Null;
+        sets[0]["total"] = serde_json::json!(1);
+        let sets: brain_db_sdk::wire::types::Sets = serde_json::from_value(sets).unwrap();
+        let json = serde_json::to_value(RecallSetDto::new(&sets[0], false)).unwrap();
+        assert_eq!(
+            json["members"][0]["evidence"],
+            serde_json::json!({"type": "hit", "rank": 2})
+        );
+        assert_eq!(json["members"][0]["role"], "subject");
+        assert_eq!(
+            json["spans"][0],
+            serde_json::json!({
+                "readings": [{"label": "pets", "kind": "relation_of"}],
+                "relaxed": false
+            })
+        );
+        assert_eq!(json["truncation"], serde_json::Value::Null);
     }
 
     /// Each filler carries its reference record: the cited words, the
@@ -5434,12 +5605,12 @@ mod memory_tests {
     }
 
     #[test]
-    fn recall_facets_come_from_the_final_frame_and_quote_only_with_text() {
+    fn recall_sets_come_from_the_final_frame_and_quote_only_with_text() {
         let mut earlier = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
         earlier.is_final = false;
-        earlier.facets = facet_with_quote("earlier");
+        earlier.sets = set_with_quote("earlier");
         let mut last = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
-        last.facets = facet_with_quote("final");
+        last.sets = set_with_quote("final");
 
         let json = serde_json::to_value(RecallResponseDto::from_frames(
             vec![earlier.clone(), last.clone()],
@@ -5447,17 +5618,20 @@ mod memory_tests {
             true,
         ))
         .unwrap();
-        assert_eq!(json["facets"].as_array().map(Vec::len), Some(1));
-        let facet = &json["facets"][0];
+        assert_eq!(json["sets"].as_array().map(Vec::len), Some(1));
+        let set = &json["sets"][0];
         assert_eq!(
-            facet["key"],
-            serde_json::json!({"label": "final", "kind": "class"})
+            set["spans"],
+            serde_json::json!([{
+                "readings": [{"label": "final", "kind": "class"}],
+                "relaxed": false,
+                "occurrences": {"occurrences": 2, "open_ended": 0, "possibly_restated": 1}
+            }])
         );
-        assert_eq!(
-            facet["holder"]["id"],
-            "01010101-0101-0101-0101-010101010101"
-        );
-        let member = &facet["members"][0];
+        assert_eq!(set["total"], 4);
+        assert_eq!(set["truncation"], "deadline");
+        assert_eq!(set["holder"]["id"], "01010101-0101-0101-0101-010101010101");
+        let member = &set["members"][0];
         assert_eq!(
             member["claim"]["relation"],
             serde_json::json!({"class": "declared", "label": "owns"})
@@ -5468,8 +5642,16 @@ mod memory_tests {
         );
         assert_eq!(member["claim"]["currency"], "contested");
         assert_eq!(member["claim"]["modality"], "intended");
-        assert_eq!(member["occurrences"][0]["memory_id"], "9");
-        assert_eq!(member["occurrences"][0]["quote"], "Ada booked it");
+        assert_eq!(member["role"], "object");
+        assert_eq!(member["occurrence_total"], 3);
+        assert_eq!(
+            member["occurrences"][0],
+            serde_json::json!({"memory_id": "9", "session_ordinal": null, "at_unix_nanos": 5})
+        );
+        assert_eq!(
+            member["evidence"],
+            serde_json::json!({"type": "quote", "memory_id": "9", "text": "Ada booked it"})
+        );
 
         let withheld = serde_json::to_value(RecallResponseDto::from_frames(
             vec![earlier, last],
@@ -5478,13 +5660,13 @@ mod memory_tests {
         ))
         .unwrap();
         assert_eq!(
-            withheld["facets"][0]["members"][0]["occurrences"][0]["quote"],
+            withheld["sets"][0]["members"][0]["evidence"]["text"],
             serde_json::Value::Null
         );
     }
 
     #[test]
-    fn a_recall_without_facets_or_claims_carries_empty_lists() {
+    fn a_recall_without_sets_or_claims_carries_empty_lists() {
         let json = serde_json::to_value(RecallResponseDto::from_frames(
             vec![recall_frame(
                 AnswerShapeWire::Passages,
@@ -5495,7 +5677,7 @@ mod memory_tests {
             true,
         ))
         .unwrap();
-        assert_eq!(json["facets"], serde_json::json!([]));
+        assert_eq!(json["sets"], serde_json::json!([]));
         assert_eq!(json["memories"][0]["claims"], serde_json::json!([]));
     }
 
@@ -6666,7 +6848,7 @@ mod recall_trace_tests {
             claims_next_cursor: Vec::new(),
             event_result: None,
             evidence_complete: true,
-            facets: brain_db_sdk::wire::types::Facets::default(),
+            sets: brain_db_sdk::wire::types::Sets::default(),
             paths: brain_db_sdk::wire::types::Paths::default(),
             relevance: brain_db_sdk::wire::types::RecallRelevanceWire::Unjudged,
             premise: None,
