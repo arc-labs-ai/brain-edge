@@ -202,10 +202,13 @@ deadline after scoring part of the space, so a memory it did not reach can be
 missing; every returned memory's rank and score are exact.
 `semantic_approximate`: the semantic lane's candidates came from the space's
 approximate index, so a memory the index did not offer can be missing; every
-returned memory was re-read and re-scored exactly. A recall that lost more than
-one part reports the one that lost the most information, in the order
-`semantic_unavailable`, `semantic_partial`, `semantic_approximate`,
-`graph_walk`. It is absent when the recall ran whole.
+returned memory was re-read and re-scored exactly. `slots_partial`: binding the
+query's subject slots against the space's inventory stopped at its share of the
+deadline or its work allowance before every slot was bound, so a memory reached
+only through an unbound slot can be missing; every returned memory's rank and
+score are exact. A recall that lost more than one part reports the one that
+lost the most information, in the order `semantic_unavailable`,
+`semantic_partial`, `slots_partial`, `semantic_approximate`, `graph_walk`. It is absent when the recall ran whole.
 `sets` lists, for each holder the query binds, what the holder has under the
 spans its cue binds, past the hit limit, from the final frame, in plan order.
 Each set is `{ holder, spans, members, total, truncation }`. `spans` lists
@@ -359,10 +362,15 @@ frames_opened, rows_visited, rows_scored, rows_dropped_dead, hits,
 latency_micros, planned }`: `rows_visited` counts the rows the read took from
 the space (every row an exact scan visited, or every candidate an index probe
 re-read), and `planned`, null when the read was not planned from the space's
-statistics, is `{ path, ef, rows, estimate_micros, share_micros, index_wanted }`
-with `path` `exact`, `ann` (the approximate index probed, every candidate
-re-scored exactly) or `exact_bounded` (rows scored exactly until the read's
-share of the deadline ends).
+statistics, is `{ path, regime, ef, rows, estimate_micros, share_micros,
+index_wanted }` with `path` `exact`, `ann` (the approximate index probed, every
+candidate re-scored exactly) or `exact_bounded` (rows scored exactly until the
+read's share of the deadline ends), and `regime` naming which rows feed the
+path: `unfiltered` (every row), `scan_filtered` (an exact scan whose filter
+drops excluded rows), `over_matches` (only the counted matches, scored
+exactly; `rows` is the match count), `match_aware` (the index probes only lists
+holding admitted rows; `rows` is the match count) or `deepened` (the index
+probe deepened by the filter's inverse selectivity, its re-read post-filtered).
 `diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
 `sets`) a read fault left out; it is empty when the response carries every
 claim and set the recall read.

@@ -42,9 +42,9 @@ use brain_db_sdk::wire::types::{
     RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason,
     RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
     RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
-    RecallTraceVectorPath, RecallTraceVectorPlan, ReextractOutcome, ReextractResponse,
-    ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire, ShapeDispositionWire,
-    StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
+    RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime, ReextractOutcome,
+    ReextractResponse, ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire,
+    ShapeDispositionWire, StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
@@ -354,13 +354,20 @@ pub enum RecallDegradedDto {
     /// The semantic lane stopped at the end of its share of the deadline
     /// after scoring part of the space: a memory it did not reach can be
     /// missing from the answer. Every returned memory's rank and score are
-    /// exact. Reported over `semantic_approximate` and `graph_walk`.
+    /// exact. Reported over `slots_partial`, `semantic_approximate` and
+    /// `graph_walk`.
     SemanticPartial,
     /// The semantic lane's candidates came from the space's approximate
     /// index: a memory the index did not offer can be missing from the
     /// answer. Every returned memory was re-read and re-scored exactly.
     /// Reported over `graph_walk`.
     SemanticApproximate,
+    /// Binding the query's subject slots against the space's inventory stopped
+    /// at its share of the deadline or its work allowance before every slot was
+    /// bound: a memory reached only through an unbound slot can be missing from
+    /// the answer. Every returned memory's rank and score are exact. Reported
+    /// over `semantic_approximate` and `graph_walk`.
+    SlotsPartial,
 }
 
 impl From<RecallDegradedWire> for RecallDegradedDto {
@@ -370,6 +377,7 @@ impl From<RecallDegradedWire> for RecallDegradedDto {
             RecallDegradedWire::GraphWalk => Self::GraphWalk,
             RecallDegradedWire::SemanticPartial => Self::SemanticPartial,
             RecallDegradedWire::SemanticApproximate => Self::SemanticApproximate,
+            RecallDegradedWire::SlotsPartial => Self::SlotsPartial,
         }
     }
 }
@@ -5399,11 +5407,14 @@ pub struct RecallTraceSpaceReadDto {
 #[derive(Debug, Serialize)]
 pub struct RecallTraceVectorPlanDto {
     pub path: VectorPathDto,
+    /// Which rows feed the path and how the read's filter is applied.
+    pub regime: VectorRegimeDto,
     /// The probe beam of an `ann` path; `null` on an exact path.
     pub ef: Option<u32>,
-    /// Committed memory rows the plan counted; a transaction's own pending
-    /// writes are scored beside them and not counted. `null` when the plan had
-    /// no row count.
+    /// Committed memory rows the plan counted: the counted matches for an
+    /// `over_matches` or `match_aware` regime, else the space's rows. A
+    /// transaction's own pending writes are scored beside them and not
+    /// counted. `null` when the plan had no row count.
     pub rows: Option<u64>,
     /// The planned cost of the path in microseconds: the whole exact scan
     /// for `exact` and `exact_bounded`, one probe with its re-scores for
@@ -5421,6 +5432,7 @@ impl From<RecallTraceVectorPlan> for RecallTraceVectorPlanDto {
     fn from(p: RecallTraceVectorPlan) -> Self {
         Self {
             path: p.path.into(),
+            regime: p.regime.into(),
             ef: p.ef,
             rows: p.rows,
             estimate_micros: p.estimate_micros,
@@ -5450,6 +5462,36 @@ impl From<RecallTraceVectorPath> for VectorPathDto {
             RecallTraceVectorPath::Exact => Self::Exact,
             RecallTraceVectorPath::Ann => Self::Ann,
             RecallTraceVectorPath::ExactBounded => Self::ExactBounded,
+        }
+    }
+}
+
+/// Which rows feed a planned memory-vector read and how its filter is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorRegimeDto {
+    /// The read admits every row of the path.
+    Unfiltered,
+    /// An exact scan whose filter drops excluded rows.
+    ScanFiltered,
+    /// Only the counted matches are read and scored exactly.
+    OverMatches,
+    /// The index probes only lists holding admitted rows and scores admitted
+    /// keys.
+    MatchAware,
+    /// The index probe is deepened by the filter's inverse selectivity and its
+    /// re-read is post-filtered.
+    Deepened,
+}
+
+impl From<RecallTraceVectorRegime> for VectorRegimeDto {
+    fn from(r: RecallTraceVectorRegime) -> Self {
+        match r {
+            RecallTraceVectorRegime::Unfiltered => Self::Unfiltered,
+            RecallTraceVectorRegime::ScanFiltered => Self::ScanFiltered,
+            RecallTraceVectorRegime::OverMatches => Self::OverMatches,
+            RecallTraceVectorRegime::MatchAware => Self::MatchAware,
+            RecallTraceVectorRegime::Deepened => Self::Deepened,
         }
     }
 }
@@ -6303,6 +6345,7 @@ mod memory_tests {
                 RecallDegradedWire::SemanticApproximate,
                 "semantic_approximate",
             ),
+            (RecallDegradedWire::SlotsPartial, "slots_partial"),
         ] {
             let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
             frame.degraded = Some(wire);
@@ -7417,7 +7460,7 @@ mod recall_trace_tests {
                 total_latency_ms: 1.5,
                 plan_micros: None,
                 plan_stats_micros: None,
-                plan_bind_micros: None,
+                bind_micros: None,
                 fusion: None,
                 assembly: RecallTraceAssembly {
                     graph_only: Vec::new(),
@@ -7789,12 +7832,14 @@ mod recall_trace_tests {
     /// A planned space read carries the rows it visited and the access path
     /// the plan chose, every plan field by name, unknown values as `null`.
     #[test]
-    fn a_planned_space_read_carries_its_path_and_rows_visited() {
+    fn a_planned_space_read_carries_its_path_regime_and_rows_visited() {
         use brain_db_sdk::wire::types::{
             RecallTraceCoverage, RecallTraceReadStrategy, RecallTraceSpaceRead,
-            RecallTraceVectorPath, RecallTraceVectorPlan,
+            RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime,
         };
-        let read = |path: RecallTraceVectorPath, ef: Option<u32>| RecallTraceSpaceRead {
+        let read = |path: RecallTraceVectorPath,
+                    regime: RecallTraceVectorRegime,
+                    ef: Option<u32>| RecallTraceSpaceRead {
             space: [1; 16],
             tip: None,
             coverage: RecallTraceCoverage::Covered,
@@ -7807,6 +7852,7 @@ mod recall_trace_tests {
             latency_micros: 4100,
             planned: Some(RecallTraceVectorPlan {
                 path,
+                regime,
                 ef,
                 rows: Some(300),
                 estimate_micros: Some(9000),
@@ -7817,9 +7863,21 @@ mod recall_trace_tests {
         let mut frame = frame_with_trace();
         if let Some(trace) = frame.trace.as_mut() {
             trace.space_reads = vec![
-                read(RecallTraceVectorPath::ExactBounded, None),
-                read(RecallTraceVectorPath::Ann, Some(64)),
-                read(RecallTraceVectorPath::Exact, None),
+                read(
+                    RecallTraceVectorPath::ExactBounded,
+                    RecallTraceVectorRegime::OverMatches,
+                    None,
+                ),
+                read(
+                    RecallTraceVectorPath::Ann,
+                    RecallTraceVectorRegime::Deepened,
+                    Some(64),
+                ),
+                read(
+                    RecallTraceVectorPath::Exact,
+                    RecallTraceVectorRegime::ScanFiltered,
+                    None,
+                ),
             ];
         }
         let dto = RecallResponseDto::from_frames(
@@ -7834,6 +7892,7 @@ mod recall_trace_tests {
             reads[0]["planned"],
             serde_json::json!({
                 "path": "exact_bounded",
+                "regime": "over_matches",
                 "ef": null,
                 "rows": 300,
                 "estimate_micros": 9000,
@@ -7843,6 +7902,8 @@ mod recall_trace_tests {
         );
         assert_eq!(reads[1]["planned"]["path"], "ann");
         assert_eq!(reads[1]["planned"]["ef"], 64);
+        assert_eq!(reads[1]["planned"]["regime"], "deepened");
         assert_eq!(reads[2]["planned"]["path"], "exact");
+        assert_eq!(reads[2]["planned"]["regime"], "scan_filtered");
     }
 }
