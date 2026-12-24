@@ -366,6 +366,29 @@ share of the deadline ends).
 `diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
 `sets`) a read fault left out; it is empty when the response carries every
 claim and set the recall read.
+
+`diagnostics.relevance` appears when the read recorded a passage relevance
+judgement. It carries `verdict` (`unjudged`, `matched`, or `no_match`),
+the nullable `memory_scale`, `question_scale`, and `statement_scale`, and
+`hits` in recall rank order. Each scale is `{ answering, other, floor }`.
+The first two fields count the measured cosine populations. The nullable
+`floor` is the least measured cosine whose confidence reaches one half.
+Each hit carries a decimal `memory_id`, nullable evidence fields `cosine`,
+`memory`, `question_cosine`, `question`, `statement_cosine`, `statement`, and
+`terms`, plus boolean `structured` and numeric `confidence`. A `no_match`
+trace can carry judged hits even when the response's `memories` is empty.
+
+`diagnostics.multihop` appears when the read recorded multihop diagnostics.
+Its `identity` carries `build_id`, `query_id`, `namespace_id`, `space_id`,
+`generation_id`, `records_frontier`, and an optional `overlay` with
+`transaction_id` and `frontier`. The optional `slots`, `clauses`, `lanes`,
+`dispositions`, `ranks`, `coverage`, and `hydration` sections each carry
+`{ observed, rows, truncated }`. The rows sample slot resolutions, retrieval
+clauses, lane budgets, candidate dispositions, ranks, coverage decisions,
+and hydration outcomes respectively. Memory IDs, including window anchors,
+evidence memory IDs, and witness memory IDs, are decimal strings. UUIDs are
+strings and `query_id` is a 32-digit hexadecimal string.
+
 `walk`, present only when the recall planned a chain of relations, is
 `{ depths, refused, cycles_skipped, witness_rejects, stop, reads, elapsed_us,
 slowest_read_us, paths }`: one `{ rows_allowed, rows_read, states_expanded,

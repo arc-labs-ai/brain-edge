@@ -58,6 +58,14 @@ use brain_db_sdk::wire::types::{
     EnrichedStatement as WireEnrichedStatement, GraphEnrichment as WireGraphEnrichment,
 };
 use brain_db_sdk::wire::types::{InspectCollectionKey, InspectCursor, MemoryInspectRequest};
+use brain_db_sdk::wire::types::{
+    MultihopRecallTrace, RecallTraceAdmission, RecallTraceClause, RecallTraceCosineScale,
+    RecallTraceCoverageDecision, RecallTraceCoverageRow, RecallTraceDisposition,
+    RecallTraceHitEvidence, RecallTraceHydration, RecallTraceHydrationOutcome, RecallTraceIdentity,
+    RecallTraceLane, RecallTraceLaneBudget, RecallTraceOverlay, RecallTraceRanks,
+    RecallTraceRelevance, RecallTraceSlot, RecallTraceSlotResolution, TraceCitation,
+    TraceDocumentKind, TraceEvidenceId, TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::ApiError;
@@ -1602,7 +1610,7 @@ impl From<PropertyCardinalityWire> for RecallPropertyCardinalityDto {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecallClaimValueDto {
-    /// A resolved entity and at most two of its classes (`dog`, `tournament`).
+    /// A resolved entity and at most two of its classes (e.g. `warfarin` as an `anticoagulant`).
     Entity {
         entity: RecallEntityRefDto,
         classes: Vec<String>,
@@ -4557,6 +4565,10 @@ pub struct RecallTraceDiagnosticsDto {
     pub graph_seed_ids: Vec<String>,
     pub graph_peer_ids: Vec<String>,
     pub graph_truncations: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multihop: Option<MultihopRecallTraceDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relevance: Option<RecallTraceRelevanceDto>,
     /// Parts of the response's evidence a read fault left out; empty when
     /// it carries every claim and set the recall read.
     pub omitted_evidence: Vec<RecallTraceEvidencePartDto>,
@@ -4621,7 +4633,402 @@ impl From<RecallTraceDiagnostics> for RecallTraceDiagnosticsDto {
             graph_seed_ids: memory_ids(value.graph_seed_ids),
             graph_peer_ids: memory_ids(value.graph_peer_ids),
             graph_truncations: value.graph_truncations,
+            multihop: value.multihop.map(Into::into),
+            relevance: value.relevance.map(Into::into),
             omitted_evidence: value.omitted_evidence.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceRelevanceDto {
+    verdict: RecallRelevanceDto,
+    memory_scale: Option<RecallTraceCosineScaleDto>,
+    question_scale: Option<RecallTraceCosineScaleDto>,
+    statement_scale: Option<RecallTraceCosineScaleDto>,
+    hits: Vec<RecallTraceHitEvidenceDto>,
+}
+
+impl From<RecallTraceRelevance> for RecallTraceRelevanceDto {
+    fn from(relevance: RecallTraceRelevance) -> Self {
+        Self {
+            verdict: relevance.verdict.into(),
+            memory_scale: relevance.memory_scale.map(Into::into),
+            question_scale: relevance.question_scale.map(Into::into),
+            statement_scale: relevance.statement_scale.map(Into::into),
+            hits: relevance.hits.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceCosineScaleDto {
+    answering: u32,
+    other: u32,
+    floor: Option<f32>,
+}
+
+impl From<RecallTraceCosineScale> for RecallTraceCosineScaleDto {
+    fn from(scale: RecallTraceCosineScale) -> Self {
+        Self {
+            answering: scale.answering,
+            other: scale.other,
+            floor: scale.floor,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceHitEvidenceDto {
+    memory_id: String,
+    cosine: Option<f32>,
+    memory: Option<f32>,
+    question_cosine: Option<f32>,
+    question: Option<f32>,
+    statement_cosine: Option<f32>,
+    statement: Option<f32>,
+    terms: Option<f32>,
+    structured: bool,
+    confidence: f32,
+}
+
+impl From<RecallTraceHitEvidence> for RecallTraceHitEvidenceDto {
+    fn from(hit: RecallTraceHitEvidence) -> Self {
+        Self {
+            memory_id: hit.memory_id.to_string(),
+            cosine: hit.cosine,
+            memory: hit.memory,
+            question_cosine: hit.question_cosine,
+            question: hit.question,
+            statement_cosine: hit.statement_cosine,
+            statement: hit.statement,
+            terms: hit.terms,
+            structured: hit.structured,
+            confidence: hit.confidence,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct MultihopRecallTraceDto {
+    identity: RecallTraceIdentityDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots: Option<RecallTraceSectionDto<RecallTraceSlotDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clauses: Option<RecallTraceSectionDto<RecallTraceClause>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lanes: Option<RecallTraceSectionDto<RecallTraceLaneBudget>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispositions: Option<RecallTraceSectionDto<RecallTraceDispositionDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ranks: Option<RecallTraceSectionDto<RecallTraceRanksDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<RecallTraceSectionDto<RecallTraceCoverageRowDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hydration: Option<RecallTraceSectionDto<RecallTraceHydrationDto>>,
+}
+
+impl From<MultihopRecallTrace> for MultihopRecallTraceDto {
+    fn from(trace: MultihopRecallTrace) -> Self {
+        Self {
+            identity: trace.identity.into(),
+            slots: trace.slots.map(RecallTraceSectionDto::from),
+            clauses: trace.clauses.map(RecallTraceSectionDto::from),
+            lanes: trace.lanes.map(RecallTraceSectionDto::from),
+            dispositions: trace.dispositions.map(RecallTraceSectionDto::from),
+            ranks: trace.ranks.map(RecallTraceSectionDto::from),
+            coverage: trace.coverage.map(RecallTraceSectionDto::from),
+            hydration: trace.hydration.map(RecallTraceSectionDto::from),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceSectionDto<T> {
+    observed: u64,
+    rows: Vec<T>,
+    truncated: bool,
+}
+
+impl<W, T: From<W>> From<TraceSection<W>> for RecallTraceSectionDto<T> {
+    fn from(section: TraceSection<W>) -> Self {
+        Self {
+            observed: section.observed,
+            rows: section.rows.into_iter().map(Into::into).collect(),
+            truncated: section.truncated,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceIdentityDto {
+    build_id: String,
+    query_id: String,
+    namespace_id: String,
+    space_id: String,
+    generation_id: String,
+    records_frontier: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay: Option<RecallTraceOverlayDto>,
+}
+
+impl From<RecallTraceIdentity> for RecallTraceIdentityDto {
+    fn from(identity: RecallTraceIdentity) -> Self {
+        Self {
+            build_id: identity.build_id,
+            query_id: identity.query_id.to_string(),
+            namespace_id: uuid_string(&identity.namespace_id),
+            space_id: uuid_string(&identity.space_id),
+            generation_id: uuid_string(&identity.generation_id),
+            records_frontier: identity.records_frontier,
+            overlay: identity.overlay.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceOverlayDto {
+    transaction_id: String,
+    frontier: u64,
+}
+
+impl From<RecallTraceOverlay> for RecallTraceOverlayDto {
+    fn from(overlay: RecallTraceOverlay) -> Self {
+        Self {
+            transaction_id: uuid_string(&overlay.transaction_id),
+            frontier: overlay.frontier,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RecallTraceSlotDto {
+    Subject {
+        operand: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        direction: Option<EdgeDirectionWire>,
+        resolution: RecallTraceSlotResolutionDto<String>,
+    },
+    Relation {
+        resolution: RecallTraceSlotResolutionDto<u32>,
+    },
+    AnswerType {
+        resolution: RecallTraceSlotResolutionDto<u32>,
+    },
+    Time {
+        resolution: RecallTraceSlotResolutionDto<TraceTimeBounds>,
+    },
+    Shape {
+        resolution: RecallTraceSlotResolutionDto<WantWire>,
+    },
+}
+
+impl From<RecallTraceSlot> for RecallTraceSlotDto {
+    fn from(slot: RecallTraceSlot) -> Self {
+        match slot {
+            RecallTraceSlot::Subject {
+                operand,
+                direction,
+                resolution,
+            } => Self::Subject {
+                operand,
+                direction,
+                resolution: RecallTraceSlotResolutionDto::project(resolution, |entity| {
+                    uuid_string(&entity.0)
+                }),
+            },
+            RecallTraceSlot::Relation { resolution } => Self::Relation {
+                resolution: RecallTraceSlotResolutionDto::project(
+                    resolution,
+                    std::convert::identity,
+                ),
+            },
+            RecallTraceSlot::AnswerType { resolution } => Self::AnswerType {
+                resolution: RecallTraceSlotResolutionDto::project(
+                    resolution,
+                    std::convert::identity,
+                ),
+            },
+            RecallTraceSlot::Time { resolution } => Self::Time {
+                resolution: RecallTraceSlotResolutionDto::project(
+                    resolution,
+                    std::convert::identity,
+                ),
+            },
+            RecallTraceSlot::Shape { resolution } => Self::Shape {
+                resolution: RecallTraceSlotResolutionDto::project(
+                    resolution,
+                    std::convert::identity,
+                ),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum RecallTraceSlotResolutionDto<T> {
+    Unknown,
+    Ambiguous { matches: u64 },
+    Resolved { value: T },
+}
+
+impl<T> RecallTraceSlotResolutionDto<T> {
+    fn project<W>(resolution: RecallTraceSlotResolution<W>, project: impl FnOnce(W) -> T) -> Self {
+        match resolution {
+            RecallTraceSlotResolution::Unknown => Self::Unknown,
+            RecallTraceSlotResolution::Ambiguous { matches } => Self::Ambiguous { matches },
+            RecallTraceSlotResolution::Resolved { value } => Self::Resolved {
+                value: project(value),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceDispositionDto {
+    lane: RecallTraceLane,
+    admission: RecallTraceAdmission,
+    count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_memory_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_kind: Option<TraceDocumentKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<TraceEvidenceIdDto>,
+}
+
+impl From<RecallTraceDisposition> for RecallTraceDispositionDto {
+    fn from(row: RecallTraceDisposition) -> Self {
+        Self {
+            lane: row.lane,
+            admission: row.admission,
+            count: row.count,
+            source_memory_id: row.source_memory_id.map(|id| id.to_string()),
+            document_id: row.document_id.map(|id| uuid_string(&id)),
+            document_kind: row.document_kind,
+            evidence: row.evidence.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TraceEvidenceIdDto {
+    Memory(String),
+    Fact(String),
+    Event(String),
+    Episode(String),
+}
+
+impl From<TraceEvidenceId> for TraceEvidenceIdDto {
+    fn from(evidence: TraceEvidenceId) -> Self {
+        match evidence {
+            TraceEvidenceId::Memory(id) => Self::Memory(id.to_string()),
+            TraceEvidenceId::Fact(id) => Self::Fact(uuid_string(&id)),
+            TraceEvidenceId::Event(id) => Self::Event(uuid_string(&id)),
+            TraceEvidenceId::Episode(id) => Self::Episode(uuid_string(&id)),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceRanksDto {
+    memory_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<TraceReadBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lane: Option<RecallTraceLane>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fused_rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weighted_rank: Option<u32>,
+}
+
+impl From<RecallTraceRanks> for RecallTraceRanksDto {
+    fn from(row: RecallTraceRanks) -> Self {
+        Self {
+            memory_id: row.memory_id.to_string(),
+            backend: row.backend,
+            lane: row.lane,
+            raw_rank: row.raw_rank,
+            fused_rank: row.fused_rank,
+            weighted_rank: row.weighted_rank,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceCoverageRowDto {
+    memory_id: String,
+    window_anchor_id: String,
+    decision: RecallTraceCoverageDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_evidence: Option<RecallTraceSectionDto<TraceEvidenceIdDto>>,
+}
+
+impl From<RecallTraceCoverageRow> for RecallTraceCoverageRowDto {
+    fn from(row: RecallTraceCoverageRow) -> Self {
+        Self {
+            memory_id: row.memory_id.to_string(),
+            window_anchor_id: row.window_anchor_id.to_string(),
+            decision: row.decision,
+            new_evidence: row.new_evidence.map(RecallTraceSectionDto::from),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RecallTraceHydrationDto {
+    window_anchor_id: String,
+    outcome: RecallTraceHydrationOutcome,
+    tokens_used: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    witnesses: Option<RecallTraceSectionDto<TraceCitationDto>>,
+}
+
+impl From<RecallTraceHydration> for RecallTraceHydrationDto {
+    fn from(row: RecallTraceHydration) -> Self {
+        Self {
+            window_anchor_id: row.window_anchor_id.to_string(),
+            outcome: row.outcome,
+            tokens_used: row.tokens_used,
+            witnesses: row.witnesses.map(RecallTraceSectionDto::from),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TraceCitationDto {
+    memory_id: String,
+    span: TraceSpanDto,
+}
+
+impl From<TraceCitation> for TraceCitationDto {
+    fn from(citation: TraceCitation) -> Self {
+        Self {
+            memory_id: citation.memory_id.to_string(),
+            span: citation.span.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TraceSpanDto {
+    start: u32,
+    end: u32,
+}
+
+impl From<TraceSpan> for TraceSpanDto {
+    fn from(span: TraceSpan) -> Self {
+        Self {
+            start: span.start(),
+            end: span.end(),
         }
     }
 }
@@ -6936,11 +7343,20 @@ mod memory_extras_tests {
 mod recall_trace_tests {
     use super::RecallResponseDto;
     use crate::port::space_names::SpaceNames;
+    use brain_db_sdk::wire::envelope::ServerRequestId;
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, RankedItemKindWire, RecallResponseFrame, RecallTrace, RecallTraceAssembly,
-        RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain,
-        RecallTraceGap, RecallTraceResolution, RecallTraceResolutionOutcome, ShapeDispositionWire,
+        AnswerShapeWire, MultihopRecallTrace, RankedItemKindWire, RecallRelevanceWire,
+        RecallResponseFrame, RecallTrace, RecallTraceAdmission, RecallTraceAssembly,
+        RecallTraceCosineScale, RecallTraceCoverageDecision, RecallTraceCoverageRow,
+        RecallTraceDisposition, RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed,
+        RecallTraceFilterChain, RecallTraceGap, RecallTraceHitEvidence, RecallTraceHydration,
+        RecallTraceHydrationOutcome, RecallTraceIdentity, RecallTraceLane, RecallTraceOverlay,
+        RecallTraceRanks, RecallTraceRelevance, RecallTraceResolution,
+        RecallTraceResolutionOutcome, RecallTraceSlot, RecallTraceSlotEntity,
+        RecallTraceSlotResolution, ShapeDispositionWire, TraceCitation, TraceEvidenceId,
+        TraceSection, TraceSpan,
     };
+    use serde_json::{Value, json};
 
     fn frame_with_trace() -> RecallResponseFrame {
         RecallResponseFrame {
@@ -7026,6 +7442,220 @@ mod recall_trace_tests {
                 },
             })),
         }
+    }
+
+    fn recall_body(frame: RecallResponseFrame) -> Value {
+        let dto = RecallResponseDto::from_frames(
+            vec![frame],
+            &SpaceNames::own([0; 16], "own".into()),
+            true,
+        );
+        serde_json::to_value(dto).expect("serialize recall response")
+    }
+
+    #[test]
+    fn the_http_trace_preserves_the_relevance_verdict_scales_and_ranked_hits() {
+        let mut frame = frame_with_trace();
+        frame.relevance = RecallRelevanceWire::NoMatch;
+        frame.trace.as_mut().expect("trace").diagnostics.relevance = Some(RecallTraceRelevance {
+            verdict: RecallRelevanceWire::NoMatch,
+            memory_scale: Some(RecallTraceCosineScale {
+                answering: 7,
+                other: 13,
+                floor: Some(0.75),
+            }),
+            question_scale: Some(RecallTraceCosineScale {
+                answering: 5,
+                other: 11,
+                floor: None,
+            }),
+            statement_scale: Some(RecallTraceCosineScale {
+                answering: 9,
+                other: 17,
+                floor: Some(0.5),
+            }),
+            hits: vec![
+                RecallTraceHitEvidence {
+                    memory_id: u128::MAX,
+                    cosine: Some(0.5),
+                    memory: Some(0.125),
+                    question_cosine: Some(0.25),
+                    question: Some(0.125),
+                    statement_cosine: Some(-0.25),
+                    statement: Some(0.0),
+                    terms: Some(0.0),
+                    structured: false,
+                    confidence: 0.125,
+                },
+                RecallTraceHitEvidence {
+                    memory_id: 7,
+                    confidence: 0.25,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let body = recall_body(frame);
+        assert_eq!(body["relevance"], "no_match");
+        assert_eq!(body["memories"], json!([]));
+        assert_eq!(
+            body["trace"]["diagnostics"]["relevance"],
+            json!({
+                "verdict": "no_match",
+                "memory_scale": {"answering": 7, "other": 13, "floor": 0.75},
+                "question_scale": {"answering": 5, "other": 11, "floor": null},
+                "statement_scale": {"answering": 9, "other": 17, "floor": 0.5},
+                "hits": [{
+                    "memory_id": "340282366920938463463374607431768211455",
+                    "cosine": 0.5, "memory": 0.125, "question_cosine": 0.25, "question": 0.125,
+                    "statement_cosine": -0.25, "statement": 0.0, "terms": 0.0,
+                    "structured": false, "confidence": 0.125
+                }, {
+                    "memory_id": "7",
+                    "cosine": null, "memory": null, "question_cosine": null, "question": null,
+                    "statement_cosine": null, "statement": null, "terms": null,
+                    "structured": false, "confidence": 0.25
+                }]
+            }),
+        );
+        assert!(body["trace"]["diagnostics"].get("multihop").is_none());
+    }
+
+    fn multihop_trace_with_wide_memory_ids() -> MultihopRecallTrace {
+        fn section<T>(row: T) -> TraceSection<T> {
+            TraceSection {
+                observed: 2,
+                rows: vec![row],
+                truncated: true,
+            }
+        }
+
+        let memory = u128::MAX;
+        let anchor = memory - 1;
+        MultihopRecallTrace {
+            identity: RecallTraceIdentity {
+                build_id: "revision".into(),
+                query_id: ServerRequestId(1),
+                namespace_id: [2; 16],
+                space_id: [3; 16],
+                generation_id: [4; 16],
+                records_frontier: 12,
+                overlay: Some(RecallTraceOverlay {
+                    transaction_id: [5; 16],
+                    frontier: 14,
+                }),
+            },
+            slots: Some(section(RecallTraceSlot::Subject {
+                operand: 0,
+                direction: None,
+                resolution: RecallTraceSlotResolution::Resolved {
+                    value: RecallTraceSlotEntity([6; 16]),
+                },
+            })),
+            clauses: None,
+            lanes: None,
+            dispositions: Some(section(RecallTraceDisposition {
+                lane: RecallTraceLane::Hype,
+                admission: RecallTraceAdmission::Admitted,
+                count: 1,
+                source_memory_id: Some(memory),
+                document_id: None,
+                document_kind: None,
+                evidence: Some(TraceEvidenceId::Memory(anchor)),
+            })),
+            ranks: Some(section(RecallTraceRanks {
+                memory_id: memory,
+                backend: None,
+                lane: None,
+                raw_rank: None,
+                fused_rank: Some(2),
+                weighted_rank: Some(1),
+            })),
+            coverage: Some(section(RecallTraceCoverageRow {
+                memory_id: memory,
+                window_anchor_id: anchor,
+                decision: RecallTraceCoverageDecision::AddsEvidence,
+                new_evidence: Some(section(TraceEvidenceId::Memory(memory))),
+            })),
+            hydration: Some(section(RecallTraceHydration {
+                window_anchor_id: anchor,
+                outcome: RecallTraceHydrationOutcome::Returned,
+                tokens_used: 15,
+                witnesses: Some(section(TraceCitation {
+                    memory_id: memory,
+                    span: TraceSpan::new(1, 7).expect("nonempty span"),
+                })),
+            })),
+        }
+    }
+
+    #[test]
+    fn the_http_trace_uses_decimal_memory_ids_throughout_multihop_diagnostics() {
+        let mut frame = frame_with_trace();
+        frame.trace.as_mut().expect("trace").diagnostics.multihop =
+            Some(multihop_trace_with_wide_memory_ids());
+        let body = recall_body(frame);
+        let diagnostics = &body["trace"]["diagnostics"];
+        let multihop = &diagnostics["multihop"];
+        assert!(diagnostics.get("relevance").is_none());
+        assert!(multihop.get("clauses").is_none());
+        assert!(multihop.get("lanes").is_none());
+        let memory = "340282366920938463463374607431768211455";
+        let anchor = "340282366920938463463374607431768211454";
+        assert_eq!(
+            multihop["identity"],
+            json!({
+                "build_id": "revision",
+                "query_id": "00000000000000000000000000000001",
+                "namespace_id": "02020202-0202-0202-0202-020202020202",
+                "space_id": "03030303-0303-0303-0303-030303030303",
+                "generation_id": "04040404-0404-0404-0404-040404040404",
+                "records_frontier": 12,
+                "overlay": {"transaction_id": "05050505-0505-0505-0505-050505050505", "frontier": 14}
+            })
+        );
+        assert_eq!(
+            multihop["slots"]["rows"][0],
+            json!({
+                "kind": "subject", "operand": 0,
+                "resolution": {"status": "resolved", "value": "06060606-0606-0606-0606-060606060606"}
+            })
+        );
+        assert_eq!(
+            multihop["ranks"],
+            json!({
+                "observed": 2, "truncated": true,
+                "rows": [{"memory_id": memory, "fused_rank": 2, "weighted_rank": 1}]
+            })
+        );
+        assert_eq!(
+            multihop["dispositions"]["rows"][0],
+            json!({
+                "lane": "hype", "admission": {"status": "admitted"}, "count": 1,
+                "source_memory_id": memory, "evidence": {"memory": anchor}
+            })
+        );
+        assert_eq!(multihop["coverage"]["rows"][0]["memory_id"], memory);
+        assert_eq!(multihop["coverage"]["rows"][0]["window_anchor_id"], anchor);
+        assert_eq!(
+            multihop["coverage"]["rows"][0]["new_evidence"]["rows"],
+            json!([{"memory": memory}])
+        );
+        assert_eq!(multihop["hydration"]["rows"][0]["window_anchor_id"], anchor);
+        assert_eq!(
+            multihop["hydration"]["rows"][0]["witnesses"]["rows"],
+            json!([{"memory_id": memory, "span": {"start": 1, "end": 7}}])
+        );
+    }
+
+    #[test]
+    fn the_http_trace_omits_absent_relevance_and_multihop_diagnostics() {
+        let body = recall_body(frame_with_trace());
+        let diagnostics = body["trace"]["diagnostics"]
+            .as_object()
+            .expect("diagnostics");
+        assert!(!diagnostics.contains_key("relevance"));
+        assert!(!diagnostics.contains_key("multihop"));
     }
 
     #[test]
