@@ -4994,8 +4994,9 @@ pub struct RecallTraceVectorPlanDto {
     pub path: VectorPathDto,
     /// The probe beam of an `ann` path; `null` on an exact path.
     pub ef: Option<u32>,
-    /// Memory rows the plan counted, the read's own pending writes included;
-    /// `null` when the plan had no row count.
+    /// Committed memory rows the plan counted; a transaction's own pending
+    /// writes are scored beside them and not counted. `null` when the plan had
+    /// no row count.
     pub rows: Option<u64>,
     /// The planned cost of the path in microseconds: the whole exact scan
     /// for `exact` and `exact_bounded`, one probe with its re-scores for
