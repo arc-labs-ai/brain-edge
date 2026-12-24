@@ -9561,10 +9561,11 @@ fn settlement_journal_frames() -> [(
     brain_db_sdk::wire::types::EventType,
     brain_db_sdk::wire::types::SubscriptionJournalEvent,
     u8,
-); 8] {
+); 9] {
     use brain_db_sdk::wire::types::{
         EventType, LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation,
-        LifecycleStage, LifecycleState, RestoredEvent, SubscriptionJournalEvent, SupersededEvent,
+        LifecycleStage, LifecycleState, LiveLaggedEvent, RestoredEvent, SubscriptionJournalEvent,
+        SupersededEvent,
     };
 
     let lifecycle = |position, state| {
@@ -9639,6 +9640,14 @@ fn settlement_journal_frames() -> [(
                 cursor: journal_cursor(JOURNAL_START + 8),
                 first_missed: JOURNAL_START + 7,
                 last_missed: JOURNAL_START + 8,
+            }),
+            0,
+        ),
+        (
+            EventType::Lagged,
+            SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent {
+                cursor: journal_cursor(JOURNAL_START + 8),
+                missed: 7,
             }),
             0,
         ),
@@ -9791,6 +9800,86 @@ fn assert_managed_unsubscribe(script: &Script) {
     assert_ne!(frames[1].stream_id, frames[0].stream_id);
 }
 
+/// The SSE frames `settlement_journal_frames` projects to: journal position,
+/// event name and data.
+fn settlement_sse_frames() -> Vec<(u64, &'static str, serde_json::Value)> {
+    let lifecycle = |position: u64, state: serde_json::Value| {
+        json!({
+            "memory_id": JOURNAL_MEMORY.to_string(),
+            "position": position.to_string(),
+            "write_lsn": u64::MAX.to_string(),
+            "member": 2,
+            "attempt": JOURNAL_START.to_string(),
+            "state": state
+        })
+    };
+    let obligation = json!({
+        "stage": "extraction",
+        "item": CURSOR_GENERATION,
+        "token": JOURNAL_START.to_string()
+    });
+    vec![
+        (
+            JOURNAL_START + 1,
+            "lifecycle",
+            lifecycle(JOURNAL_START + 1, json!({"state": "accepted"})),
+        ),
+        (
+            JOURNAL_START + 2,
+            "superseded",
+            json!({
+                "memory_id": JOURNAL_MEMORY.to_string(),
+                "superseded_by": JOURNAL_REPLACEMENT.to_string()
+            }),
+        ),
+        (
+            JOURNAL_START + 3,
+            "restored",
+            json!({"memory_id": JOURNAL_MEMORY.to_string()}),
+        ),
+        (
+            JOURNAL_START + 4,
+            "lifecycle",
+            lifecycle(
+                JOURNAL_START + 4,
+                json!({"state": "skipped", "obligation": obligation}),
+            ),
+        ),
+        (
+            JOURNAL_START + 5,
+            "lifecycle",
+            lifecycle(
+                JOURNAL_START + 5,
+                json!({"state": "completed", "obligation": obligation, "count": 3}),
+            ),
+        ),
+        (
+            JOURNAL_START + 6,
+            "lifecycle",
+            lifecycle(
+                JOURNAL_START + 6,
+                json!({
+                    "state": "failed", "stage": "extraction", "cause": "invalid_data"
+                }),
+            ),
+        ),
+        (
+            JOURNAL_START + 8,
+            "lagged",
+            json!({
+                "first_missed": (JOURNAL_START + 7).to_string(),
+                "last_missed": (JOURNAL_START + 8).to_string()
+            }),
+        ),
+        (JOURNAL_START + 8, "live_lagged", json!({"missed": "7"})),
+        (
+            JOURNAL_START + 9,
+            "lifecycle",
+            lifecycle(JOURNAL_START + 9, json!({"state": "settled"})),
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn memories_subscribe_projects_and_resumes_lifecycle_events() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -9801,80 +9890,7 @@ async fn memories_subscribe_projects_and_resumes_lifecycle_events() {
         assert_eq!((name.as_str(), id), ("receipt", None));
         assert_eq!(data["receipt"]["op"], "subscribe");
 
-        let lifecycle = |position: u64, state: serde_json::Value| {
-            json!({
-                "memory_id": JOURNAL_MEMORY.to_string(),
-                "position": position.to_string(),
-                "write_lsn": u64::MAX.to_string(),
-                "member": 2,
-                "attempt": JOURNAL_START.to_string(),
-                "state": state
-            })
-        };
-        let obligation = json!({
-            "stage": "extraction",
-            "item": CURSOR_GENERATION,
-            "token": JOURNAL_START.to_string()
-        });
-        for (position, name, data) in [
-            (
-                JOURNAL_START + 1,
-                "lifecycle",
-                lifecycle(JOURNAL_START + 1, json!({"state": "accepted"})),
-            ),
-            (
-                JOURNAL_START + 2,
-                "superseded",
-                json!({
-                    "memory_id": JOURNAL_MEMORY.to_string(),
-                    "superseded_by": JOURNAL_REPLACEMENT.to_string()
-                }),
-            ),
-            (
-                JOURNAL_START + 3,
-                "restored",
-                json!({"memory_id": JOURNAL_MEMORY.to_string()}),
-            ),
-            (
-                JOURNAL_START + 4,
-                "lifecycle",
-                lifecycle(
-                    JOURNAL_START + 4,
-                    json!({"state": "skipped", "obligation": obligation}),
-                ),
-            ),
-            (
-                JOURNAL_START + 5,
-                "lifecycle",
-                lifecycle(
-                    JOURNAL_START + 5,
-                    json!({"state": "completed", "obligation": obligation, "count": 3}),
-                ),
-            ),
-            (
-                JOURNAL_START + 6,
-                "lifecycle",
-                lifecycle(
-                    JOURNAL_START + 6,
-                    json!({
-                        "state": "failed", "stage": "extraction", "cause": "invalid_data"
-                    }),
-                ),
-            ),
-            (
-                JOURNAL_START + 8,
-                "lagged",
-                json!({
-                    "first_missed": (JOURNAL_START + 7).to_string(),
-                    "last_missed": (JOURNAL_START + 8).to_string()
-                }),
-            ),
-            (
-                JOURNAL_START + 9,
-                "lifecycle",
-                lifecycle(JOURNAL_START + 9, json!({"state": "settled"})),
-            ),
-        ] {
+        for (position, name, data) in settlement_sse_frames() {
             let id = format!("{CURSOR_GENERATION}:{position}");
             assert_eq!(
                 next_settlement_sse(&mut body).await,
@@ -10005,6 +10021,8 @@ async fn settlement_subscribe_http_live() {
                         _ => {}
                     }
                 }
+                // Lost live business events; the journal this waiter reads lost nothing.
+                "live_lagged" => {}
                 "closed" | "lagged" => {
                     panic!("live subscription returned {name} before settlement")
                 }

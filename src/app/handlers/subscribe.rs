@@ -13,8 +13,10 @@
 //! task, including on an idle feed. The task sends one native UNSUBSCRIBE
 //! before releasing the handle.
 //!
-//! The `lifecycle`, `lagged`, `superseded`, `forgotten`, and `restored` frames
-//! carry journal cursors for `Last-Event-ID` resumption. A connected reader
+//! The `lifecycle`, `lagged`, `live_lagged`, `superseded`, `forgotten`, and
+//! `restored` frames carry journal cursors for `Last-Event-ID` resumption. A
+//! `live_lagged` frame reports live business events the reader lost; the live
+//! feed has no replay and the journal lost nothing. A connected reader
 //! receives a `closed` event with the last forwarded journal cursor when the feed ends.
 
 use std::convert::Infallible;
@@ -36,8 +38,8 @@ use crate::app::extract::ApiQuery;
 use crate::app::telemetry::{call_options, split_answer};
 use crate::dto::receipt::ReceiptDto;
 use crate::dto::subscribe::{
-    ForgottenEventDto, LaggedEventDto, LifecycleEventDto, RestoredEventDto, SubscribeQuery,
-    SubscriptionClosedDto, SubscriptionEventDto, SupersededEventDto, format_cursor,
+    ForgottenEventDto, LaggedEventDto, LifecycleEventDto, LiveLaggedEventDto, RestoredEventDto,
+    SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto, SupersededEventDto, format_cursor,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -119,6 +121,10 @@ fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
             .event("lagged")
             .id(format_cursor(body.cursor))
             .json_data(LaggedEventDto::from(body)),
+        SubscriptionJournalEvent::LiveLagged(body) => Event::default()
+            .event("live_lagged")
+            .id(format_cursor(body.cursor))
+            .json_data(LiveLaggedEventDto::from(body)),
         SubscriptionJournalEvent::Superseded(body) => Event::default()
             .event("superseded")
             .id(format_cursor(body.cursor))

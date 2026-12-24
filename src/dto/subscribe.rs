@@ -14,7 +14,7 @@
 use brain_db_sdk::wire::types::{
     EdgeEventPayload, EdgeKindWire, EventType, ForgetMode, ForgottenEvent, GraphEventPayload,
     LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation, LifecycleStage,
-    LifecycleState, Polarity, RestoredEvent, SubscribeRequest, SubscriptionCursor,
+    LifecycleState, LiveLaggedEvent, Polarity, RestoredEvent, SubscribeRequest, SubscriptionCursor,
     SubscriptionEvent, SubscriptionFilter, SupersededEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -705,6 +705,22 @@ impl From<LaggedEvent> for LaggedEventDto {
         Self {
             first_missed: event.first_missed.to_string(),
             last_missed: event.last_missed.to_string(),
+        }
+    }
+}
+
+/// Live business events the reader lost by falling behind the live feed.
+/// The live feed has no replay; the frame's id is the journal cursor already
+/// reached.
+#[derive(Debug, Serialize)]
+pub struct LiveLaggedEventDto {
+    pub missed: String,
+}
+
+impl From<LiveLaggedEvent> for LiveLaggedEventDto {
+    fn from(event: LiveLaggedEvent) -> Self {
+        Self {
+            missed: event.missed.to_string(),
         }
     }
 }

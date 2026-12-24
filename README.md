@@ -967,11 +967,12 @@ malformed filter list is `400 request.malformed`.
 | `forgotten` | journal cursor | `{ memory_id, mode }` — mode `soft` or `hard` |
 | `restored` | journal cursor | `{ memory_id }` |
 | `lagged` | journal cursor | `{ first_missed, last_missed }` — journal positions the reader missed |
+| `live_lagged` | journal cursor already reached | `{ missed }` — live business events the reader lost by falling behind the live feed; the journal lost nothing and the live feed has no replay, so refetch the affected state |
 | `closed` | — | `{ final_cursor, reason }` — the last forwarded journal cursor (or `null`) and `unsubscribed`, `ended` or `error` |
 | unnamed (`message`) | — | `{ event_type, memory_id?, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph?, edge? }` — a change event |
 
 Memory IDs, `session_id`, `lsn`, `position`, `write_lsn`, `attempt`,
-`first_missed`, `last_missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle
+`first_missed`, `last_missed`, `missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle
 `state` is tagged by `state`: `accepted`, `repair_started`, `settled`,
 `history_changed` (with numeric `ordinal`), `failed` (with `stage` and `cause`:
 a stage failed and independent stages may still drain), `halted` (with `stage`
