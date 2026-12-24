@@ -937,7 +937,7 @@ malformed filter list is `400 request.malformed`.
 | `restored` | journal cursor | `{ memory_id }` |
 | `lagged` | journal cursor | `{ first_missed, last_missed }` — journal positions the reader missed |
 | `closed` | — | `{ final_cursor, reason }` — the last forwarded journal cursor (or `null`) and `unsubscribed`, `ended` or `error` |
-| unnamed (`message`) | — | `{ event_type, memory_id?, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph?, edge?, stage_kind?, stage_outcome?, stage? }` — a change event |
+| unnamed (`message`) | — | `{ event_type, memory_id?, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph?, edge? }` — a change event |
 
 Memory IDs, `session_id`, `lsn`, `position`, `write_lsn`, `attempt`,
 `first_missed`, `last_missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle
@@ -950,6 +950,11 @@ or `queued`, `started`, `retrying`, `skipped`, `completed` (adding numeric
 `count`) and `replaced` (adding `replacement`), each carrying an `obligation`
 `{ stage, item, token }` with a UUID `item` and decimal `token`. Stage and cause
 names are snake_case, such as `statement_indexing` and `retry_exhausted`.
+
+A write's attempt ends with exactly one `settled` or `halted` event; a
+`failed` event alone does not end it. A client waiting for a write matches
+lifecycle events by `write_lsn`, the `lsn` the write returned. The feed
+carries no per-stage completion events.
 
 A comment frame is sent every 15 seconds on a quiet feed. Closing the HTTP
 connection ends the native subscription.

@@ -14,8 +14,8 @@
 use brain_db_sdk::wire::types::{
     EdgeEventPayload, EdgeKindWire, EventType, ForgetMode, ForgottenEvent, GraphEventPayload,
     LaggedEvent, LifecycleEvent, LifecycleFailureCause, LifecycleObligation, LifecycleStage,
-    LifecycleState, Polarity, RestoredEvent, StageKind, StageOutcome, StagePayload,
-    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionFilter, SupersededEvent,
+    LifecycleState, Polarity, RestoredEvent, SubscribeRequest, SubscriptionCursor,
+    SubscriptionEvent, SubscriptionFilter, SupersededEvent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -131,9 +131,11 @@ pub fn format_cursor(cursor: SubscriptionCursor) -> String {
     format!("{}:{}", uuid_string(&cursor.generation), cursor.position)
 }
 
-/// The snake_case label for a wire event type.
-fn event_type_str(t: EventType) -> &'static str {
-    match t {
+/// The snake_case label for a business event type the HTTP feed relays.
+/// `None` for a stage completion: it is not part of the change feed, and a
+/// client waiting for a write follows its lifecycle events instead.
+fn event_type_str(t: EventType) -> Option<&'static str> {
+    Some(match t {
         EventType::Lifecycle => "lifecycle",
         EventType::Lagged => "lagged",
         EventType::Encoded => "encoded",
@@ -154,30 +156,12 @@ fn event_type_str(t: EventType) -> &'static str {
         EventType::RelationCreated => "relation_created",
         EventType::RelationSuperseded => "relation_superseded",
         EventType::RelationTombstoned => "relation_tombstoned",
-        EventType::StageCompleted => "stage_completed",
+        EventType::StageCompleted => return None,
         EventType::SchemaUpdated => "schema_updated",
         EventType::EdgeAdded => "edge_added",
         EventType::EdgeRemoved => "edge_removed",
         EventType::EdgeSuperseded => "edge_superseded",
-    }
-}
-
-/// The derivation stage's name.
-fn stage_kind_str(k: StageKind) -> &'static str {
-    match k {
-        StageKind::AutoEdge => "auto_edge",
-        StageKind::TemporalEdge => "temporal_edge",
-        StageKind::Extractor => "extractor",
-        StageKind::Embedding => "embedding",
-    }
-}
-
-fn stage_outcome_str(o: StageOutcome) -> &'static str {
-    match o {
-        StageOutcome::Ok => "ok",
-        StageOutcome::Empty => "empty",
-        StageOutcome::Failed => "failed",
-    }
+    })
 }
 
 /// The typed-graph detail on an event, tagged by `type`.
@@ -476,44 +460,6 @@ impl From<EdgeEventPayload> for EdgeEventDto {
     }
 }
 
-/// What a write-pipeline stage produced, tagged by `type`.
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum StageEventDto {
-    AutoEdge {
-        edges_written: u32,
-    },
-    TemporalEdge {
-        edges_written: u32,
-    },
-    Extractor {
-        entity_count: u32,
-        statement_count: u32,
-        relation_count: u32,
-        error_message: String,
-    },
-}
-
-impl StageEventDto {
-    /// The relayed payload of a derivation stage.
-    fn from_payload(p: StagePayload) -> Self {
-        match p {
-            StagePayload::AutoEdge(s) => Self::AutoEdge {
-                edges_written: s.edges_written,
-            },
-            StagePayload::TemporalEdge(s) => Self::TemporalEdge {
-                edges_written: s.edges_written,
-            },
-            StagePayload::Extractor(s) => Self::Extractor {
-                entity_count: s.entity_count,
-                statement_count: s.statement_count,
-                relation_count: s.relation_count,
-                error_message: s.error_message,
-            },
-        }
-    }
-}
-
 /// One change-feed event — the body of an SSE `data:` frame.
 #[derive(Debug, Serialize)]
 pub struct SubscriptionEventDto {
@@ -533,18 +479,14 @@ pub struct SubscriptionEventDto {
     pub graph: Option<GraphEventDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeEventDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage_kind: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage_outcome: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<StageEventDto>,
 }
 
-impl From<SubscriptionEvent> for SubscriptionEventDto {
-    fn from(e: SubscriptionEvent) -> Self {
-        Self {
-            event_type: event_type_str(e.event_type),
+impl SubscriptionEventDto {
+    /// The feed body of a business event, or `None` for an event the HTTP
+    /// feed does not relay (a stage completion).
+    pub fn from_business(e: SubscriptionEvent) -> Option<Self> {
+        Some(Self {
+            event_type: event_type_str(e.event_type)?,
             memory_id: e.memory_id.map(|id| id.to_string()),
             session_id: crate::dto::session::row_session_id(e.session_id),
             text: e.text,
@@ -554,10 +496,7 @@ impl From<SubscriptionEvent> for SubscriptionEventDto {
             lsn: e.lsn.to_string(),
             graph: e.graph_payload.map(GraphEventDto::from),
             edge: e.edge_payload.map(EdgeEventDto::from),
-            stage_kind: e.stage_kind.map(stage_kind_str),
-            stage_outcome: e.stage_outcome.map(stage_outcome_str),
-            stage: e.stage_payload.map(StageEventDto::from_payload),
-        }
+        })
     }
 }
 
@@ -786,8 +725,8 @@ pub struct SubscriptionClosedDto {
 mod subscribe_tests {
     use super::*;
     use brain_db_sdk::wire::types::{
-        EntityCreatedEvent, MemoryKindWire, StageAuditStatus, StageExtractorPayload,
-        StatementCreatedEvent,
+        EntityCreatedEvent, MemoryKindWire, StageAuditStatus, StageExtractorPayload, StageKind,
+        StageOutcome, StagePayload, StatementCreatedEvent,
     };
 
     fn query() -> SubscribeQuery {
@@ -795,8 +734,7 @@ mod subscribe_tests {
     }
 
     #[test]
-    fn the_embedding_stage_is_named_embedding_on_both_feeds() {
-        assert_eq!(stage_kind_str(StageKind::Embedding), "embedding");
+    fn the_embedding_stage_is_named_embedding_on_the_lifecycle_feed() {
         assert_eq!(lifecycle_stage_str(LifecycleStage::Embedding), "embedding");
     }
 
@@ -931,7 +869,7 @@ mod subscribe_tests {
 
     #[test]
     fn feed_ids_and_lsn_are_decimal_strings() {
-        let dto = SubscriptionEventDto::from(event(EventType::Encoded));
+        let dto = SubscriptionEventDto::from_business(event(EventType::Encoded)).unwrap();
         assert_eq!(dto.memory_id, Some(u128::MAX.to_string()));
         assert_eq!(dto.event_type, "encoded");
         let json = serde_json::to_value(dto).unwrap();
@@ -979,7 +917,8 @@ mod subscribe_tests {
 
         let mut event = event(EventType::Lagged);
         event.memory_id = None;
-        let json = serde_json::to_value(SubscriptionEventDto::from(event)).unwrap();
+        let json =
+            serde_json::to_value(SubscriptionEventDto::from_business(event).unwrap()).unwrap();
         assert!(json.get("memory_id").is_none());
     }
 
@@ -1056,7 +995,7 @@ mod subscribe_tests {
             entity_type_id: 1,
             canonical_name: "Ada".into(),
         }));
-        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         // Tagged by `type`, with the variant's own fields beside it — a
         // subscriber acts on these ids, so they are mapped rather than
         // handed over as an untyped blob.
@@ -1077,7 +1016,7 @@ mod subscribe_tests {
             confidence: 0.9,
             polarity: Polarity::Negative,
         }));
-        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         assert_eq!(json["graph"]["kind"], "preference");
         assert_eq!(json["graph"]["polarity"], "negative");
         assert_eq!(statement_kind_name(0), "unknown");
@@ -1102,7 +1041,7 @@ mod subscribe_tests {
             superseded_relation_id: None,
             origin: 1,
         });
-        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         let edge = &json["edge"];
         assert_eq!(edge["from_kind"], "memory");
         assert_eq!(edge["from_id"], "42", "a memory end is a decimal memory id");
@@ -1122,7 +1061,7 @@ mod subscribe_tests {
     }
 
     #[test]
-    fn stage_events_carry_their_outcome_and_payload() {
+    fn a_stage_completion_is_not_relayed_on_the_http_feed() {
         let mut e = event(EventType::StageCompleted);
         e.stage_kind = Some(StageKind::Extractor);
         e.stage_outcome = Some(StageOutcome::Failed);
@@ -1137,24 +1076,16 @@ mod subscribe_tests {
             audit_status: StageAuditStatus::Failed,
             error_message: "no LLM provider key registered for this namespace".to_string(),
         }));
-        let json = serde_json::to_value(SubscriptionEventDto::from(e)).unwrap();
-        assert_eq!(json["stage_kind"], "extractor");
-        assert_eq!(json["stage_outcome"], "failed");
-        assert_eq!(json["stage"]["type"], "extractor");
-        // The event this test builds is a FAILED stage. Relaying the outcome
-        // without the reason is what made a degraded write unreadable over
-        // HTTP: zeroed counters, and the cause left behind in Brain.
-        assert_eq!(
-            json["stage"]["error_message"],
-            "no LLM provider key registered for this namespace",
-        );
+        assert!(SubscriptionEventDto::from_business(e).is_none());
     }
 
     #[test]
     fn absent_payloads_are_omitted_not_nulled() {
-        let json =
-            serde_json::to_value(SubscriptionEventDto::from(event(EventType::Encoded))).unwrap();
-        for key in ["graph", "edge", "stage", "stage_kind", "stage_outcome"] {
+        let json = serde_json::to_value(
+            SubscriptionEventDto::from_business(event(EventType::Encoded)).unwrap(),
+        )
+        .unwrap();
+        for key in ["graph", "edge"] {
             assert!(
                 json.get(key).is_none(),
                 "`{key}` should be absent on an event that has none"
