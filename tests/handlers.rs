@@ -1645,7 +1645,6 @@ async fn dispatch_graph(sock: &mut TcpStream, f: &Frame) {
                 resolved_entity: seeded_wire_id(0x07),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
-                short_form: false,
             },
         )
         .await;
