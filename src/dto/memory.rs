@@ -42,9 +42,9 @@ use brain_db_sdk::wire::types::{
     RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason,
     RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
     RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
-    ReextractOutcome, ReextractResponse, ResolvedCell, RestoreOutcome, RestoreResponse,
-    RetrieverNameWire, ShapeDispositionWire, StageKind, TraceModality, WaitMode, WantWire,
-    WireMemoryId,
+    RecallTraceVectorPath, RecallTraceVectorPlan, ReextractOutcome, ReextractResponse,
+    ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire, ShapeDispositionWire,
+    StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
@@ -340,9 +340,19 @@ pub enum RecallDegradedDto {
     SemanticUnavailable,
     /// The graph walk of a chain of relations stopped at the deadline before
     /// its last relation: `paths` includes partial ones stopped at
-    /// `deadline`. A recall also read without the semantic lane reports
-    /// `semantic_unavailable`.
+    /// `deadline`. A recall that also lost semantic information reports that
+    /// value instead.
     GraphWalk,
+    /// The semantic lane stopped at the end of its share of the deadline
+    /// after scoring part of the space: a memory it did not reach can be
+    /// missing from the answer. Every returned memory's rank and score are
+    /// exact. Reported over `semantic_approximate` and `graph_walk`.
+    SemanticPartial,
+    /// The semantic lane's candidates came from the space's approximate
+    /// index: a memory the index did not offer can be missing from the
+    /// answer. Every returned memory was re-read and re-scored exactly.
+    /// Reported over `graph_walk`.
+    SemanticApproximate,
 }
 
 impl From<RecallDegradedWire> for RecallDegradedDto {
@@ -350,6 +360,8 @@ impl From<RecallDegradedWire> for RecallDegradedDto {
         match d {
             RecallDegradedWire::SemanticUnavailable => Self::SemanticUnavailable,
             RecallDegradedWire::GraphWalk => Self::GraphWalk,
+            RecallDegradedWire::SemanticPartial => Self::SemanticPartial,
+            RecallDegradedWire::SemanticApproximate => Self::SemanticApproximate,
         }
     }
 }
@@ -4797,10 +4809,12 @@ impl RecallTraceDto {
                     coverage: coverage(read.coverage),
                     strategy: read_strategy(read.strategy),
                     frames_opened: read.frames_opened,
+                    rows_visited: read.rows_visited,
                     rows_scored: read.rows_scored,
                     rows_dropped_dead: read.rows_dropped_dead,
                     hits: read.hits,
                     latency_micros: read.latency_micros,
+                    planned: read.planned.map(RecallTraceVectorPlanDto::from),
                 })
                 .collect(),
             filter_chain: t.filter_chain.into(),
@@ -4960,10 +4974,76 @@ pub struct RecallTraceSpaceReadDto {
     pub coverage: CoverageDto,
     pub strategy: ReadStrategyDto,
     pub frames_opened: Option<u64>,
+    /// Rows the read took from the space: every row an exact scan visited,
+    /// or every candidate an index probe re-read. `null` without a scan
+    /// report.
+    pub rows_visited: Option<u64>,
     pub rows_scored: Option<u64>,
     pub rows_dropped_dead: Option<u64>,
     pub hits: u64,
     pub latency_micros: u64,
+    /// The access path the plan chose for this read before it ran, beside
+    /// what `strategy`, `coverage` and the counters report it carried out.
+    /// `null` when the read was not planned from the space's statistics.
+    pub planned: Option<RecallTraceVectorPlanDto>,
+}
+
+/// The memory-vector access path a recall planned for one space.
+#[derive(Debug, Serialize)]
+pub struct RecallTraceVectorPlanDto {
+    pub path: VectorPathDto,
+    /// The probe beam of an `ann` path; `null` on an exact path.
+    pub ef: Option<u32>,
+    /// Memory rows the plan counted, the read's own pending writes included;
+    /// `null` when the plan had no row count.
+    pub rows: Option<u64>,
+    /// The planned cost of the path in microseconds: the whole exact scan
+    /// for `exact` and `exact_bounded`, one probe with its re-scores for
+    /// `ann`. `null` while the shard has not measured that cost.
+    pub estimate_micros: Option<u64>,
+    /// The part of the request's remaining time the read may spend, in
+    /// microseconds; `null` when the read runs to the request deadline.
+    pub share_micros: Option<u64>,
+    /// The plan asked for the space's approximate index to be built for
+    /// later reads.
+    pub index_wanted: bool,
+}
+
+impl From<RecallTraceVectorPlan> for RecallTraceVectorPlanDto {
+    fn from(p: RecallTraceVectorPlan) -> Self {
+        Self {
+            path: p.path.into(),
+            ef: p.ef,
+            rows: p.rows,
+            estimate_micros: p.estimate_micros,
+            share_micros: p.share_micros,
+            index_wanted: p.index_wanted,
+        }
+    }
+}
+
+/// How a planned memory-vector read takes rows from the space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorPathDto {
+    /// Every row scored exactly; the estimate fits the share, or no cost is
+    /// measured yet.
+    Exact,
+    /// The approximate index probed, every candidate re-scored exactly.
+    Ann,
+    /// The estimate does not fit its share and no index is ready: rows are
+    /// scored exactly until the share ends.
+    ExactBounded,
+}
+
+impl From<RecallTraceVectorPath> for VectorPathDto {
+    fn from(p: RecallTraceVectorPath) -> Self {
+        match p {
+            RecallTraceVectorPath::Exact => Self::Exact,
+            RecallTraceVectorPath::Ann => Self::Ann,
+            RecallTraceVectorPath::ExactBounded => Self::ExactBounded,
+        }
+    }
 }
 
 /// The size of a space's unindexed tail when it was read.
@@ -5799,6 +5879,30 @@ mod memory_tests {
                 .unwrap();
         assert_eq!(json["degraded"], "graph_walk");
         assert_eq!(json["paths"], serde_json::json!([]));
+    }
+
+    /// Each degraded marker reaches the response under its own name.
+    #[test]
+    fn every_degraded_marker_has_its_own_name() {
+        for (wire, name) in [
+            (
+                RecallDegradedWire::SemanticUnavailable,
+                "semantic_unavailable",
+            ),
+            (RecallDegradedWire::GraphWalk, "graph_walk"),
+            (RecallDegradedWire::SemanticPartial, "semantic_partial"),
+            (
+                RecallDegradedWire::SemanticApproximate,
+                "semantic_approximate",
+            ),
+        ] {
+            let mut frame = recall_frame(AnswerShapeWire::Passages, true, Vec::new());
+            frame.degraded = Some(wire);
+            let json =
+                serde_json::to_value(RecallResponseDto::from_frames(vec![frame], &names(), true))
+                    .unwrap();
+            assert_eq!(json["degraded"], name);
+        }
     }
 
     /// The final frame's premise check reaches the response with entity ids
@@ -7021,10 +7125,12 @@ mod recall_trace_tests {
             coverage: RecallTraceCoverage::Unavailable,
             strategy: RecallTraceReadStrategy::SharedHnsw,
             frames_opened: None,
+            rows_visited: None,
             rows_scored: Some(3),
             rows_dropped_dead: None,
             hits: 1,
             latency_micros: 10,
+            planned: None,
         };
         let mut frame = frame_with_trace();
         if let Some(trace) = frame.trace.as_mut() {
@@ -7042,5 +7148,67 @@ mod recall_trace_tests {
         assert_eq!(reads[0]["strategy"], "shared_hnsw");
         assert!(reads[1]["space_id"].is_null());
         assert!(reads[0].get("space").is_none());
+        assert!(reads[0]["rows_visited"].is_null());
+        assert!(reads[0]["planned"].is_null());
+    }
+
+    /// A planned space read carries the rows it visited and the access path
+    /// the plan chose, every plan field by name, unknown values as `null`.
+    #[test]
+    fn a_planned_space_read_carries_its_path_and_rows_visited() {
+        use brain_db_sdk::wire::types::{
+            RecallTraceCoverage, RecallTraceReadStrategy, RecallTraceSpaceRead,
+            RecallTraceVectorPath, RecallTraceVectorPlan,
+        };
+        let read = |path: RecallTraceVectorPath, ef: Option<u32>| RecallTraceSpaceRead {
+            space: [1; 16],
+            tip: None,
+            coverage: RecallTraceCoverage::Covered,
+            strategy: RecallTraceReadStrategy::Rescore,
+            frames_opened: Some(2),
+            rows_visited: Some(300),
+            rows_scored: Some(300),
+            rows_dropped_dead: Some(0),
+            hits: 5,
+            latency_micros: 4100,
+            planned: Some(RecallTraceVectorPlan {
+                path,
+                ef,
+                rows: Some(300),
+                estimate_micros: Some(9000),
+                share_micros: None,
+                index_wanted: true,
+            }),
+        };
+        let mut frame = frame_with_trace();
+        if let Some(trace) = frame.trace.as_mut() {
+            trace.space_reads = vec![
+                read(RecallTraceVectorPath::ExactBounded, None),
+                read(RecallTraceVectorPath::Ann, Some(64)),
+                read(RecallTraceVectorPath::Exact, None),
+            ];
+        }
+        let dto = RecallResponseDto::from_frames(
+            vec![frame],
+            &SpaceNames::own([1; 16], "own".into()),
+            true,
+        );
+        let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
+        let reads = &json["space_reads"];
+        assert_eq!(reads[0]["rows_visited"], 300);
+        assert_eq!(
+            reads[0]["planned"],
+            serde_json::json!({
+                "path": "exact_bounded",
+                "ef": null,
+                "rows": 300,
+                "estimate_micros": 9000,
+                "share_micros": null,
+                "index_wanted": true,
+            })
+        );
+        assert_eq!(reads[1]["planned"]["path"], "ann");
+        assert_eq!(reads[1]["planned"]["ef"], 64);
+        assert_eq!(reads[2]["planned"]["path"], "exact");
     }
 }

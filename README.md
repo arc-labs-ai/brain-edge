@@ -196,9 +196,16 @@ the deployment's vector space or is unreachable, so the query was not embedded
 and the answer was read from term, entity and structured matches only. A later
 recall reads the full pipeline once the endpoint answers. `graph_walk`: the
 walk of the query's chain of relations stopped at the deadline before its last
-relation, so `paths` includes partial paths stopped at `deadline`; a recall
-also read without the semantic lane reports `semantic_unavailable`. It is
-absent when the recall ran whole.
+relation, so `paths` includes partial paths stopped at `deadline`.
+`semantic_partial`: the semantic lane stopped at the end of its share of the
+deadline after scoring part of the space, so a memory it did not reach can be
+missing; every returned memory's rank and score are exact.
+`semantic_approximate`: the semantic lane's candidates came from the space's
+approximate index, so a memory the index did not offer can be missing; every
+returned memory was re-read and re-scored exactly. A recall that lost more than
+one part reports the one that lost the most information, in the order
+`semantic_unavailable`, `semantic_partial`, `semantic_approximate`,
+`graph_walk`. It is absent when the recall ran whole.
 `sets` lists, for each holder the query binds, what the holder has under the
 spans its cue binds, past the hit limit, from the final frame, in plan order.
 Each set is `{ holder, spans, members, total, truncation }`. `spans` lists
@@ -347,6 +354,15 @@ object. Each `retrievers` entry names its retriever family (`name`) and its
 `hype`. The trace also includes `space_reads`, `filter_chain`,
 `rerank`, `total_latency_ms`, `fusion`, `assembly`, `resolution`, `embed`,
 `diagnostics` and `occurrence: { seeds, admissions, reached, visited, cap, hop }`.
+Each `space_reads` entry is `{ space_id, tip, coverage, strategy,
+frames_opened, rows_visited, rows_scored, rows_dropped_dead, hits,
+latency_micros, planned }`: `rows_visited` counts the rows the read took from
+the space (every row an exact scan visited, or every candidate an index probe
+re-read), and `planned`, null when the read was not planned from the space's
+statistics, is `{ path, ef, rows, estimate_micros, share_micros, index_wanted }`
+with `path` `exact`, `ann` (the approximate index probed, every candidate
+re-scored exactly) or `exact_bounded` (rows scored exactly until the read's
+share of the deadline ends).
 `diagnostics.omitted_evidence` names the parts of the evidence (`claims`,
 `sets`) a read fault left out; it is empty when the response carries every
 claim and set the recall read.
