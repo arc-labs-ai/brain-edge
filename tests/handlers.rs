@@ -9699,9 +9699,6 @@ async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: S
             lsn: 0,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             journal: Some(Box::new(journal)),
         };
         write_frame(

@@ -7415,6 +7415,9 @@ mod recall_trace_tests {
                 },
                 rerank: None,
                 total_latency_ms: 1.5,
+                plan_micros: None,
+                plan_stats_micros: None,
+                plan_bind_micros: None,
                 fusion: None,
                 assembly: RecallTraceAssembly {
                     graph_only: Vec::new(),

@@ -104,16 +104,13 @@ impl OpeningReceipt {
     }
 }
 
-/// The SSE frame for one subscription event, or `None` for a business event
-/// the HTTP feed does not relay.
-fn event_frame(event: SubscriptionEvent) -> Result<Option<Event>, axum::Error> {
+/// The SSE frame for one subscription event.
+fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
     // Journal frames carry their journal position. The event timestamp records notification time.
     let Some(journal) = event.journal else {
-        return SubscriptionEventDto::from_business(event)
-            .map(|dto| Event::default().json_data(dto))
-            .transpose();
+        return Event::default().json_data(SubscriptionEventDto::from_business(event));
     };
-    let frame = match *journal {
+    match *journal {
         SubscriptionJournalEvent::Lifecycle(body) => Event::default()
             .event("lifecycle")
             .id(format_cursor(body.cursor))
@@ -134,8 +131,7 @@ fn event_frame(event: SubscriptionEvent) -> Result<Option<Event>, axum::Error> {
             .event("restored")
             .id(format_cursor(body.cursor))
             .json_data(RestoredEventDto::from(body)),
-    };
-    frame.map(Some)
+    }
 }
 
 /// `GET /v1/subscribe` — the caller's change feed, as Server-Sent Events.
@@ -228,8 +224,7 @@ pub async fn subscribe(
                         }
                     };
                     let frame = match event_frame(event) {
-                        Ok(Some(f)) => f,
-                        Ok(None) => continue,
+                        Ok(f) => f,
                         Err(e) => {
                             // Serializing our own DTO cannot normally fail; treat it
                             // as fatal for this feed rather than silently skipping an
