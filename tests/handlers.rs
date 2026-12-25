@@ -9660,7 +9660,9 @@ fn settlement_journal_frames() -> [(
 }
 
 async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: SettlementFeed) {
-    use brain_db_sdk::wire::types::{SubscriptionEvent, UnsubscribeRequest, UnsubscribeResponse};
+    use brain_db_sdk::wire::types::{
+        EventType, SubscriptionEvent, UnsubscribeRequest, UnsubscribeResponse,
+    };
 
     if request.opcode == Opcode::UnsubscribeReq.as_u16() {
         let unsubscribe: UnsubscribeRequest =
@@ -9696,19 +9698,23 @@ async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: S
         return;
     }
 
-    for (event_type, journal, flags) in settlement_journal_frames() {
+    let business = (EventType::Encoded, None, 0);
+    let journal = settlement_journal_frames()
+        .into_iter()
+        .map(|(event_type, journal, flags)| (event_type, Some(Box::new(journal)), flags));
+    for (event_type, journal, flags) in std::iter::once(business).chain(journal) {
         let event = SubscriptionEvent {
             event_type,
-            memory_id: None,
+            memory_id: journal.is_none().then_some(JOURNAL_MEMORY),
             session_id: 0,
             text: String::new(),
             kind: MemoryKindWire::Episodic,
             salience: 0.0,
             timestamp_unix_nanos: 0,
-            lsn: 0,
+            lsn: u64::MAX,
             graph_payload: None,
             edge_payload: None,
-            journal: Some(Box::new(journal)),
+            journal,
         };
         write_frame(
             sock,
@@ -9889,6 +9895,14 @@ async fn memories_subscribe_projects_and_resumes_lifecycle_events() {
             .expect("opening receipt");
         assert_eq!((name.as_str(), id), ("receipt", None));
         assert_eq!(data["receipt"]["op"], "subscribe");
+
+        let (name, id, data) = next_settlement_sse(&mut body)
+            .await
+            .expect("business event");
+        assert_eq!((name.as_str(), id), ("message", None));
+        assert_eq!(data["event_type"], "encoded");
+        assert_eq!(data["memory_id"], JOURNAL_MEMORY.to_string());
+        assert_eq!(data["lsn"], u64::MAX.to_string());
 
         for (position, name, data) in settlement_sse_frames() {
             let id = format!("{CURSOR_GENERATION}:{position}");
