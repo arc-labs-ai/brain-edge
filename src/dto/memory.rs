@@ -5409,7 +5409,7 @@ pub struct RecallTraceVectorPlanDto {
     pub path: VectorPathDto,
     /// Which rows feed the path and how the read's filter is applied.
     pub regime: VectorRegimeDto,
-    /// The probe beam of an `ann` path; `null` on an exact path.
+    /// The probe beam of an `ann` path. Other paths carry `null`.
     pub ef: Option<u32>,
     /// Committed memory rows the plan counted: the counted matches for an
     /// `over_matches` or `match_aware` regime, else the space's rows. A
@@ -5454,6 +5454,8 @@ pub enum VectorPathDto {
     /// The estimate does not fit its share and no index is ready: rows are
     /// scored exactly until the share ends.
     ExactBounded,
+    /// The disk IVF index probed at its calibrated depth, with exact reranking.
+    Ivf,
 }
 
 impl From<RecallTraceVectorPath> for VectorPathDto {
@@ -5462,6 +5464,7 @@ impl From<RecallTraceVectorPath> for VectorPathDto {
             RecallTraceVectorPath::Exact => Self::Exact,
             RecallTraceVectorPath::Ann => Self::Ann,
             RecallTraceVectorPath::ExactBounded => Self::ExactBounded,
+            RecallTraceVectorPath::Ivf => Self::Ivf,
         }
     }
 }
@@ -7878,6 +7881,11 @@ mod recall_trace_tests {
                     RecallTraceVectorRegime::ScanFiltered,
                     None,
                 ),
+                read(
+                    RecallTraceVectorPath::Ivf,
+                    RecallTraceVectorRegime::Unfiltered,
+                    None,
+                ),
             ];
         }
         let dto = RecallResponseDto::from_frames(
@@ -7905,5 +7913,10 @@ mod recall_trace_tests {
         assert_eq!(reads[1]["planned"]["regime"], "deepened");
         assert_eq!(reads[2]["planned"]["path"], "exact");
         assert_eq!(reads[2]["planned"]["regime"], "scan_filtered");
+        assert_eq!(reads[3]["planned"]["path"], "ivf");
+        assert_eq!(
+            reads[3]["planned"].get("ef"),
+            Some(&serde_json::Value::Null)
+        );
     }
 }
