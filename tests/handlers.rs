@@ -175,6 +175,7 @@ const ASSERTION_UTTERANCE: &str = "Checked 5 racks Tuesday; rechecked 2 racks Th
 
 /// A recall cue the mock Brain answers without the semantic lane.
 const SEMANTIC_UNAVAILABLE_CUE: &str = "while the embedder is down";
+const DISK_IVF_TRACE_CUE: &str = "disk probe interrupted by its time share";
 
 fn source_minute_json() -> serde_json::Value {
     json!({"value": {"civil": SOURCE_CIVIL}, "precision": "minute", "zone": "floating"})
@@ -1605,7 +1606,13 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             is_final: true,
             cumulative_count: 2,
             estimated_remaining: Some(0),
-            trace: request.trace.then(|| Box::new(sample_recall_trace())),
+            trace: request.trace.then(|| {
+                let mut trace = sample_recall_trace();
+                if request.cue_text == DISK_IVF_TRACE_CUE {
+                    trace.space_reads.push(interrupted_disk_ivf_read());
+                }
+                Box::new(trace)
+            }),
             settled_through_lsn: 40,
             accepted_write_lsn: u64::MAX,
             degraded: (request.cue_text == SEMANTIC_UNAVAILABLE_CUE)
@@ -1613,6 +1620,50 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
         },
     )
     .await;
+}
+
+fn interrupted_disk_ivf_read() -> brain_db_sdk::wire::types::RecallTraceSpaceRead {
+    use brain_db_sdk::wire::types::{
+        RecallTraceCoverage, RecallTraceDiskIvf, RecallTraceIvfCacheTemperature,
+        RecallTraceReadStrategy, RecallTraceSpaceRead, RecallTraceVectorPath,
+        RecallTraceVectorPlan, RecallTraceVectorRegime,
+    };
+    RecallTraceSpaceRead {
+        space: MOCK_KEY_SPACE_ID,
+        tip: None,
+        coverage: RecallTraceCoverage::Covered,
+        strategy: RecallTraceReadStrategy::DiskIvf,
+        frames_opened: None,
+        rows_visited: Some(3),
+        rows_scored: Some(2),
+        rows_dropped_dead: None,
+        hits: 2,
+        latency_micros: 60,
+        planned: Some(RecallTraceVectorPlan {
+            path: RecallTraceVectorPath::Ivf,
+            regime: RecallTraceVectorRegime::Unfiltered,
+            ef: None,
+            rows: Some(100),
+            estimate_micros: Some(55),
+            share_micros: Some(60),
+            index_wanted: false,
+        }),
+        disk_ivf: Some(RecallTraceDiskIvf {
+            planned_lists: 4,
+            lists_read: 2,
+            chunks_opened: 3,
+            chunks_erased: 1,
+            codes_scored: 9,
+            rows_opened: 2,
+            rows_reranked: 3,
+            bytes_read: (1_u64 << 53) + 1,
+            cache_hits: 1,
+            cache_temperature: RecallTraceIvfCacheTemperature::Mixed,
+            io_wait_us: 40,
+            hop_us: 10,
+            complete: false,
+        }),
+    }
 }
 
 /// The typed-graph half of the dispatcher, split out only to keep each function
@@ -8956,6 +9007,48 @@ async fn recall_carries_the_final_frames_sets_and_the_evidence_a_fault_omitted()
         body["trace"]["diagnostics"]["omitted_evidence"],
         json!(["sets"])
     );
+}
+
+#[tokio::test]
+async fn recall_trace_exposes_disk_ivf_work_from_brain() {
+    let state = mock_state().await;
+    for include_trace in [true, false] {
+        let request = json!({"query": DISK_IVF_TRACE_CUE, "include_trace": include_trace});
+        let (status, body) = send(
+            state.clone(),
+            "POST",
+            "/v1/recall",
+            Some(&request.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if include_trace {
+            let read = &body["trace"]["space_reads"][0];
+            assert_eq!(read["strategy"], "disk_ivf");
+            assert_eq!(read["planned"]["path"], "ivf");
+            assert_eq!(read["planned"].get("ef"), Some(&serde_json::Value::Null));
+            assert_eq!(
+                read["disk_ivf"],
+                json!({
+                    "planned_lists": 4,
+                    "lists_read": 2,
+                    "chunks_opened": 3,
+                    "chunks_erased": 1,
+                    "codes_scored": 9,
+                    "rows_opened": 2,
+                    "rows_reranked": 3,
+                    "bytes_read": 9_007_199_254_740_993_u64,
+                    "cache_hits": 1,
+                    "cache_temperature": "mixed",
+                    "io_wait_us": 40,
+                    "hop_us": 10,
+                    "complete": false,
+                }),
+            );
+        } else {
+            assert!(body.get("trace").is_none(), "{body}");
+        }
+    }
 }
 
 #[tokio::test]

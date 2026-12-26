@@ -39,12 +39,13 @@ use brain_db_sdk::wire::types::{
     MemorySimilarRequest, MemorySimilarResponse, MemorySourceWire, MemorySupersedeResponse,
     RankedItemKindWire, RecallCandidateKind, RecallDegradedWire, RecallRelevanceWire,
     RecallResponseFrame as RecallResponseFrameWire, RecallTimeWindowWire, RecallTrace,
-    RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason,
-    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceProjectorDropCause,
-    RecallTraceReadStrategy, RecallTraceResolutionOutcome, RecallTraceRetrieverStatus,
-    RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime, ReextractOutcome,
-    ReextractResponse, ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire,
-    ShapeDispositionWire, StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
+    RecallTraceAssembly, RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDiskIvf,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceFilterChain,
+    RecallTraceIvfCacheTemperature, RecallTraceProjectorDropCause, RecallTraceReadStrategy,
+    RecallTraceResolutionOutcome, RecallTraceRetrieverStatus, RecallTraceVectorPath,
+    RecallTraceVectorPlan, RecallTraceVectorRegime, ReextractOutcome, ReextractResponse,
+    ResolvedCell, RestoreOutcome, RestoreResponse, RetrieverNameWire, ShapeDispositionWire,
+    StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
@@ -5230,6 +5231,7 @@ impl RecallTraceDto {
                     hits: read.hits,
                     latency_micros: read.latency_micros,
                     planned: read.planned.map(RecallTraceVectorPlanDto::from),
+                    disk_ivf: read.disk_ivf.map(RecallTraceDiskIvfDto::from),
                 })
                 .collect(),
             filter_chain: t.filter_chain.into(),
@@ -5401,6 +5403,68 @@ pub struct RecallTraceSpaceReadDto {
     /// what `strategy`, `coverage` and the counters report it carried out.
     /// `null` when the read was not planned from the space's statistics.
     pub planned: Option<RecallTraceVectorPlanDto>,
+    /// Measured work of an executed disk IVF probe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_ivf: Option<RecallTraceDiskIvfDto>,
+}
+
+/// Measured list and rerank work for a disk IVF probe.
+#[derive(Debug, Serialize)]
+pub struct RecallTraceDiskIvfDto {
+    planned_lists: u64,
+    lists_read: u64,
+    chunks_opened: u64,
+    chunks_erased: u64,
+    codes_scored: u64,
+    rows_opened: u64,
+    rows_reranked: u64,
+    bytes_read: u64,
+    cache_hits: u64,
+    cache_temperature: IvfCacheTemperatureDto,
+    io_wait_us: u64,
+    hop_us: u64,
+    complete: bool,
+}
+
+impl From<RecallTraceDiskIvf> for RecallTraceDiskIvfDto {
+    fn from(work: RecallTraceDiskIvf) -> Self {
+        Self {
+            planned_lists: work.planned_lists,
+            lists_read: work.lists_read,
+            chunks_opened: work.chunks_opened,
+            chunks_erased: work.chunks_erased,
+            codes_scored: work.codes_scored,
+            rows_opened: work.rows_opened,
+            rows_reranked: work.rows_reranked,
+            bytes_read: work.bytes_read,
+            cache_hits: work.cache_hits,
+            cache_temperature: work.cache_temperature.into(),
+            io_wait_us: work.io_wait_us,
+            hop_us: work.hop_us,
+            complete: work.complete,
+        }
+    }
+}
+
+/// The mix of cache lookups the probe observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IvfCacheTemperatureDto {
+    Unobserved,
+    Cold,
+    Mixed,
+    Warm,
+}
+
+impl From<RecallTraceIvfCacheTemperature> for IvfCacheTemperatureDto {
+    fn from(temperature: RecallTraceIvfCacheTemperature) -> Self {
+        match temperature {
+            RecallTraceIvfCacheTemperature::Unobserved => Self::Unobserved,
+            RecallTraceIvfCacheTemperature::Cold => Self::Cold,
+            RecallTraceIvfCacheTemperature::Mixed => Self::Mixed,
+            RecallTraceIvfCacheTemperature::Warm => Self::Warm,
+        }
+    }
 }
 
 /// The memory-vector access path a recall planned for one space.
@@ -5536,6 +5600,7 @@ pub enum ReadStrategyDto {
     ResidentHnsw,
     SharedHnsw,
     Mixed,
+    DiskIvf,
 }
 
 fn read_strategy(s: RecallTraceReadStrategy) -> ReadStrategyDto {
@@ -5545,6 +5610,7 @@ fn read_strategy(s: RecallTraceReadStrategy) -> ReadStrategyDto {
         RecallTraceReadStrategy::ResidentHnsw => ReadStrategyDto::ResidentHnsw,
         RecallTraceReadStrategy::SharedHnsw => ReadStrategyDto::SharedHnsw,
         RecallTraceReadStrategy::Mixed => ReadStrategyDto::Mixed,
+        RecallTraceReadStrategy::DiskIvf => ReadStrategyDto::DiskIvf,
     }
 }
 
@@ -7811,6 +7877,7 @@ mod recall_trace_tests {
             hits: 1,
             latency_micros: 10,
             planned: None,
+            disk_ivf: None,
         };
         let mut frame = frame_with_trace();
         if let Some(trace) = frame.trace.as_mut() {
@@ -7842,11 +7909,12 @@ mod recall_trace_tests {
         };
         let read = |path: RecallTraceVectorPath,
                     regime: RecallTraceVectorRegime,
+                    strategy: RecallTraceReadStrategy,
                     ef: Option<u32>| RecallTraceSpaceRead {
             space: [1; 16],
             tip: None,
             coverage: RecallTraceCoverage::Covered,
-            strategy: RecallTraceReadStrategy::Rescore,
+            strategy,
             frames_opened: Some(2),
             rows_visited: Some(300),
             rows_scored: Some(300),
@@ -7862,6 +7930,7 @@ mod recall_trace_tests {
                 share_micros: None,
                 index_wanted: true,
             }),
+            disk_ivf: None,
         };
         let mut frame = frame_with_trace();
         if let Some(trace) = frame.trace.as_mut() {
@@ -7869,21 +7938,25 @@ mod recall_trace_tests {
                 read(
                     RecallTraceVectorPath::ExactBounded,
                     RecallTraceVectorRegime::OverMatches,
+                    RecallTraceReadStrategy::Rescore,
                     None,
                 ),
                 read(
                     RecallTraceVectorPath::Ann,
                     RecallTraceVectorRegime::Deepened,
+                    RecallTraceReadStrategy::ResidentHnsw,
                     Some(64),
                 ),
                 read(
                     RecallTraceVectorPath::Exact,
                     RecallTraceVectorRegime::ScanFiltered,
+                    RecallTraceReadStrategy::Rescore,
                     None,
                 ),
                 read(
                     RecallTraceVectorPath::Ivf,
                     RecallTraceVectorRegime::Unfiltered,
+                    RecallTraceReadStrategy::Rescore,
                     None,
                 ),
             ];
@@ -7895,6 +7968,9 @@ mod recall_trace_tests {
         );
         let json = serde_json::to_value(dto.trace.expect("trace")).expect("serialize");
         let reads = &json["space_reads"];
+        for read in reads.as_array().expect("space reads") {
+            assert!(read.get("disk_ivf").is_none(), "{read}");
+        }
         assert_eq!(reads[0]["rows_visited"], 300);
         assert_eq!(
             reads[0]["planned"],
@@ -7917,6 +7993,75 @@ mod recall_trace_tests {
         assert_eq!(
             reads[3]["planned"].get("ef"),
             Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn disk_ivf_work_preserves_cache_temperature_erasure_and_completion() {
+        use brain_db_sdk::wire::types::{
+            RecallTraceCoverage, RecallTraceDiskIvf, RecallTraceIvfCacheTemperature,
+            RecallTraceReadStrategy, RecallTraceSpaceRead,
+        };
+        for (cache_temperature, label, complete, lists_read, cache_hits) in [
+            (RecallTraceIvfCacheTemperature::Cold, "cold", true, 4, 0),
+            (RecallTraceIvfCacheTemperature::Mixed, "mixed", false, 3, 1),
+            (RecallTraceIvfCacheTemperature::Warm, "warm", true, 4, 4),
+        ] {
+            let mut frame = frame_with_trace();
+            frame.trace.as_mut().expect("trace").space_reads = vec![RecallTraceSpaceRead {
+                space: [0; 16],
+                tip: None,
+                coverage: RecallTraceCoverage::Covered,
+                strategy: RecallTraceReadStrategy::DiskIvf,
+                frames_opened: None,
+                rows_visited: Some(9),
+                rows_scored: Some(7),
+                rows_dropped_dead: None,
+                hits: 2,
+                latency_micros: 40,
+                planned: None,
+                disk_ivf: Some(RecallTraceDiskIvf {
+                    planned_lists: 4,
+                    lists_read,
+                    chunks_opened: 5,
+                    chunks_erased: 6,
+                    codes_scored: 20,
+                    rows_opened: 7,
+                    rows_reranked: 9,
+                    bytes_read: u64::MAX,
+                    cache_hits,
+                    cache_temperature,
+                    io_wait_us: 12,
+                    hop_us: 13,
+                    complete,
+                }),
+            }];
+            let body = recall_body(frame);
+            assert_eq!(
+                body["trace"]["space_reads"][0]["disk_ivf"],
+                json!({
+                    "planned_lists": 4,
+                    "lists_read": lists_read,
+                    "chunks_opened": 5,
+                    "chunks_erased": 6,
+                    "codes_scored": 20,
+                    "rows_opened": 7,
+                    "rows_reranked": 9,
+                    "bytes_read": u64::MAX,
+                    "cache_hits": cache_hits,
+                    "cache_temperature": label,
+                    "io_wait_us": 12,
+                    "hop_us": 13,
+                    "complete": complete,
+                }),
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(super::IvfCacheTemperatureDto::from(
+                RecallTraceIvfCacheTemperature::Unobserved,
+            ))
+            .expect("serialize cache temperature"),
+            "unobserved",
         );
     }
 }
