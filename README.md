@@ -545,7 +545,9 @@ entity's open `kind` (nullable). A failed compose receipt names its cause:
 `deferred`, `deadline`, `provider` (a permanent provider refusal, such as a
 rejected key; terminal on the first failure), `unavailable` (a transient
 provider failure, retried until the stage ends `retry_exhausted`),
-`invalid_output` or `limit_exceeded`. A compose refusal names its `reason` and the
+`invalid_output`, `limit_exceeded` or `declined` (the provider served the call but
+the reply held no composition; the memory settles with no facts from that
+window). A compose refusal names its `reason` and the
 candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
 `time_precision_mismatch`, `time_duration_mismatch`,
 `time_actual_after_created_at`, `time_unsplit_range`,
@@ -907,7 +909,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `limit?` (1–1000, default 50), `cursor?` | `{ data, meta: { next_cursor?, cross_shard_complete } }` — one cursor page; `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, by_kind, stored_bytes, stats_epoch }` — space census and logical storage sizes |
-| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, auto_edges_pending, temporal_edges_pending, failed_writes, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
+| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, quiescent, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, links_pending, auto_edges_pending, temporal_edges_pending, consolidation_pending, failed_writes, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `quiescent` is true when every write is settled and no derivation stage has work queued or in flight, consolidation and schema re-derivation included; only work started by a later write or schema change makes it false again. `links_pending` counts memories queued for their similarity and temporal links; `consolidation_pending` counts memories queued for consolidation, including those a running pass holds until it commits. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 `GET /v1/sessions`, `GET /v1/spaces`, `GET /v1/entity-types` and

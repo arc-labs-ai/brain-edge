@@ -655,6 +655,10 @@ pub struct SpaceStatusDto {
     pub accepted_write_lsn: String,
     pub settled_through_lsn: String,
     pub settled: bool,
+    /// Every write is settled and no derivation stage has work queued or in
+    /// flight, consolidation and schema re-derivation included. Only work
+    /// started by a later write or schema change makes it false again.
+    pub quiescent: bool,
     /// Writes whose memory still waits for its embedding.
     pub embedding_pending: u64,
     pub extraction_pending: u64,
@@ -663,8 +667,13 @@ pub struct SpaceStatusDto {
     pub lexical_publication_pending: u64,
     pub statement_vectors_queued: u64,
     pub statement_vectors_in_flight: u64,
+    /// Memories queued for their similarity and temporal links.
+    pub links_pending: u64,
     pub auto_edges_pending: u64,
     pub temporal_edges_pending: u64,
+    /// Memories queued for consolidation, including those a running pass
+    /// holds until it commits.
+    pub consolidation_pending: u64,
     pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailureDto>,
     pub latest_failure: Option<SpaceStatusFailureDto>,
@@ -682,6 +691,7 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             accepted_write_lsn: value.accepted_write_lsn.to_string(),
             settled_through_lsn: value.settled_through_lsn.to_string(),
             settled: value.settled,
+            quiescent: value.quiescent,
             embedding_pending: value.embedding_pending,
             extraction_pending: value.extraction_pending,
             entity_resolution_pending: value.entity_resolution_pending,
@@ -689,8 +699,10 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             lexical_publication_pending: value.lexical_publication_pending,
             statement_vectors_queued: value.statement_vectors_queued,
             statement_vectors_in_flight: value.statement_vectors_in_flight,
+            links_pending: value.links_pending,
             auto_edges_pending: value.auto_edges_pending,
             temporal_edges_pending: value.temporal_edges_pending,
+            consolidation_pending: value.consolidation_pending,
             failed_writes: value.failed_writes,
             first_failure: value.first_failure.map(Into::into),
             latest_failure: value.latest_failure.map(Into::into),

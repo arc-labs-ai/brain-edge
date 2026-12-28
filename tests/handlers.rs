@@ -9582,7 +9582,7 @@ fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
     }
 }
 
-const SPACE_STATUS_COUNTS: [(&str, u64); 12] = [
+const SPACE_STATUS_COUNTS: [(&str, u64); 14] = [
     ("embedding_pending", 9),
     ("extraction_pending", 1),
     ("entity_resolution_pending", 2),
@@ -9590,8 +9590,10 @@ const SPACE_STATUS_COUNTS: [(&str, u64); 12] = [
     ("lexical_publication_pending", 4),
     ("statement_vectors_queued", 5),
     ("statement_vectors_in_flight", 6),
+    ("links_pending", 11),
     ("auto_edges_pending", 7),
     ("temporal_edges_pending", 8),
+    ("consolidation_pending", 12),
     ("failed_writes", 0),
     ("processing_lag", 10),
     ("processing_lag_budget", 1_000_000),
@@ -9602,6 +9604,7 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
         accepted_write_lsn: u64::MAX,
         settled_through_lsn: JOURNAL_START,
         settled: false,
+        quiescent: false,
         embedding_pending: 9,
         extraction_pending: 1,
         entity_resolution_pending: 2,
@@ -9609,8 +9612,10 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
         lexical_publication_pending: 4,
         statement_vectors_queued: 5,
         statement_vectors_in_flight: 6,
+        links_pending: 11,
         auto_edges_pending: 7,
         temporal_edges_pending: 8,
+        consolidation_pending: 12,
         failed_writes: 0,
         first_failure: None,
         latest_failure: None,
@@ -9657,6 +9662,7 @@ async fn space_status_keeps_null_failures() {
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("status JSON");
     assert_eq!(parts.status, StatusCode::OK, "{json}");
     assert_eq!(json["settled"], false);
+    assert_eq!(json["quiescent"], false);
     assert_eq!(json["accepted_write_lsn"], u64::MAX.to_string());
     assert_eq!(json["settled_through_lsn"], JOURNAL_START.to_string());
     for (field, expected) in SPACE_STATUS_COUNTS {
@@ -9713,6 +9719,39 @@ async fn space_status_keeps_null_failures() {
         assert_eq!(actor.subject, "");
         assert_eq!(actor.grant, 0);
     }
+}
+
+#[tokio::test]
+async fn space_status_reports_quiescence_when_no_stage_has_work() {
+    let (addr, _) = spawn_scripted_mock(Script {
+        space_status: Some(SpaceStatusResponse {
+            settled_through_lsn: u64::MAX,
+            settled: true,
+            quiescent: true,
+            embedding_pending: 0,
+            extraction_pending: 0,
+            entity_resolution_pending: 0,
+            statement_indexing_pending: 0,
+            lexical_publication_pending: 0,
+            statement_vectors_queued: 0,
+            statement_vectors_in_flight: 0,
+            links_pending: 0,
+            auto_edges_pending: 0,
+            temporal_edges_pending: 0,
+            consolidation_pending: 0,
+            processing_lag: 0,
+            ..settlement_snapshot()
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, body) = send(state, "GET", "/v1/spaces/notes/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settled"], true);
+    assert_eq!(body["quiescent"], true);
+    assert_eq!(body["links_pending"].as_u64(), Some(0));
+    assert_eq!(body["consolidation_pending"].as_u64(), Some(0));
 }
 
 #[tokio::test]
