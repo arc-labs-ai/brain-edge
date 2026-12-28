@@ -57,6 +57,9 @@ use brain_db_sdk::wire::types::{
     SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
 };
 use brain_db_sdk::wire::types::{
+    CheckedAnswerWire, CheckedRowWire, CheckedSourcesWire, CheckedStopWire, CheckedValueWire,
+};
+use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
     EnrichedStatement as WireEnrichedStatement, GraphEnrichment as WireGraphEnrichment,
 };
@@ -2587,6 +2590,128 @@ impl From<WireEnrichedRelation> for RecallRelationDto {
     }
 }
 
+/// The result of a checked relationship read, by `state`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RecallCheckedAnswerDto {
+    /// A single checked value and its evidence.
+    Value { row: RecallCheckedRowDto },
+    /// The checked values in result order, with evidence for each row.
+    List { rows: Vec<RecallCheckedRowDto> },
+    /// An exact unsigned count as a decimal string and its evidence.
+    Count { count: String, sources: Vec<String> },
+    /// The read established that the requested result is absent.
+    Absent,
+    /// The read could not resolve a unique result.
+    Ambiguous,
+    /// The read stopped before establishing or delivering an answer.
+    Incomplete { reason: RecallCheckedStopDto },
+}
+
+impl From<CheckedAnswerWire> for RecallCheckedAnswerDto {
+    fn from(answer: CheckedAnswerWire) -> Self {
+        match answer {
+            CheckedAnswerWire::Value { row } => Self::Value { row: row.into() },
+            CheckedAnswerWire::List { rows } => Self::List {
+                rows: rows.into_iter().map(Into::into).collect(),
+            },
+            CheckedAnswerWire::Count { count, sources } => Self::Count {
+                count: count.to_string(),
+                sources: checked_source_ids(sources),
+            },
+            CheckedAnswerWire::Absent => Self::Absent,
+            CheckedAnswerWire::Ambiguous => Self::Ambiguous,
+            CheckedAnswerWire::Incomplete { reason } => Self::Incomplete {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+/// A checked value and the admitted source memories that cite it.
+#[derive(Debug, Serialize)]
+pub struct RecallCheckedRowDto {
+    pub value: RecallCheckedValueDto,
+    /// Decimal memory IDs in citation order.
+    pub sources: Vec<String>,
+}
+
+impl From<CheckedRowWire> for RecallCheckedRowDto {
+    fn from(row: CheckedRowWire) -> Self {
+        Self {
+            value: row.value.into(),
+            sources: checked_source_ids(row.sources),
+        }
+    }
+}
+
+fn checked_source_ids(sources: CheckedSourcesWire) -> Vec<String> {
+    sources.into_iter().map(|id| id.to_string()).collect()
+}
+
+/// A checked value in its declared representation, by `type`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecallCheckedValueDto {
+    /// A typed claim value.
+    Claim { value: RecallClaimValueDto },
+    /// A Boolean result.
+    Boolean { value: bool },
+    /// A typed statement object.
+    Statement { value: StatementObjectDto },
+}
+
+impl From<CheckedValueWire> for RecallCheckedValueDto {
+    fn from(value: CheckedValueWire) -> Self {
+        match value {
+            CheckedValueWire::Claim { value } => Self::Claim {
+                value: value.into(),
+            },
+            CheckedValueWire::Boolean { value } => Self::Boolean { value },
+            CheckedValueWire::Statement { value } => Self::Statement {
+                value: value.into(),
+            },
+        }
+    }
+}
+
+/// Why the checked read could not establish or deliver an answer.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallCheckedStopDto {
+    Unbound,
+    BindingBudget,
+    Unavailable,
+    Deadline,
+    RowBudget,
+    WorkBudget,
+    FrontierBudget,
+    PageBudget,
+    SourceUnavailable,
+    UnsupportedProjection,
+    PremiseUnproven,
+    Execution,
+}
+
+impl From<CheckedStopWire> for RecallCheckedStopDto {
+    fn from(stop: CheckedStopWire) -> Self {
+        match stop {
+            CheckedStopWire::Unbound => Self::Unbound,
+            CheckedStopWire::BindingBudget => Self::BindingBudget,
+            CheckedStopWire::Unavailable => Self::Unavailable,
+            CheckedStopWire::Deadline => Self::Deadline,
+            CheckedStopWire::RowBudget => Self::RowBudget,
+            CheckedStopWire::WorkBudget => Self::WorkBudget,
+            CheckedStopWire::FrontierBudget => Self::FrontierBudget,
+            CheckedStopWire::PageBudget => Self::PageBudget,
+            CheckedStopWire::SourceUnavailable => Self::SourceUnavailable,
+            CheckedStopWire::UnsupportedProjection => Self::UnsupportedProjection,
+            CheckedStopWire::PremiseUnproven => Self::PremiseUnproven,
+            CheckedStopWire::Execution => Self::Execution,
+        }
+    }
+}
+
 /// `POST /v1/recall` response.
 #[derive(Debug, Serialize)]
 pub struct RecallResponseDto {
@@ -2626,6 +2751,8 @@ pub struct RecallResponseDto {
     /// each group by descending score. Empty when the recall walked no
     /// chain.
     pub paths: Vec<RecallPathDto>,
+    /// The checked relationship result, or `null` when none was returned.
+    pub checked_answer: Option<RecallCheckedAnswerDto>,
     /// Lowercase hex cursor for the next page of `claims`, sent back as
     /// `claims_cursor`. Absent when there is no further page.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2673,6 +2800,7 @@ impl RecallResponseDto {
             claims: Vec::new(),
             sets: Vec::new(),
             paths: Vec::new(),
+            checked_answer: None,
             claims_next_cursor: None,
             evidence_complete: false,
             relevance: RecallRelevanceDto::Unjudged,
@@ -2706,6 +2834,7 @@ impl RecallResponseDto {
             response.evidence_complete = frame.evidence_complete;
             response.relevance = frame.relevance.into();
             response.premise = frame.premise.map(Into::into);
+            response.checked_answer = frame.checked_answer.map(|answer| (*answer).into());
             response.sets = frame
                 .sets
                 .iter()
@@ -6001,6 +6130,100 @@ mod memory_tests {
         MemoryResult,
     };
 
+    #[test]
+    fn checked_answer_serializes_every_state_and_value() {
+        use brain_db_sdk::wire::types::{CheckedRowsWire, StatementObjectWire, StatementValueWire};
+        use serde_json::json;
+
+        let sources = CheckedSourcesWire::new(vec![u128::MAX, 42]).expect("two sources");
+        let claim = CheckedRowWire {
+            value: CheckedValueWire::Claim {
+                value: ClaimValueWire::Quantity {
+                    value: "1.5".into(),
+                    high: Some("2.25".into()),
+                    unit: Some("kg".into()),
+                },
+            },
+            sources: sources.clone(),
+        };
+        let boolean = CheckedRowWire {
+            value: CheckedValueWire::Boolean { value: false },
+            sources: CheckedSourcesWire::default(),
+        };
+        let statement = CheckedRowWire {
+            value: CheckedValueWire::Statement {
+                value: StatementObjectWire::Value(StatementValueWire::UnixNanos(u64::MAX)),
+            },
+            sources: sources.clone(),
+        };
+        let decimal_ids = json!([u128::MAX.to_string(), "42"]);
+        let claim_json = json!({
+            "value": {"type":"claim", "value":{"type":"quantity","value":"1.5","high":"2.25","unit":"kg"}},
+            "sources": decimal_ids
+        });
+        let cases = [
+            (
+                CheckedAnswerWire::Value { row: claim.clone() },
+                json!({"state":"value", "row":claim_json}),
+            ),
+            (
+                CheckedAnswerWire::List {
+                    rows: CheckedRowsWire::new(vec![claim, boolean, statement])
+                        .expect("three rows"),
+                },
+                json!({"state":"list", "rows":[
+                    claim_json,
+                    {"value":{"type":"boolean","value":false}, "sources":[]},
+                    {"value":{"type":"statement","value":{"kind":"value",
+                        "value":{"type":"unix_nanos","value":u64::MAX}}}, "sources":decimal_ids}
+                ]}),
+            ),
+            (
+                CheckedAnswerWire::Count {
+                    count: u64::MAX,
+                    sources,
+                },
+                json!({"state":"count","count":u64::MAX.to_string(),"sources":decimal_ids}),
+            ),
+            (CheckedAnswerWire::Absent, json!({"state":"absent"})),
+            (CheckedAnswerWire::Ambiguous, json!({"state":"ambiguous"})),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(RecallCheckedAnswerDto::from(wire)).expect("checked answer"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn checked_answer_serializes_every_stop_reason() {
+        use CheckedStopWire::*;
+        use serde_json::json;
+
+        let cases = [
+            (Unbound, "unbound"),
+            (BindingBudget, "binding_budget"),
+            (Unavailable, "unavailable"),
+            (Deadline, "deadline"),
+            (RowBudget, "row_budget"),
+            (WorkBudget, "work_budget"),
+            (FrontierBudget, "frontier_budget"),
+            (PageBudget, "page_budget"),
+            (SourceUnavailable, "source_unavailable"),
+            (UnsupportedProjection, "unsupported_projection"),
+            (PremiseUnproven, "premise_unproven"),
+            (Execution, "execution"),
+        ];
+        for (reason, tag) in cases {
+            let answer = RecallCheckedAnswerDto::from(CheckedAnswerWire::Incomplete { reason });
+            assert_eq!(
+                serde_json::to_value(answer).expect("checked stop"),
+                json!({"state":"incomplete","reason":tag})
+            );
+        }
+    }
+
     /// A fact quoted from a source the creator shared reads back with the
     /// `shared` basis, and a quantity names how its amount bounds the value.
     #[test]
@@ -6114,6 +6337,7 @@ mod memory_tests {
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
             event_result: None,
+            checked_answer: None,
             evidence_complete,
             sets: brain_db_sdk::wire::types::Sets::default(),
             paths: brain_db_sdk::wire::types::Paths::default(),
@@ -7668,6 +7892,7 @@ mod recall_trace_tests {
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
             event_result: None,
+            checked_answer: None,
             evidence_complete: true,
             sets: brain_db_sdk::wire::types::Sets::default(),
             paths: brain_db_sdk::wire::types::Paths::default(),

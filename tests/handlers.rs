@@ -1585,6 +1585,69 @@ async fn dispatch(sock: &mut TcpStream, f: &Frame) {
     }
 }
 
+fn checked_recall_answer(cue: &str) -> Option<Box<brain_db_sdk::wire::types::CheckedAnswerWire>> {
+    use brain_db_sdk::wire::types::{
+        CheckedAnswerWire, CheckedRowWire, CheckedRowsWire, CheckedSourcesWire, CheckedStopWire,
+        CheckedValueWire, ClaimValueWire, StatementObjectWire, StatementValueWire,
+    };
+
+    let variant = cue.strip_prefix("checked relationship ")?;
+    let sources = || CheckedSourcesWire::new(vec![u128::MAX, 42]).expect("two sources");
+    let answer = match variant {
+        "value" => CheckedAnswerWire::Value {
+            row: CheckedRowWire {
+                value: CheckedValueWire::Claim {
+                    value: ClaimValueWire::Literal {
+                        text: "blue".into(),
+                    },
+                },
+                sources: sources(),
+            },
+        },
+        "list" => CheckedAnswerWire::List {
+            rows: CheckedRowsWire::new(vec![
+                CheckedRowWire {
+                    value: CheckedValueWire::Boolean { value: false },
+                    sources: sources(),
+                },
+                CheckedRowWire {
+                    value: CheckedValueWire::Statement {
+                        value: StatementObjectWire::Value(StatementValueWire::UnixNanos(
+                            1_700_000_000_000_000_001,
+                        )),
+                    },
+                    sources: CheckedSourcesWire::new(vec![42]).expect("one source"),
+                },
+            ])
+            .expect("two checked rows"),
+        },
+        "count" => CheckedAnswerWire::Count {
+            count: u64::MAX,
+            sources: sources(),
+        },
+        "absent" => CheckedAnswerWire::Absent,
+        "ambiguous" => CheckedAnswerWire::Ambiguous,
+        reason => CheckedAnswerWire::Incomplete {
+            reason: match reason {
+                "unbound" => CheckedStopWire::Unbound,
+                "binding_budget" => CheckedStopWire::BindingBudget,
+                "unavailable" => CheckedStopWire::Unavailable,
+                "deadline" => CheckedStopWire::Deadline,
+                "row_budget" => CheckedStopWire::RowBudget,
+                "work_budget" => CheckedStopWire::WorkBudget,
+                "frontier_budget" => CheckedStopWire::FrontierBudget,
+                "page_budget" => CheckedStopWire::PageBudget,
+                "source_unavailable" => CheckedStopWire::SourceUnavailable,
+                "unsupported_projection" => CheckedStopWire::UnsupportedProjection,
+                "premise_unproven" => CheckedStopWire::PremiseUnproven,
+                "execution" => CheckedStopWire::Execution,
+                _ => panic!("unknown checked relationship fixture {reason}"),
+            },
+        },
+    };
+    Some(Box::new(answer))
+}
+
 async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
     let request: RecallRequest = from_cbor_bytes(request_body(f)).expect("decode recall");
     let (first_hit, second_hit) = if request.cue_text == ASSERTION_UTTERANCE {
@@ -1617,6 +1680,7 @@ async fn respond_to_recall(sock: &mut TcpStream, f: &Frame, sid: u32) {
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
             event_result: None,
+            checked_answer: checked_recall_answer(&request.cue_text),
             evidence_complete: true,
             sets: sample_sets(),
             paths: sample_paths(),
@@ -3929,6 +3993,65 @@ async fn memories_recall_refuses_bad_filter_and_preserves_problem() {
         assert!(body.get("retry_after").is_none(), "{body}");
         assert_eq!(script.opcodes(), [Opcode::RecallReq.as_u16()]);
     }
+}
+
+#[tokio::test]
+async fn recall_checked_answer_preserves_every_variant() {
+    let state = mock_state().await;
+    let ids = json!([u128::MAX.to_string(), "42"]);
+    let mut cases = vec![
+        (
+            "value",
+            json!({"state":"value","row":{
+                "value":{"type":"claim","value":{"type":"literal","text":"blue"}},"sources":ids
+            }}),
+        ),
+        (
+            "list",
+            json!({"state":"list","rows":[
+                {"value":{"type":"boolean","value":false},"sources":ids},
+                {"value":{"type":"statement","value":{"kind":"value",
+                    "value":{"type":"unix_nanos","value":1_700_000_000_000_000_001_u64}}},"sources":["42"]}
+            ]}),
+        ),
+        (
+            "count",
+            json!({"state":"count","count":u64::MAX.to_string(),"sources":ids}),
+        ),
+        ("absent", json!({"state":"absent"})),
+        ("ambiguous", json!({"state":"ambiguous"})),
+    ];
+    cases.extend(
+        [
+            "unbound",
+            "binding_budget",
+            "unavailable",
+            "deadline",
+            "row_budget",
+            "work_budget",
+            "frontier_budget",
+            "page_budget",
+            "source_unavailable",
+            "unsupported_projection",
+            "premise_unproven",
+            "execution",
+        ]
+        .into_iter()
+        .map(|reason| (reason, json!({"state":"incomplete","reason":reason}))),
+    );
+    for (variant, expected) in cases {
+        let request = json!({"query":format!("checked relationship {variant}")}).to_string();
+        let (status, response) = send(state.clone(), "POST", "/v1/recall", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{variant}: {response}");
+        assert_eq!(response.get("checked_answer"), Some(&expected), "{variant}");
+    }
+}
+
+#[tokio::test]
+async fn recall_checked_answer_is_explicitly_null_when_missing() {
+    let (status, body) = send(mock_state().await, "POST", "/v1/recall", Some(RECALL_BODY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.get("checked_answer"), Some(&serde_json::Value::Null));
 }
 
 #[tokio::test]

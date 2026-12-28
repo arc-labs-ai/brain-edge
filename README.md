@@ -90,7 +90,7 @@ subject there, and erasing a subject means destroying that key's data set.
 | `GET` | `/v1/memories/{id}/similar` | `limit?` (1–100, default 10), `min_score?` (finite, 0–1 inclusive), `same_speaker?` (default `false`) | `{ data, meta: { incomplete } }` — live peers ranked by similarity to the stored embedding, excluding the seed. Each row adds `score` to the memory list row. `same_speaker=true` requires equal stored speakers, including two absent speakers |
 | `GET` | `/v1/memories/{id}/history` | `limit?` (1–100, default 50), `cursor?` | `{ data, meta: { next_cursor?, truncated_before? } }` — the memory's changes in chronological order (the body contains only `data` and `meta`) |
 | `GET` | `/v1/memories/{id}/related` | `group?`, `limit?` (1–100, default 5), `cursor?` (requires `group`) | `{ data: [{ group, count, items, next_cursor? }], meta: {} }` — related memories grouped by relationship. Each item is a memory list row plus `via`, the UUIDs it shares with the anchor memory |
-| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, sets, paths, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
+| `POST`   | `/v1/recall`      | `{ query, max_results?, subject?, include_text?, include_graph?, include_edges?, include_trace?, want?, resolved_cell?, claims_cursor?, confidence_threshold?, session_filter?, age_bound_unix_nanos?, as_of_record_time_unix_nanos?, kinds?, speaker?, entity?, state?, salience_floor?, time_window? }` | `{ shape, evidence_complete, relevance, memories, shape_disposition, claims, sets, paths, checked_answer, is_final, cumulative_count, settled_through_lsn, accepted_write_lsn, premise?, degraded?, empty_reason?, emptied_by_state?, cell?, claims_next_cursor?, estimated_remaining?, trace? }` — see [Recall](#recall) |
 | `POST`   | `/v1/links`       | `{ source, target, kind, weight? }`        | `{ source, target, kind, weight, created_at_unix_nanos, already_existed }` |
 | `DELETE` | `/v1/links`       | `{ source, target, kind }`                 | `{ source, target, kind, removed }` |
 | `POST`   | `/v1/plan`        | `{ start:{text\|memory_id}, goal:{…}, max_steps?, strategy? }` | `{ steps: [{ step_index, memory_id, text, transition_kind, confidence, estimated_distance_to_goal }] }` |
@@ -237,6 +237,28 @@ size, not by a fixed count: an untruncated set lists every member, and
 (`total` is exact) or `deadline` when the request deadline stopped the read
 (`total` is a lower bound), and covers a member listing fewer occurrences than
 its `occurrence_total` too. `sets` is empty when the query binds none.
+`checked_answer` is `null` when the final recall frame has no checked
+relationship result. A result has one `state`:
+
+| State | Additional fields |
+| --- | --- |
+| `value` | `row` |
+| `list` | `rows` in result order |
+| `count` | `count` as an exact unsigned decimal string, and `sources` |
+| `absent` | None |
+| `ambiguous` | None |
+| `incomplete` | `reason` |
+
+Each row has a `value` and `sources`. Each source is an admitted memory ID
+encoded as a decimal string, in citation order. A row's `value` has a `type`
+and a nested `value`: `claim` carries a typed claim value, `boolean` carries a
+JSON boolean, and `statement` carries a typed statement object (the same
+shape as [Typed graph](#typed-graph), including nanoseconds for `unix_nanos`).
+An incomplete result's `reason` is one of `unbound`, `binding_budget`,
+`unavailable`, `deadline`, `row_budget`, `work_budget`, `frontier_budget`,
+`page_budget`, `source_unavailable`, `unsupported_projection`,
+`premise_unproven`, and `execution`.
+
 `paths` lists the graph paths the query's chain of relations walked from the
 subjects it binds, from the final frame: at most six, complete paths before
 partial ones, each group by descending `score`; empty when the recall walked no
