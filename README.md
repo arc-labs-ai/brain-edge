@@ -564,7 +564,9 @@ subject), `label` `speaker`, `addressee`, `reader`, `speaker_group`,
 `narrator`, `named`, `pro_form` or `described`, and `resolution`
 `{ basis: "declared", agent }` (`creator`, `segment_creator`, `audience`,
 `audience_group`, `organization`, `source`), `{ basis: "composer" }`,
-`{ basis: "identity", rule: "short_form" }` or `{ basis: "unresolved" }`. An
+`{ basis: "identity", rule: "short_form" }` or `{ basis: "generic" }` (no
+individual is meant: the cited words refer to a kind or make a generic
+mention). An
 assertion's `modality` is `asked` when the source asks whether it holds and
 states nothing about it. A fact's text is the memory's derivation text: the
 stored text, then each nonblank attachment description after a blank line, so a
@@ -766,6 +768,14 @@ validity filter is either `as_of_unix_nanos` or a `valid_from_unix_nanos` /
 `valid_to_unix_nanos` window; both together, or a window whose start is not before
 its end, is `400`.
 
+Statement detail, list and history rows carry `event_at_unix_nanos`,
+`valid_from_unix_nanos` and `valid_to_unix_nanos`, each `null` when the claim
+states no such instant or bound, and `assertion_times`, the time each
+supporting assertion states, shaped as a recall claim's `assertion_times`
+(empty when no assertion projected the claim). Memory inspect `statements` and
+`relations` items carry `valid_from` and `valid_to` (each nullable) and
+`assertion_times` the same way.
+
 Statement detail, list and history rows carry `event_time`: when an event
 happened as its source states it, in its single ISO 8601 / EDTF form
 (`"T10:05"`, `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
@@ -789,17 +799,20 @@ Relation detail, both list directions, traversal steps and graph-export
 `relation` edges name a relation by one identity: `relation_id`,
 `relation_type`, `open_label`, `symmetric` and `evidence`. `open_label` is
 `null` on a declared relation type, else `{ text, definition, role,
-predicate_id }`: `role` is `{ slot, name? }`, the part the target plays in the
-fact that projected the relation, and `predicate_id` the canonical predicate it
-states; both are `null` on a directly written edge. Projected edges between the
+source_role, predicate_id }`: `role` is `{ slot, name? }`, the part the target
+plays in the fact that projected the relation, `source_role` the part the
+source plays in it, and `predicate_id` the canonical predicate it states; all
+three are `null` on a directly written edge. Projected edges between the
 same endpoints stating the same predicate in the same role are one relation,
 whatever words stated them. A `symmetric` relation (a `participant` role, or an
 unlabelled association) is listed from both endpoints and traversed either way;
 a directed one is listed from `from_entity` and arrives at `to_entity`.
-`evidence` is `{ count, sources }`: `count` distinct memories stand behind the
-relation, and `sources` lists the first 32 of them in evidence order, each
-`{ memory_id, assertion_id }` with the decimal memory ID and the assertion that
-projected the relation, `null` for a directly written one.
+`evidence` is `{ count, sources, assertion_times }`: `count` distinct memories
+stand behind the relation, `sources` lists the first 32 of them in evidence
+order, each `{ memory_id, assertion_id }` with the decimal memory ID and the
+assertion that projected the relation, `null` for a directly written one, and
+`assertion_times` lists the time each projecting assertion states, shaped as
+a recall claim's `assertion_times` (empty for a directly written relation).
 
 Every relation row has one shape: the identity, `polarity`, `modality`,
 `recurrence`, `from_entity`, `from_name`, `from_kind`, `to_entity`, `to_name`,

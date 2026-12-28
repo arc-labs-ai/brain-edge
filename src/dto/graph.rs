@@ -322,7 +322,7 @@ impl From<GraphStatementRef> for GraphStatementDto {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum GraphEdgeIdentityDto {
-    Relation(RelationIdentityDto),
+    Relation(Box<RelationIdentityDto>),
     Display { label: String },
 }
 
@@ -351,7 +351,7 @@ impl From<GraphEdge> for GraphEdgeDto {
             to_id: node_id_str(&e.to_id, to_kind),
             kind,
             identity: match e.relation {
-                Some(identity) => GraphEdgeIdentityDto::Relation(identity.into()),
+                Some(identity) => GraphEdgeIdentityDto::Relation(Box::new(identity.into())),
                 None => GraphEdgeIdentityDto::Display { label: e.label },
             },
             statement: e.statement.map(GraphStatementDto::from),
@@ -674,6 +674,7 @@ mod graph_tests {
                 evidence: RelationEvidence {
                     count: 2,
                     sources: Vec::new(),
+                    assertion_times: Vec::new(),
                 },
             }),
             polarity: Some(Polarity::Positive),
@@ -685,6 +686,7 @@ mod graph_tests {
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["symmetric"], true);
         assert_eq!(json["evidence"]["count"], 2);
+        assert_eq!(json["evidence"]["assertion_times"], serde_json::json!([]));
         assert!(json["open_label"].is_null());
     }
 }

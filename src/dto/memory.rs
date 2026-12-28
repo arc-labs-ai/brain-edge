@@ -18,7 +18,7 @@ use brain_db_sdk::wire::types::{
     AssertionInspectRow, AssertionInspectView, AssertionKind, AssertionLinkView,
     AssertionPredicateView, AssertionProperty, AssertionTimeAnchorView, AssertionTimeBound,
     AssertionTimeView, AssertionValueView, Attachment, AttributionAgent, AttributionBasis,
-    AttributionView, Audience, Citation, CivilDateTime, CreatedAt, LinkKind, Modality, Polarity,
+    AttributionView, Audience, Citation, CreatedAt, LinkKind, Modality, Polarity,
     PromotedAssertion, PromotedTime, QuantityBoundView, QuantityOfView, QuantityRefView,
     QuantitySpans, QuantityUnit, QuantityValue, QuantityView, QuestionView, Recurrence,
     ReferenceBasis, RoleReferenceView, SegmentSource, Source, SourceContext, SourceKindWire, Span,
@@ -48,13 +48,12 @@ use brain_db_sdk::wire::types::{
     StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
-    AssertionPathEdgeWire, AssertionTimeAnchor, AssertionTimeAxis, CitedAssertionTime,
-    ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
-    EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire, PathCompletionWire,
-    PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire, PathStopWire, PathView,
-    ProjectedAssertionTime, PropertyCardinalityWire, RecallTraceEvidencePart, RecallTraceWalk,
-    RelationClassWire, RelationRole, SetMemberWire, SetOccurrencesWire, SetReadingKindWire,
-    SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
+    AssertionPathEdgeWire, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources,
+    ClaimValueWire, EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire,
+    PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire, PathStopWire,
+    PathView, PropertyCardinalityWire, RecallTraceEvidencePart, RecallTraceWalk, RelationClassWire,
+    RelationRole, SetMemberWire, SetOccurrencesWire, SetReadingKindWire, SetReadingWire,
+    SetSpanWire, SetTruncationWire, SetView,
 };
 use brain_db_sdk::wire::types::{
     CheckedAnswerWire, CheckedRowWire, CheckedSourcesWire, CheckedStopWire, CheckedValueWire,
@@ -72,11 +71,15 @@ use brain_db_sdk::wire::types::{
     RecallTraceRelevance, RecallTraceSlot, RecallTraceSlotResolution, TraceCitation,
     TraceDocumentKind, TraceEvidenceId, TraceReadBackend, TraceSection, TraceSpan, TraceTimeBounds,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 
+use super::assertion_time::{
+    AssertionTimeBoundDto, CitedAssertionTimeDto, ProjectedAssertionTimeDto, TimePointDto,
+    TimePrecisionDto,
+};
 use super::receipt::{AssertionIdDto, DerivationReceiptDto, InspectPageDto, InspectReceiptDto};
 use super::statement::StatementObjectDto;
 use super::{DecimalU64, hex_decode, hex_encode, parse_memory_id, uuid_string};
@@ -873,19 +876,6 @@ impl From<CreatedAt> for CreatedAtDto {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "TimePoint", rename_all = "snake_case")]
-enum TimePointDto {
-    Instant(
-        #[serde(
-            serialize_with = "serialize_nanos",
-            deserialize_with = "deserialize_nanos"
-        )]
-        i128,
-    ),
-    Civil(#[serde(deserialize_with = "deserialize_civil")] CivilDateTime),
-}
-
 fn deserialize_created_at<'de, D: Deserializer<'de>>(
     decoder: D,
 ) -> Result<Option<CreatedAtDto>, D::Error> {
@@ -957,68 +947,6 @@ fn deserialize_source_rows<'de, D: Deserializer<'de>, T: Deserialize<'de>, const
     }
 
     decoder.deserialize_seq(Rows::<T, LIMIT>(std::marker::PhantomData))
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "TimePrecision", rename_all = "snake_case")]
-enum TimePrecisionDto {
-    Year,
-    Season,
-    Month,
-    Week,
-    Day,
-    PartOfDay,
-    Hour,
-    Minute,
-    Second,
-    Nanos,
-    Unknown,
-    UnknownWithinRange,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "CivilDateTime", deny_unknown_fields)]
-struct CivilDateTimeDto {
-    year: i32,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    nanosecond: u32,
-}
-
-fn deserialize_civil<'de, D: Deserializer<'de>>(decoder: D) -> Result<CivilDateTime, D::Error> {
-    let dt = CivilDateTimeDto::deserialize(decoder)?;
-    let days = match dt.month {
-        2 if dt.year % 4 == 0 && (dt.year % 100 != 0 || dt.year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => 0,
-    };
-    if !(1..=days).contains(&dt.day)
-        || dt.hour >= 24
-        || dt.minute >= 60
-        || dt.second >= 60
-        || dt.nanosecond >= 1_000_000_000
-    {
-        return Err(de::Error::custom("invalid civil date or clock reading"));
-    }
-    Ok(dt)
-}
-
-fn serialize_nanos<S: Serializer>(nanos: &i128, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(nanos)
-}
-
-fn deserialize_nanos<'de, D: Deserializer<'de>>(decoder: D) -> Result<i128, D::Error> {
-    let value = String::deserialize(decoder)?;
-    let digits = value.strip_prefix('-').unwrap_or(&value);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(de::Error::custom("expected signed decimal nanoseconds"));
-    }
-    value.parse().map_err(de::Error::custom)
 }
 
 fn deserialize_lang<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Box<str>>, D::Error> {
@@ -1549,7 +1477,7 @@ pub struct RecallHitClaimDto {
     /// The time each supporting assertion states and where its memory cites
     /// it, for at most three supporting assertions; empty when none was
     /// projected.
-    pub assertion_times: Vec<RecallCitedAssertionTimeDto>,
+    pub assertion_times: Vec<CitedAssertionTimeDto>,
     pub currency: RecallClaimCurrencyDto,
     pub sources: RecallClaimSourcesDto,
 }
@@ -1571,140 +1499,6 @@ impl From<HitClaim> for RecallHitClaimDto {
                 .unwrap_or_default(),
             currency: claim.currency.into(),
             sources: claim.sources.into(),
-        }
-    }
-}
-
-/// The time one supporting assertion states, and where its memory cites it.
-#[derive(Debug, Serialize)]
-pub struct RecallCitedAssertionTimeDto {
-    pub assertion_id: AssertionIdDto,
-    /// The half-open byte range of the assertion in its memory's text.
-    pub citation: Span,
-    pub time: ProjectedAssertionTimeDto,
-    /// When Brain recorded the assertion, in Unix nanoseconds.
-    pub recorded_at_unix_nanos: u64,
-}
-
-impl From<CitedAssertionTime> for RecallCitedAssertionTimeDto {
-    fn from(time: CitedAssertionTime) -> Self {
-        Self {
-            assertion_id: time.assertion_id.into(),
-            citation: time.citation,
-            time: time.time.into(),
-            recorded_at_unix_nanos: time.recorded_at_unix_nanos,
-        }
-    }
-}
-
-/// An assertion's time on one clock, by `state`: `unknown` when the
-/// assertion states none on that clock, or `stated` with the interval
-/// `[start, end)`, its precision, whether it is approximate, and what
-/// positions it.
-#[derive(Debug, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ProjectedAssertionTimeDto {
-    Unknown {
-        #[serde(with = "AssertionTimeAxisDto")]
-        axis: AssertionTimeAxis,
-    },
-    Stated {
-        #[serde(with = "AssertionTimeAxisDto")]
-        axis: AssertionTimeAxis,
-        #[serde(with = "AssertionTimeBoundDto")]
-        start: AssertionTimeBound,
-        #[serde(with = "AssertionTimeBoundDto")]
-        end: AssertionTimeBound,
-        #[serde(with = "TimePrecisionDto")]
-        precision: TimePrecision,
-        approximate: bool,
-        anchor: ProjectedAssertionTimeAnchorDto,
-    },
-}
-
-impl From<ProjectedAssertionTime> for ProjectedAssertionTimeDto {
-    fn from(time: ProjectedAssertionTime) -> Self {
-        match time {
-            ProjectedAssertionTime::Unknown { axis } => Self::Unknown { axis },
-            ProjectedAssertionTime::Stated {
-                axis,
-                bounds,
-                precision,
-                approximate,
-                anchor,
-            } => Self::Stated {
-                axis,
-                start: bounds.start,
-                end: bounds.end,
-                precision,
-                approximate,
-                anchor: anchor.into(),
-            },
-        }
-    }
-}
-
-/// The clock a projected interval applies to: when the event occurred, when
-/// the stated fact holds, or when it was recorded.
-#[derive(Serialize)]
-#[serde(remote = "AssertionTimeAxis", rename_all = "snake_case")]
-enum AssertionTimeAxisDto {
-    Occurred,
-    Valid,
-    Recorded,
-}
-
-/// What positions a projected interval, by `type`: an `absolute` statement;
-/// the source's creation or recording time (`at`, `null` when the source
-/// gives none); or another assertion of the same derivation, by `ordinal`,
-/// in the stated `relation`.
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ProjectedAssertionTimeAnchorDto {
-    Absolute,
-    SourceCreated {
-        at: Option<AnchorTimePointDto>,
-    },
-    SourceRecorded {
-        at: Option<AnchorTimePointDto>,
-    },
-    Assertion {
-        ordinal: u32,
-        relation: AnchorRelation,
-    },
-}
-
-impl From<AssertionTimeAnchor> for ProjectedAssertionTimeAnchorDto {
-    fn from(anchor: AssertionTimeAnchor) -> Self {
-        match anchor {
-            AssertionTimeAnchor::Absolute => Self::Absolute,
-            AssertionTimeAnchor::SourceCreated(at) => Self::SourceCreated {
-                at: at.map(Into::into),
-            },
-            AssertionTimeAnchor::SourceRecorded(at) => Self::SourceRecorded {
-                at: at.map(Into::into),
-            },
-            AssertionTimeAnchor::Assertion { ordinal, relation } => {
-                Self::Assertion { ordinal, relation }
-            }
-        }
-    }
-}
-
-/// A point in time: an `instant` in signed decimal Unix nanoseconds, or a
-/// `civil` date-time with no zone.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnchorTimePointDto {
-    Instant(#[serde(serialize_with = "serialize_nanos")] i128),
-    Civil(#[serde(with = "CivilDateTimeDto")] CivilDateTime),
-}
-
-impl From<TimePoint> for AnchorTimePointDto {
-    fn from(point: TimePoint) -> Self {
-        match point {
-            TimePoint::Instant(nanos) => Self::Instant(nanos),
-            TimePoint::Civil(civil) => Self::Civil(civil),
         }
     }
 }
@@ -3871,8 +3665,15 @@ pub struct InspectStatementDto {
     pub kind: &'static str,
     pub confidence: f32,
     pub state: ClaimStateDto,
-    pub valid_from: u64,
+    /// When the claim starts to hold (unix nanos); `null` when no start is
+    /// stated.
+    pub valid_from: Option<u64>,
+    /// When the claim stops holding (unix nanos); `null` when no end is
+    /// stated.
     pub valid_to: Option<u64>,
+    /// The time each supporting assertion states and where its memory cites
+    /// it; empty when no assertion projected the claim.
+    pub assertion_times: Vec<CitedAssertionTimeDto>,
     pub superseded_by: Option<String>,
     pub templated_questions: Vec<String>,
 }
@@ -3899,6 +3700,7 @@ impl From<InspectStatementWire> for InspectStatementDto {
             state: row.state.into(),
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            assertion_times: row.assertion_times.into_iter().map(Into::into).collect(),
             superseded_by: row.superseded_by.as_ref().map(uuid_string),
             templated_questions: row.templated_questions,
         }
@@ -3934,8 +3736,15 @@ pub struct InspectRelationDto {
     pub subject: String,
     pub predicate: String,
     pub object: String,
-    pub valid_from: u64,
+    /// When the relation starts to hold (unix nanos); `null` when no start
+    /// is stated.
+    pub valid_from: Option<u64>,
+    /// When the relation stops holding (unix nanos); `null` when no end is
+    /// stated.
     pub valid_to: Option<u64>,
+    /// The time each assertion that projected the relation states and where
+    /// its memory cites it; empty when no assertion projected it.
+    pub assertion_times: Vec<CitedAssertionTimeDto>,
     pub state: InspectRelationStateWire,
     /// `negative`: the source denies the relation.
     pub polarity: Polarity,
@@ -3950,6 +3759,7 @@ impl From<InspectRelationWire> for InspectRelationDto {
             object: uuid_string(&row.object),
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            assertion_times: row.assertion_times.into_iter().map(Into::into).collect(),
             state: row.state,
             polarity: row.polarity,
         }
@@ -4133,16 +3943,6 @@ impl PromotedTimeDto {
             text: time.text.filter(|_| include_text),
         }
     }
-}
-
-#[derive(Serialize)]
-#[serde(remote = "AssertionTimeBound", rename_all = "snake_case")]
-enum AssertionTimeBoundDto {
-    Known(#[serde(with = "TimePointDto")] TimePoint),
-    Uncertain(#[serde(with = "TimePointDto")] TimePoint),
-    Open,
-    Unknown,
-    Unresolved,
 }
 
 /// The current assertion and receipt pages of a memory's published derivation.
@@ -6599,11 +6399,11 @@ mod memory_tests {
                 Some(RoleReferenceView {
                     span: Some(Span { start: 0, end: 2 }),
                     label: ReferenceLabelView::ProForm,
-                    resolution: ReferenceResolutionView::Unresolved,
+                    resolution: ReferenceResolutionView::Generic,
                 }),
                 serde_json::json!({
                     "span": {"start": 0, "end": 2}, "label": "pro_form",
-                    "resolution": {"basis": "unresolved"}
+                    "resolution": {"basis": "generic"}
                 }),
             ),
             (None, serde_json::Value::Null),
@@ -7308,6 +7108,25 @@ mod memory_tests {
         assert_eq!(dto.relations[0].to_name.as_deref(), Some("Mira"));
         let json = serde_json::to_value(&dto.statements[0]).expect("serialize");
         assert_eq!(json["polarity"], "negative");
+    }
+
+    /// A relation a source asks about reads as `asked`, once.
+    #[test]
+    fn an_asked_enriched_relation_reads_as_asked() {
+        let g = WireGraphEnrichment {
+            entities: Vec::new(),
+            statements: Vec::new(),
+            relations: vec![WireEnrichedRelation {
+                from_name: Some("Lina".to_string()),
+                predicate: "brain:reports_to".to_string(),
+                to_name: Some("Mira".to_string()),
+                polarity: brain_db_sdk::wire::types::TracePolarity::Affirmed,
+                modality: TraceModality::Asked,
+            }],
+        };
+        let json = serde_json::to_value(&RecallGraphDto::from(g).relations[0]).expect("serialize");
+        assert_eq!(json["modality"], "asked");
+        assert_eq!(json["recurrence"], "single");
     }
 
     /// A literal object carries no entity id, and the key is absent rather
@@ -8482,7 +8301,10 @@ mod recall_trace_tests {
 #[cfg(test)]
 mod path_evidence_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{AssertionId, AssertionTimeBounds, GenericRelationSlot};
+    use brain_db_sdk::wire::types::{
+        AssertionId, AssertionTimeAnchor, AssertionTimeAxis, AssertionTimeBounds,
+        CitedAssertionTime, GenericRelationSlot, ProjectedAssertionTime,
+    };
     use serde_json::json;
 
     fn role(slot: GenericRelationSlot, name: Option<&str>) -> RelationRole {
@@ -8565,59 +8387,6 @@ mod path_evidence_tests {
                 }
             })
         );
-    }
-
-    /// Every anchor and the unknown time reach the response under their own
-    /// names, a civil point with its fields and an absent point as null.
-    #[test]
-    fn every_projected_time_and_anchor_has_its_own_shape() {
-        let civil = CivilDateTime {
-            year: 2024,
-            month: 2,
-            day: 29,
-            hour: 9,
-            minute: 30,
-            second: 0,
-            nanosecond: 0,
-        };
-        for (anchor, expected) in [
-            (AssertionTimeAnchor::Absolute, json!({"type": "absolute"})),
-            (
-                AssertionTimeAnchor::SourceCreated(None),
-                json!({"type": "source_created", "at": null}),
-            ),
-            (
-                AssertionTimeAnchor::SourceRecorded(Some(TimePoint::Civil(civil))),
-                json!({"type": "source_recorded", "at": {"civil": {
-                    "year": 2024, "month": 2, "day": 29, "hour": 9,
-                    "minute": 30, "second": 0, "nanosecond": 0
-                }}}),
-            ),
-            (
-                AssertionTimeAnchor::Assertion {
-                    ordinal: 3,
-                    relation: AnchorRelation::Until,
-                },
-                json!({"type": "assertion", "ordinal": 3, "relation": "until"}),
-            ),
-        ] {
-            let json =
-                serde_json::to_value(ProjectedAssertionTimeDto::from(stated(anchor))).unwrap();
-            assert_eq!(json["anchor"], expected);
-        }
-        for (axis, name) in [
-            (AssertionTimeAxis::Occurred, "occurred"),
-            (AssertionTimeAxis::Valid, "valid"),
-            (AssertionTimeAxis::Recorded, "recorded"),
-        ] {
-            assert_eq!(
-                serde_json::to_value(ProjectedAssertionTimeDto::from(
-                    ProjectedAssertionTime::Unknown { axis }
-                ))
-                .unwrap(),
-                json!({"state": "unknown", "axis": name})
-            );
-        }
     }
 
     fn claim(assertion_times: serde_json::Value) -> serde_json::Value {

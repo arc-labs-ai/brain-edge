@@ -24,6 +24,7 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::assertion_time::CitedAssertionTimeDto;
 use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default page size for `GET /v1/statements` when the client omits `limit`.
@@ -223,16 +224,21 @@ pub struct StatementDetailDto {
     /// from `superseded_by`, which is one claim's link to its replacement.
     /// Read `unspecified` as "this server said nothing", never as `current`.
     pub state: &'static str,
-    /// When the content happened (unix nanos; `0` = unset).
-    pub event_at_unix_nanos: u64,
+    /// When the content happened (unix nanos); `null` when the claim states
+    /// no instant.
+    pub event_at_unix_nanos: Option<u64>,
     /// When an event happened as its source states it (`"T10:05"`,
     /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
     /// instant; `null` for a claim that is no event or states no time.
     pub event_time: Option<String>,
-    /// Bi-temporal validity start (unix nanos).
-    pub valid_from_unix_nanos: u64,
-    /// Bi-temporal validity end (`0` = still valid).
-    pub valid_to_unix_nanos: u64,
+    /// Bi-temporal validity start (unix nanos); `null` when no start is
+    /// stated.
+    pub valid_from_unix_nanos: Option<u64>,
+    /// Bi-temporal validity end (unix nanos); `null` when no end is stated.
+    pub valid_to_unix_nanos: Option<u64>,
+    /// The time each supporting assertion states and where its memory cites
+    /// it; empty when no assertion projected the claim.
+    pub assertion_times: Vec<CitedAssertionTimeDto>,
     /// Whether the statement is tombstoned.
     pub tombstoned: bool,
 
@@ -353,6 +359,11 @@ impl From<StatementView> for StatementDetailDto {
             event_time: v.event_time,
             valid_from_unix_nanos: v.valid_from_unix_nanos,
             valid_to_unix_nanos: v.valid_to_unix_nanos,
+            assertion_times: v
+                .assertion_times
+                .into_iter()
+                .map(CitedAssertionTimeDto::from)
+                .collect(),
             tombstoned: v.tombstoned,
             version: v.version,
             superseded_by: optional_uuid(&v.superseded_by),
@@ -1262,9 +1273,10 @@ mod statement_authoring_tests {
                     extractor_id: 0,
                     extracted_at_unix_nanos: 0,
                     schema_version: 0,
-                    valid_from_unix_nanos: 0,
-                    valid_to_unix_nanos: 0,
-                    event_at_unix_nanos: 0,
+                    valid_from_unix_nanos: None,
+                    valid_to_unix_nanos: None,
+                    event_at_unix_nanos: None,
+                    assertion_times: Vec::new(),
                     event_time: None,
                     version: 1,
                     superseded_by: [0u8; 16],
@@ -1316,9 +1328,10 @@ mod statement_authoring_tests {
             extractor_id: 0,
             extracted_at_unix_nanos: 0,
             schema_version: 0,
-            valid_from_unix_nanos: 0,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
+            valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
+            event_at_unix_nanos: None,
+            assertion_times: Vec::new(),
             event_time: None,
             version: 1,
             superseded_by: [0u8; 16],

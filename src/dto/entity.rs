@@ -1003,6 +1003,7 @@ mod entity_tests {
                         memory_id: 4,
                         assertion_id: None,
                     }],
+                    assertion_times: Vec::new(),
                 },
             },
             from: [0x02u8; 16],

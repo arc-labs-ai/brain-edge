@@ -2444,8 +2444,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "8c54ee7eb2068b2fb8a31e69c658788922d10b01",
-    "sha256": "2bab056936a20674ce34046d23684d9bd2606e15bb1dcc0b25aa2e60031a4115"
+    "revision": "b74312b5cc04b5455c9870fbe83653aaa0e42941",
+    "sha256": "657b6b120207ce039c73f773682fe328f191a324ec82118fd49c3fbff14c77ce"
   },
   "sources": {
     "assertion": {

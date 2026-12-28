@@ -244,6 +244,49 @@ fn sample_entity_view() -> EntityView {
     }
 }
 
+/// The time one supporting assertion states: "occurred" from 1000000001,
+/// ending around 1000000002, positioned after assertion 2 of its derivation,
+/// cited at bytes 0..12 of memory `memory_id`.
+fn cited_assertion_time(
+    memory_id: u128,
+    ordinal: u32,
+) -> brain_db_sdk::wire::types::CitedAssertionTime {
+    serde_json::from_value(json!({
+        "assertion_id": {"memory_id": memory_id, "generation": 1, "ordinal": ordinal},
+        "citation": {"start": 0, "end": 12},
+        "time": {"stated": {
+            "axis": "occurred",
+            "bounds": {
+                "start": {"known": {"Instant": 1_000_000_001_u64}},
+                "end": {"uncertain": {"Instant": 1_000_000_002_u64}}
+            },
+            "precision": "Second",
+            "approximate": false,
+            "anchor": {"assertion": {"ordinal": 2, "relation": "after"}}
+        }},
+        "recorded_at_unix_nanos": 5
+    }))
+    .expect("cited assertion time fixture")
+}
+
+/// `cited_assertion_time` as every read renders it.
+fn cited_assertion_time_json(memory_id: u128, ordinal: u32) -> serde_json::Value {
+    json!({
+        "assertion_id": {"memory_id": memory_id.to_string(), "generation": "1", "ordinal": ordinal},
+        "citation": {"start": 0, "end": 12},
+        "time": {
+            "state": "stated",
+            "axis": "occurred",
+            "start": {"known": {"instant": "1000000001"}},
+            "end": {"uncertain": {"instant": "1000000002"}},
+            "precision": "second",
+            "approximate": false,
+            "anchor": {"type": "assertion", "ordinal": 2, "relation": "after"}
+        },
+        "recorded_at_unix_nanos": 5
+    })
+}
+
 fn declared_relation_identity() -> RelationIdentity {
     RelationIdentity {
         relation_id: seeded_wire_id(0x10),
@@ -256,6 +299,7 @@ fn declared_relation_identity() -> RelationIdentity {
                 memory_id: INSPECT_MEMORY_ID,
                 assertion_id: None,
             }],
+            assertion_times: Vec::new(),
         },
     }
 }
@@ -268,6 +312,7 @@ fn open_relation_identity() -> RelationIdentity {
             text: "worked alongside".into(),
             definition: "collaborated with on assigned work".into(),
             role: None,
+            source_role: None,
             predicate: None,
         }),
         symmetric: false,
@@ -277,6 +322,7 @@ fn open_relation_identity() -> RelationIdentity {
                 memory_id: INSPECT_MEMORY_ID,
                 assertion_id: None,
             }],
+            assertion_times: Vec::new(),
         },
     }
 }
@@ -292,6 +338,10 @@ fn projected_relation_identity() -> RelationIdentity {
             definition: "collaborate with on assigned work".into(),
             role: Some(RelationRole {
                 slot: GenericRelationSlot::Participant,
+                name: None,
+            }),
+            source_role: Some(RelationRole {
+                slot: GenericRelationSlot::Subject,
                 name: None,
             }),
             predicate: Some(17),
@@ -317,6 +367,7 @@ fn projected_relation_identity() -> RelationIdentity {
                     }),
                 },
             ],
+            assertion_times: vec![cited_assertion_time(9 << 16, 0)],
         },
     }
 }
@@ -419,9 +470,10 @@ fn sample_statement_view() -> StatementView {
         extractor_id: 0,
         extracted_at_unix_nanos: 1,
         schema_version: 1,
-        valid_from_unix_nanos: 10,
-        valid_to_unix_nanos: 0,
-        event_at_unix_nanos: 5,
+        valid_from_unix_nanos: Some(10),
+        valid_to_unix_nanos: None,
+        event_at_unix_nanos: Some(5),
+        assertion_times: vec![cited_assertion_time(INSPECT_MEMORY_ID, 1)],
         event_time: None,
         version: 1,
         superseded_by: [0; 16],
@@ -2298,8 +2350,9 @@ fn inspect_fixture(request: &MemoryInspectRequest) -> MemoryInspectResponse {
                 subject: seeded_wire_id(2),
                 predicate: "visited".into(),
                 object: seeded_wire_id(3),
-                valid_from: 100,
+                valid_from: None,
                 valid_to: Some(150),
+                assertion_times: Vec::new(),
                 state: InspectRelationStateWire::Superseded,
                 polarity: brain_db_sdk::wire::types::Polarity::Negative,
             })
@@ -2362,8 +2415,9 @@ fn inspect_statement_fixture(
         } else {
             ClaimStateWire::Current
         },
-        valid_from: 100,
+        valid_from: Some(100),
         valid_to: None,
+        assertion_times: vec![cited_assertion_time(INSPECT_MEMORY_ID, 1)],
         superseded_by: None,
         templated_questions: vec!["Where did Ada go?".into()],
     }
@@ -4210,7 +4264,7 @@ async fn relation_list_rows_carry_identity_direction_rule_and_evidence() {
         rels[0]["evidence"],
         json!({"count": 1, "sources": [
             {"memory_id": INSPECT_MEMORY_ID.to_string(), "assertion_id": null}
-        ]})
+        ], "assertion_times": []})
     );
     assert_eq!(rels[1]["relation_type"], "brain:related_to");
     assert_eq!(
@@ -4219,11 +4273,16 @@ async fn relation_list_rows_carry_identity_direction_rule_and_evidence() {
             "text": "works there with",
             "definition": "collaborate with on assigned work",
             "role": {"slot": "participant"},
+            "source_role": {"slot": "subject"},
             "predicate_id": 17
         })
     );
     assert_eq!(rels[1]["symmetric"], true);
     assert_eq!(rels[1]["evidence"]["count"], 2);
+    assert_eq!(
+        rels[1]["evidence"]["assertion_times"],
+        json!([cited_assertion_time_json(9 << 16, 0)])
+    );
     assert_eq!(
         rels[1]["evidence"]["sources"][0],
         json!({
@@ -5519,6 +5578,12 @@ async fn memories_inspect_projects_sections_vector_and_pending() {
     assert_eq!(statement["polarity"], "negative");
     assert_eq!(statement["state"], "current");
     assert_eq!(statement["templated_questions"][0], "Where did Ada go?");
+    assert_eq!(statement["valid_from"], 100);
+    assert!(statement["valid_to"].is_null(), "{statement}");
+    assert_eq!(
+        statement["assertion_times"],
+        json!([cited_assertion_time_json(INSPECT_MEMORY_ID, 1)])
+    );
     assert!(statement.get("occurrence").is_none(), "{statement}");
     assert_eq!(
         sections["entities"]["items"][0]["aliases"][0],
@@ -5591,7 +5656,10 @@ async fn memories_inspect_refuses_bounds_and_forwards_as_of() {
         body["sections"]["links"]["items"][0]["created_at_unix_nanos"],
         100
     );
-    assert_eq!(body["sections"]["relations"]["items"][0]["valid_to"], 150);
+    let relation = &body["sections"]["relations"]["items"][0];
+    assert!(relation["valid_from"].is_null(), "{relation}");
+    assert_eq!(relation["valid_to"], 150);
+    assert_eq!(relation["assertion_times"], json!([]));
     assert_eq!(
         body["sections"]["relations"]["items"][0]["polarity"],
         "negative"
@@ -5749,6 +5817,7 @@ async fn graph_fetch_preserves_declared_and_open_relation_labels_across_frames()
             "text": "worked alongside",
             "definition": "collaborated with on assigned work",
             "role": null,
+            "source_role": null,
             "predicate_id": null
         })
     );
@@ -5810,6 +5879,7 @@ async fn relation_traversal_keeps_open_wording_and_qualifiers() {
             "text": "worked alongside",
             "definition": "collaborated with on assigned work",
             "role": null,
+            "source_role": null,
             "predicate_id": null
         })
     );
@@ -5965,6 +6035,13 @@ async fn statement_get_returns_detail() {
     assert_eq!(body["predicate"], "brain:works_at");
     assert_eq!(body["polarity"], "negative");
     assert_eq!(body["tombstone_reason"], "none");
+    assert_eq!(body["valid_from_unix_nanos"], 10);
+    assert!(body["valid_to_unix_nanos"].is_null(), "{body}");
+    assert_eq!(body["event_at_unix_nanos"], 5);
+    assert_eq!(
+        body["assertion_times"],
+        json!([cited_assertion_time_json(INSPECT_MEMORY_ID, 1)])
+    );
 }
 
 #[tokio::test]

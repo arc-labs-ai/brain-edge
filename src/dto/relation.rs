@@ -16,6 +16,7 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::assertion_time::CitedAssertionTimeDto;
 use super::receipt::AssertionIdDto;
 use super::statement::RetireReasonDto;
 use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
@@ -63,6 +64,9 @@ struct OpenRelationLabelDto {
     /// The part the target entity plays in the fact that projected the
     /// relation; null on a directly written relation.
     role: Option<RelationRole>,
+    /// The part the source entity plays in the fact that projected the
+    /// relation; null on a directly written relation.
+    source_role: Option<RelationRole>,
     /// The canonical predicate the relation states; projected relations
     /// between the same endpoints stating the same predicate in the same role
     /// are one relation. Null on a directly written relation.
@@ -75,17 +79,22 @@ impl From<OpenRelationLabel> for OpenRelationLabelDto {
             text: label.text,
             definition: label.definition,
             role: label.role,
+            source_role: label.source_role,
             predicate_id: label.predicate,
         }
     }
 }
 
 /// The memories behind a relation: `count` distinct memories, of which the
-/// first 32 in evidence order are listed in `sources`.
+/// first 32 in evidence order are listed in `sources`, and the time each
+/// assertion that projected the relation states.
 #[derive(Debug, Serialize)]
 struct RelationEvidenceDto {
     count: u32,
     sources: Vec<RelationSourceDto>,
+    /// The time each projecting assertion states and where its memory cites
+    /// it; empty for a directly written relation.
+    assertion_times: Vec<CitedAssertionTimeDto>,
 }
 
 /// One evidencing memory and, when one projected the relation, the assertion
@@ -114,6 +123,11 @@ impl From<RelationEvidence> for RelationEvidenceDto {
                 .sources
                 .into_iter()
                 .map(RelationSourceDto::from)
+                .collect(),
+            assertion_times: evidence
+                .assertion_times
+                .into_iter()
+                .map(CitedAssertionTimeDto::from)
                 .collect(),
         }
     }
@@ -422,7 +436,10 @@ impl From<Vec<RelationListToResponseFrame>> for ListRelationsResponseDto {
 #[cfg(test)]
 mod relation_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{AssertionId, GenericRelationSlot};
+    use brain_db_sdk::wire::types::{
+        AssertionId, AssertionTimeAxis, CitedAssertionTime, GenericRelationSlot,
+        ProjectedAssertionTime, Span,
+    };
 
     fn identity(symmetric: bool, open_label: Option<OpenRelationLabel>) -> RelationIdentity {
         RelationIdentity {
@@ -446,6 +463,18 @@ mod relation_tests {
                         assertion_id: None,
                     },
                 ],
+                assertion_times: vec![CitedAssertionTime {
+                    assertion_id: AssertionId {
+                        memory_id: 7,
+                        generation: 1,
+                        ordinal: 2,
+                    },
+                    citation: Span { start: 3, end: 17 },
+                    time: ProjectedAssertionTime::Unknown {
+                        axis: AssertionTimeAxis::Valid,
+                    },
+                    recorded_at_unix_nanos: 11,
+                }],
             },
         }
     }
@@ -527,9 +556,10 @@ mod relation_tests {
         }
     }
 
-    /// Evidence counts every memory behind the relation and lists each source
-    /// memory as a decimal id with the assertion that projected it, null when
-    /// the relation was written directly.
+    /// Evidence counts every memory behind the relation, lists each source
+    /// memory as a decimal id with the assertion that projected it (null when
+    /// the relation was written directly), and the time each projecting
+    /// assertion states with its citation.
     #[test]
     fn evidence_lists_each_source_memory_with_its_assertion() {
         let row = serde_json::to_value(RelationDetailDto::from(sample_view(false))).unwrap();
@@ -541,6 +571,12 @@ mod relation_tests {
                     {"memory_id": "7", "assertion_id": {"memory_id": "7", "generation": "1", "ordinal": 2}},
                     {"memory_id": "9", "assertion_id": null},
                 ],
+                "assertion_times": [{
+                    "assertion_id": {"memory_id": "7", "generation": "1", "ordinal": 2},
+                    "citation": {"start": 3, "end": 17},
+                    "time": {"state": "unknown", "axis": "valid"},
+                    "recorded_at_unix_nanos": 11,
+                }],
             })
         );
     }
@@ -697,8 +733,8 @@ mod relation_tests {
     }
 
     /// "Ana is the lead at Vega": the projected edge to Vega names the
-    /// qualifier role it fills and the canonical predicate it states; a
-    /// directly written edge carries neither.
+    /// qualifier role it fills, the subject role Ana fills and the canonical
+    /// predicate it states; a directly written edge carries none of them.
     #[test]
     fn a_projected_edge_names_its_role_and_predicate() {
         let projected = RelationIdentityDto::from(identity(
@@ -710,6 +746,10 @@ mod relation_tests {
                     slot: GenericRelationSlot::Qualifier,
                     name: Some("organization".into()),
                 }),
+                source_role: Some(RelationRole {
+                    slot: GenericRelationSlot::Subject,
+                    name: None,
+                }),
                 predicate: Some(42),
             }),
         ));
@@ -720,6 +760,7 @@ mod relation_tests {
                 "text": "is the lead at",
                 "definition": "holds a leading position in an organization",
                 "role": {"slot": "qualifier", "name": "organization"},
+                "source_role": {"slot": "subject"},
                 "predicate_id": 42,
             })
         );
@@ -730,11 +771,13 @@ mod relation_tests {
                 text: "worked alongside".into(),
                 definition: "collaborated with on assigned work".into(),
                 role: None,
+                source_role: None,
                 predicate: None,
             }),
         ));
         let authored = serde_json::to_value(authored).unwrap();
         assert!(authored["open_label"]["role"].is_null());
+        assert!(authored["open_label"]["source_role"].is_null());
         assert!(authored["open_label"]["predicate_id"].is_null());
     }
 }
@@ -1071,6 +1114,7 @@ mod relation_authoring_tests {
                 evidence: RelationEvidence {
                     count: 0,
                     sources: Vec::new(),
+                    assertion_times: Vec::new(),
                 },
             },
             chain_root: [9u8; 16],

@@ -27,6 +27,7 @@
 //!   absent cursor means there is no further page.
 //! - **Timestamps** are integers named for their unit, `<name>_unix_nanos`.
 
+pub mod assertion_time;
 mod decimal;
 pub mod entity;
 pub mod feedback;
