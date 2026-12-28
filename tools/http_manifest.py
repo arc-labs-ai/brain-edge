@@ -11,8 +11,8 @@ require handler review.
 Every route records `request_body_mode`, how its handler treats a body:
 
     required     `ApiJson<T>`: the body must be JSON of `request_body`
-    optional     `Option<Json<T>>`: a request without `Content-Type` has no body;
-                 one with a JSON `Content-Type` must carry `request_body`
+    optional     `OptionalApiJson<T>` (or `Option<Json<T>>`): an empty body is
+                 absent; a non-empty one must be JSON of `request_body`
     refused      `NoBody<R>`: a non-empty body is refused with 400
     ignored      no body extractor: any body is discarded unread
     passthrough  the provider's body, forwarded as is
@@ -160,8 +160,8 @@ HANDLER_SPLIT = re.compile(r"pub async fn (\w+)")
 # wrap axum's own so a refused body comes back in this API's error envelope
 # rather than as `text/plain`. Plain `Json` / `Query` are read the same way:
 # the wrapper changes the REFUSAL, not the request shape, and the shape is what
-# this manifest is about. `Option<Json<T>>` is an optional body, `NoBody<R>` a
-# refused one, and `State`, `HeaderMap`, `Path` and `Extension` carry no body.
+# this manifest is about. `OptionalApiJson<T>` (and `Option<Json<T>>`) is an
+# optional body, `NoBody<R>` a refused one, and `State`, `HeaderMap`, `Path` and `Extension` carry no body.
 #
 # Every argument is classified by its declared type, so an extractor this does
 # not know is reported in `unparsed` rather than read as "no body" — a contract
@@ -228,7 +228,7 @@ def request_shape(args: str) -> dict:
             name, inner = extractor(inner)
         if name in CONTEXT_EXTRACTORS and not optional:
             continue
-        if name in ("Json", "ApiJson", "NoBody"):
+        if name in ("Json", "ApiJson", "OptionalApiJson", "NoBody"):
             kind = "body"
         elif name in ("Query", "ApiQuery") and not optional:
             kind = "query"
@@ -239,13 +239,14 @@ def request_shape(args: str) -> dict:
         claimed.add(kind)
         if kind == "query":
             found["query"] = dto_name(inner)
+        elif name in ("NoBody", "OptionalApiJson") and optional:
+            raise ValueError(f"unrecognised extractor `{ty.strip()}`")
         elif name == "NoBody":
-            if optional:
-                raise ValueError(f"unrecognised extractor `{ty.strip()}`")
             found["request_body_mode"] = "refused"
         else:
             found["request_body"] = dto_name(inner)
-            found["request_body_mode"] = "optional" if optional else "required"
+            absent_allowed = optional or name == "OptionalApiJson"
+            found["request_body_mode"] = "optional" if absent_allowed else "required"
     return found
 
 

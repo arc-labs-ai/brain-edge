@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Json, Response};
 use brain_db_sdk::BrainClient;
 use brain_db_sdk::wire::types::{SpaceStateRequest, SpaceStatusRequest};
 
-use crate::app::extract::{ApiQuery, BodylessRoute, NoBody};
+use crate::app::extract::{ApiQuery, BodylessRoute, NoBody, OptionalApiJson};
 use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::space::{
     CreateSpaceBody, ListSpacesQuery, ListSpacesResponseDto, SpaceErasedDto, SpaceProvisionDto,
@@ -32,11 +32,11 @@ use crate::state::EdgeState;
 pub async fn create(
     State(edge): State<EdgeState>,
     headers: HeaderMap,
-    body: Option<Json<CreateSpaceBody>>,
+    OptionalApiJson(body): OptionalApiJson<CreateSpaceBody>,
 ) -> Result<(StatusCode, ReceiptJson<SpaceProvisionDto>), ApiError> {
     // The body is optional: there is nothing required in it, and making a
     // provision call carry `{}` to succeed is friction for no gain.
-    let body = body.map_or_else(CreateSpaceBody::default, |Json(b)| b);
+    let body = body.unwrap_or_default();
     let mut req = body.to_request();
     let ident = edge.resolve(&headers).await?;
     ident.scope(&mut req);

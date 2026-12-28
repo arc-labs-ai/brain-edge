@@ -11,7 +11,7 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::{EncodeBuilder, ForgetBuilder, RecallBuilder};
 
-use crate::app::extract::{ApiJson, ApiQuery};
+use crate::app::extract::{ApiJson, ApiQuery, OptionalApiJson};
 use crate::app::telemetry::{
     Metadata, ReceiptJson, call_options, call_options_with_client_request_id, split_answer,
 };
@@ -465,11 +465,11 @@ pub async fn encode_vector(
 pub async fn materialize_procedural(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-    body: Option<Json<MaterializeProceduralBody>>,
+    OptionalApiJson(body): OptionalApiJson<MaterializeProceduralBody>,
 ) -> Result<ReceiptJson<MaterializeProceduralResponseDto>, ApiError> {
     // Optional body: every field is a filter, and asking for `{}` to get the
     // default rendering is friction for no gain.
-    let body = body.map_or_else(MaterializeProceduralBody::default, |Json(b)| b);
+    let body = body.unwrap_or_default();
     let mut req = body.to_request().map_err(ApiError::bad_request)?;
     let ident = state.resolve(&headers).await?;
     ident.scope(&mut req);

@@ -170,6 +170,30 @@ pub async fn unknown(
         })
         self.assertEqual(errors, ["handler fixture::unknown: unrecognised extractor `Bytes`"])
 
+    def test_the_optional_api_json_extractor_records_an_optional_body(self):
+        handlers, errors = parse_handlers('''
+pub async fn provision(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    OptionalApiJson(body): OptionalApiJson<ProvisionBody>,
+) -> Result<(StatusCode, ReceiptJson<Out>), ApiError> {
+    todo!()
+}
+pub async fn doubled(
+    body: Option<OptionalApiJson<ProvisionBody>>,
+) -> Result<Json<Out>, ApiError> {
+    todo!()
+}
+''', "fixture")
+        entry = handlers["fixture::provision"]
+        self.assertEqual(
+            (entry["request_body"], entry["request_body_mode"], entry["query"]),
+            ("ProvisionBody", "optional", None),
+        )
+        self.assertEqual(errors, [
+            "handler fixture::doubled: unrecognised extractor `Option<OptionalApiJson<ProvisionBody>>`",
+        ])
+
     def test_a_handler_with_two_bodies_is_diagnostic(self):
         handlers, errors = parse_handlers('''
 pub async fn twice(

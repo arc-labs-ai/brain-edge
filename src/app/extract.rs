@@ -23,6 +23,7 @@
 use std::marker::PhantomData;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};
 use axum::http::header;
@@ -50,6 +51,66 @@ where
             .map(|Json(v)| Self(v))
             .map_err(|e| ApiError::invalid_input(e.status(), body_message(&e)))
     }
+}
+
+/// A JSON body the route may go without, refused in this API's error
+/// envelope.
+///
+/// `None` is a request that sent nothing: an absent or empty body, whatever
+/// its `Content-Type`. A non-empty body is always read as JSON — without a
+/// `Content-Type` too — and refused exactly as [`ApiJson`] refuses it, so a
+/// body is never discarded unread. A non-empty body sent under a non-JSON
+/// `Content-Type` is refused `415`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OptionalApiJson<T>(pub Option<T>);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let declared_non_json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| !is_json_content_type(v));
+        let bytes = Bytes::from_request(req, state).await.map_err(|e| {
+            ApiError::invalid_input(
+                e.status(),
+                format!("request body could not be read: {}", cause(&e)),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Ok(Self(None));
+        }
+        if declared_non_json {
+            return Err(ApiError::invalid_input(
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "request body must be sent as application/json",
+            ));
+        }
+        Json::<T>::from_bytes(&bytes)
+            .map(|Json(v)| Self(Some(v)))
+            .map_err(|e| ApiError::invalid_input(e.status(), body_message(&e)))
+    }
+}
+
+/// `application/json` or any `application/*+json`, as `axum::Json` accepts.
+fn is_json_content_type(value: &header::HeaderValue) -> bool {
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    kind.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
 }
 
 /// A query string, refused in this API's error envelope.
@@ -349,6 +410,119 @@ mod extract_tests {
     async fn a_body_larger_than_the_probe_is_refused() {
         let big = "x".repeat(EMPTINESS_PROBE_BYTES * 4);
         assert!(no_body(Body::from(big), None).await.is_err());
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        #[serde(default)]
+        start: Option<String>,
+    }
+
+    async fn optional<T: DeserializeOwned>(
+        body: &'static str,
+        content_type: Option<&str>,
+    ) -> Result<Option<T>, (StatusCode, serde_json::Value)> {
+        let mut req = HttpRequest::builder().method("POST").uri("/");
+        if let Some(ct) = content_type {
+            req = req.header(header::CONTENT_TYPE, ct);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        match OptionalApiJson::<T>::from_request(req, &()).await {
+            Ok(OptionalApiJson(v)) => Ok(v),
+            Err(e) => {
+                let resp = e.into_response();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                Err((status, serde_json::from_slice(&bytes).unwrap()))
+            }
+        }
+    }
+
+    /// Nothing sent is the absent case, whatever the declared type.
+    #[tokio::test]
+    async fn an_optional_body_that_is_empty_is_absent_under_any_content_type() {
+        for ct in [None, Some("application/json"), Some("text/plain")] {
+            assert!(optional::<Shape>("", ct).await.unwrap().is_none(), "{ct:?}");
+        }
+    }
+
+    /// A JSON body is read with or without its declared type, and under a
+    /// structured `+json` type.
+    #[tokio::test]
+    async fn an_optional_body_is_parsed_with_or_without_content_type() {
+        for ct in [
+            None,
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("application/problem+json"),
+        ] {
+            let shape = optional::<Shape>(r#"{"start":"here"}"#, ct)
+                .await
+                .unwrap()
+                .expect("present");
+            assert_eq!(shape.start, "here", "{ct:?}");
+        }
+    }
+
+    /// A malformed optional body is refused with exactly the status and
+    /// envelope `ApiJson` gives the same body.
+    #[tokio::test]
+    async fn an_optional_body_is_refused_as_api_json_refuses_it() {
+        for body in ["{not json", r#"{"goal":"x"}"#, r#"{"start":5}"#] {
+            let (status, v) = optional::<Shape>(body, Some("application/json"))
+                .await
+                .unwrap_err();
+            let (api_status, api_body) = refuse(body, Some("application/json")).await;
+            let api: serde_json::Value = serde_json::from_str(&api_body).unwrap();
+            assert_eq!(status, api_status, "{body}");
+            assert_eq!(v, api, "{body}");
+            // Without a Content-Type the body is still read and refused the same.
+            let (bare_status, bare) = optional::<Shape>(body, None).await.unwrap_err();
+            assert_eq!((bare_status, bare), (status, v), "{body}");
+        }
+    }
+
+    /// An unknown field is refused or accepted exactly as `ApiJson` does it:
+    /// the target type decides.
+    #[tokio::test]
+    async fn an_optional_body_treats_unknown_fields_as_api_json_does() {
+        let (status, v) = optional::<Strict>(r#"{"other":1}"#, None)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(v["code"], "validation.failed");
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"other":1}"#))
+            .unwrap();
+        let api = ApiJson::<Strict>::from_request(req, &()).await.unwrap_err();
+        assert_eq!(api.into_response().status(), status);
+        let known = optional::<Strict>(r#"{"start":"x"}"#, None)
+            .await
+            .unwrap()
+            .expect("present");
+        assert_eq!(known.start.as_deref(), Some("x"));
+
+        let lenient = optional::<Shape>(r#"{"start":"x","other":1}"#, None)
+            .await
+            .unwrap()
+            .expect("present");
+        assert_eq!(lenient.start, "x");
+    }
+
+    /// A body declared as something other than JSON is refused, not dropped.
+    #[tokio::test]
+    async fn an_optional_body_under_a_non_json_content_type_is_refused() {
+        let (status, v) = optional::<Shape>(r#"{"start":"x"}"#, Some("text/plain"))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(v["code"], "request.unsupported_media");
     }
 
     /// A body that IS the right shape still extracts, unchanged.

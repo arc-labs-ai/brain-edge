@@ -7689,6 +7689,94 @@ async fn provisioning_a_space_creates_it_once_and_replays_idempotently() {
     );
 }
 
+/// A request to an optional-body route with exactly this `Content-Type` (or
+/// none) and this body.
+async fn send_optional_body(
+    path: &str,
+    content_type: Option<&str>,
+    body: &'static str,
+) -> (StatusCode, serde_json::Value) {
+    let state = mock_state().await;
+    let mut req = Request::builder().method("POST").uri(path);
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let req = req.body(Body::from(body)).expect("build request");
+    let resp = brain_edge::app::router(state)
+        .oneshot(req)
+        .await
+        .expect("router response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("read body");
+    let json = serde_json::from_slice(&bytes).expect("every answer is json");
+    (status, json)
+}
+
+/// Sending nothing provisions with the defaults, whatever `Content-Type`
+/// the empty request declares.
+#[tokio::test]
+async fn provisioning_a_space_without_a_body_uses_the_defaults_under_any_content_type() {
+    for ct in [None, Some("application/json"), Some("text/plain")] {
+        let (status, body) = send_optional_body("/v1/spaces", ct, "").await;
+        assert_eq!(status, StatusCode::CREATED, "{ct:?}: {body}");
+        assert_eq!(body["created"], true, "{ct:?}: {body}");
+    }
+}
+
+/// A JSON body is read whether or not the client declared its type.
+#[tokio::test]
+async fn provisioning_a_space_reads_a_json_body_with_or_without_content_type() {
+    for ct in [None, Some("application/json")] {
+        let (status, body) =
+            send_optional_body("/v1/spaces", ct, r#"{"metadata":"tier=gold"}"#).await;
+        assert_eq!(status, StatusCode::CREATED, "{ct:?}: {body}");
+    }
+}
+
+/// A body that is not the route's JSON is refused in the error envelope, not
+/// dropped — with or without a `Content-Type`.
+#[tokio::test]
+async fn provisioning_a_space_refuses_a_malformed_body_in_the_error_envelope() {
+    for ct in [None, Some("application/json")] {
+        let (status, body) = send_optional_body("/v1/spaces", ct, "{not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ct:?}: {body}");
+        assert_eq!(body["code"], "request.malformed", "{ct:?}: {body}");
+
+        let (status, body) = send_optional_body("/v1/spaces", ct, r#"{"metadata":5}"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ct:?}: {body}");
+        assert_eq!(body["code"], "validation.failed", "{ct:?}: {body}");
+    }
+    let (status, body) = send_optional_body("/v1/spaces", Some("text/plain"), "{}").await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    assert_eq!(body["code"], "request.unsupported_media", "{body}");
+}
+
+/// The materialize filters are read without a `Content-Type` too: an
+/// out-of-range floor is refused before Brain is asked, either way.
+#[tokio::test]
+async fn materializing_directives_reads_a_body_with_or_without_content_type() {
+    for ct in [None, Some("application/json")] {
+        let (status, body) = send_optional_body(
+            "/v1/procedural/materialize",
+            ct,
+            r#"{"min_confidence":2.0}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ct:?}: {body}");
+        assert!(
+            body["detail"].as_str().unwrap().contains("min_confidence"),
+            "{ct:?}: {body}"
+        );
+
+        let (status, body) =
+            send_optional_body("/v1/procedural/materialize", ct, r#"{"top_k":"many"}"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ct:?}: {body}");
+        assert_eq!(body["code"], "validation.failed", "{ct:?}: {body}");
+    }
+}
+
 /// The default mock provisions too, so the route is served without a script.
 #[tokio::test]
 async fn provisioning_a_space_on_the_default_mock_is_a_201() {
