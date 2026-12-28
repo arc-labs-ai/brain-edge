@@ -2195,7 +2195,7 @@
         "rename_all": "snake_case",
         "tag": "basis"
       },
-      "source": "assertion",
+      "source": "reference_resolution",
       "variants": [
         {
           "fields": [
@@ -2221,7 +2221,7 @@
           "name": "Identity"
         },
         {
-          "name": "Unresolved"
+          "name": "Generic"
         }
       ]
     },
@@ -2467,6 +2467,11 @@
       "path": "crates/brain-protocol/src/ops/memory/recall_paths.rs",
       "revision": "f0d9baeeee5aa269e42bbb02d3b155062080f578",
       "sha256": "9fd100b4795ac66383e9e876e890b0f772404f8eee42b3431bb2cd501807d771"
+    },
+    "reference_resolution": {
+      "path": "crates/brain-protocol/src/ops/assertion_read.rs",
+      "revision": "19c650d052181db505d97eafadc2f986048ff6bf",
+      "sha256": "d907b6058f7db931e552d289616b889ba6fcef93da59d1a9b4617e2b009963f1"
     }
   }
 }

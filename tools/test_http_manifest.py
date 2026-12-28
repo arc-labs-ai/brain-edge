@@ -300,6 +300,19 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             {"name": "CheckedCount", "value": 6},
         ])
 
+    def test_borrowed_reference_resolution_matches_pinned_sdk(self):
+        resolution = self.enums["ReferenceResolutionView"]
+        self.assertEqual(resolution["serde"], {
+            "deny_unknown_fields": True,
+            "rename_all": "snake_case",
+            "tag": "basis",
+        })
+        variants = named(resolution["variants"])
+        self.assertEqual(set(variants), {"Declared", "Composer", "Identity", "Generic"})
+        self.assertEqual(variants["Generic"], {"name": "Generic"})
+        self.assertEqual(named(variants["Declared"]["fields"])["agent"]["shape"], "DeclaredAgentView")
+        self.assertEqual(named(variants["Identity"]["fields"])["rule"]["shape"], "IdentityRuleView")
+
     def test_borrowed_generic_enum_is_specialised_per_use(self):
         row = named(self.dtos["MemoryListItemDto"]["fields"])
         self.assertEqual(row["counts"]["shape"], "Known<MemoryRowCounts>")
