@@ -4,8 +4,18 @@
 The manifest records route bindings, JSON shapes, and Serde metadata for
 the SDK and Bruno contract checks. The borrowed input pins shared declarations
 to their owning Rust sources and names them as they are used by Edge. Unsupported
-and unresolved declarations appear in `unparsed`. Optional `Option<Json<T>>`
-arguments and validation rules inside custom adapters require handler review.
+and unresolved declarations, and handler arguments whose extractor is not
+recognised, appear in `unparsed`. Validation rules inside custom adapters
+require handler review.
+
+Every route records `request_body_mode`, how its handler treats a body:
+
+    required     `ApiJson<T>`: the body must be JSON of `request_body`
+    optional     `Option<Json<T>>`: a request without `Content-Type` has no body;
+                 one with a JSON `Content-Type` must carry `request_body`
+    refused      `NoBody<R>`: a non-empty body is refused with 400
+    ignored      no body extractor: any body is discarded unread
+    passthrough  the provider's body, forwarded as is
 
 Usage:
     http_manifest.py <brain-edge-src-dir> > routes.json
@@ -148,16 +158,16 @@ SIGNATURE = re.compile(
 HANDLER_SPLIT = re.compile(r"pub async fn (\w+)")
 # The extractors are `ApiJson` / `ApiQuery` (see `src/app/extract.rs`), which
 # wrap axum's own so a refused body comes back in this API's error envelope
-# rather than as `text/plain`. `Api` is optional here so a handler written
-# either way is still read: the wrapper changes the REFUSAL, not the request
-# shape, and the shape is what this manifest is about.
+# rather than as `text/plain`. Plain `Json` / `Query` are read the same way:
+# the wrapper changes the REFUSAL, not the request shape, and the shape is what
+# this manifest is about. `Option<Json<T>>` is an optional body, `NoBody<R>` a
+# refused one, and `State`, `HeaderMap`, `Path` and `Extension` carry no body.
 #
-# Keeping the optional prefix is not politeness — a manifest that silently
-# stops recognising an extractor does not fail, it emits `request_body: null`
-# for every route, and the SDK conformance checks then pass against a contract
-# that says the API takes no bodies at all.
-JSON_ARG = re.compile(r"(?:Api)?Json\((?:\w+)\):\s*(?:Api)?Json<(\w+)>")
-QUERY_ARG = re.compile(r"(?:Api)?Query\((?:\w+)\):\s*(?:Api)?Query<(\w+)>")
+# Every argument is classified by its declared type, so an extractor this does
+# not know is reported in `unparsed` rather than read as "no body" — a contract
+# that silently drops a body lets the SDK conformance checks pass against it.
+EXTRACTOR = re.compile(r"((?:\w+::)*\w+)\s*(?:<(.*)>)?", re.S)
+CONTEXT_EXTRACTORS = {"State", "HeaderMap", "Path", "Extension"}
 
 JSON_VALUE = re.compile(r"\bJson\s*\(")
 RESPONSE_HELPER = re.compile(
@@ -185,8 +195,63 @@ def json_response_type(body: str, constructors: re.Pattern, handler: str) -> str
     return next(iter(types), None)
 
 
-def parse_handlers(text: str, module: str) -> dict[str, dict]:
+def extractor(ty: str) -> tuple[str, str]:
+    """The extractor's bare name and its generic argument text."""
+    match = EXTRACTOR.fullmatch(ty.strip())
+    if match is None:
+        raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+    return match[1].rpartition("::")[2], (match[2] or "").strip()
+
+
+def dto_name(ty: str) -> str:
+    name, args = extractor(ty)
+    if args:
+        raise ValueError(f"unsupported generic request type `{ty.strip()}`")
+    return name
+
+
+def request_shape(args: str) -> dict:
+    """The request body and query a handler's arguments accept."""
+    found = {"request_body": None, "request_body_mode": "ignored", "query": None}
+    claimed = set()
+    for arg in parts(args):
+        _, colon, ty = arg.partition(":")
+        if not colon:
+            raise ValueError(f"unrecognised argument `{arg}`")
+        name, inner = extractor(ty)
+        if name == "Result":
+            # `Result<E, Rejection>` lets the handler phrase E's refusal; the
+            # request shape is E's.
+            name, inner = extractor(parts(inner)[0])
+        optional = name == "Option"
+        if optional:
+            name, inner = extractor(inner)
+        if name in CONTEXT_EXTRACTORS and not optional:
+            continue
+        if name in ("Json", "ApiJson", "NoBody"):
+            kind = "body"
+        elif name in ("Query", "ApiQuery") and not optional:
+            kind = "query"
+        else:
+            raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+        if kind in claimed:
+            raise ValueError(f"more than one {kind} extractor")
+        claimed.add(kind)
+        if kind == "query":
+            found["query"] = dto_name(inner)
+        elif name == "NoBody":
+            if optional:
+                raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+            found["request_body_mode"] = "refused"
+        else:
+            found["request_body"] = dto_name(inner)
+            found["request_body_mode"] = "optional" if optional else "required"
+    return found
+
+
+def parse_handlers(text: str, module: str) -> tuple[dict[str, dict], list[str]]:
     out: dict[str, dict] = {}
+    errors: list[str] = []
     text = strip_line_comments(text)
     wrappers = [
         re.escape(helper[1])
@@ -207,16 +272,14 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
         sig = SIGNATURE.match(text, m.end(), end)
         if sig is None:
             continue
-        args = sig.group("args")
-        body = JSON_ARG.search(args)
-        query = QUERY_ARG.search(args)
-        sse = sig.group("resp_sse")
-        entry = {
-            "request_body": body.group(1) if body else None,
-            "query": query.group(1) if query else None,
-            "response": sse or sig.group("resp_created") or sig.group("resp_json"),
-        }
         handler = f"{module}::{m.group(1)}"
+        try:
+            entry = request_shape(sig.group("args"))
+        except ValueError as error:
+            errors.append(f"handler {handler}: {error}")
+            continue
+        sse = sig.group("resp_sse")
+        entry["response"] = sse or sig.group("resp_created") or sig.group("resp_json")
         if sig.group("raw_response"):
             entry["response"] = json_response_type(
                 block_body(text, sig.end()), constructors, handler
@@ -225,6 +288,7 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
                 # No DTO either way: the request body is whatever the provider
                 # takes and the response is whatever it returns.
                 entry["request_body"] = None
+                entry["request_body_mode"] = "passthrough"
                 entry["streaming"] = "passthrough"
         if sse:
             # A streaming route is not a JSON route that happens to be slow:
@@ -233,7 +297,7 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
             # SDK checkers have to be able to tell the two apart.
             entry["streaming"] = "sse"
         out[handler] = entry
-    return out
+    return out, errors
 
 
 # --- DTO declarations -----------------------------------------------------
@@ -685,12 +749,14 @@ def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: 
 def collect(src: Path, borrowed_wire: Path = BORROWED_WIRE) -> dict:
     routes = parse_routes((src / "app" / "mod.rs").read_text())
     handlers = {}
+    unparsed = []
     for f in sorted((src / "app" / "handlers").glob("*.rs")):
         if f.stem != "mod":
-            handlers.update(parse_handlers(f.read_text(), f.stem))
+            file_handlers, errors = parse_handlers(f.read_text(), f.stem)
+            handlers.update(file_handlers)
+            unparsed.extend(f"{f.name}: {error}" for error in errors)
 
     dtos, enums, aliases = {}, {}, {}
-    unparsed = []
     for f in sorted((src / "dto").glob("*.rs")):
         file_dtos, file_enums, file_aliases, errors = parse_declarations(f.read_text())
         for name in sorted((file_dtos.keys() | file_enums.keys() | file_aliases.keys())

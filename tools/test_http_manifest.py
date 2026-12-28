@@ -3,7 +3,13 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
-from http_manifest import collect, load_borrowed, parse_declarations, resolve_declarations
+from http_manifest import (
+    collect,
+    load_borrowed,
+    parse_declarations,
+    parse_handlers,
+    resolve_declarations,
+)
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -113,6 +119,70 @@ pub enum Output {
         self.assertEqual(errors, ["borrowed declaration `Borrowed` conflicts with a local declaration"])
 
 
+class HandlerRequestFixtures(unittest.TestCase):
+    HANDLERS = '''
+pub async fn required(
+    State(state): State<EdgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<RequiredBody>,
+) -> Result<Json<Out>, ApiError> {
+    todo!()
+}
+pub async fn optional(
+    State(state): State<EdgeState>,
+    body: Option<Json<OptionalBody>>,
+) -> Result<ReceiptJson<Out>, ApiError> {
+    todo!()
+}
+pub async fn bodiless(
+    State(state): State<EdgeState>,
+    path: Result<Path<String>, PathRejection>,
+    ApiQuery(query): ApiQuery<ListQuery>,
+) -> Result<Json<Out>, ApiError> {
+    todo!()
+}
+pub async fn refused(
+    headers: HeaderMap,
+    _: NoBody<EraseOwnSpace>,
+) -> Result<(StatusCode, Json<Out>), ApiError> {
+    todo!()
+}
+pub async fn unknown(
+    State(state): State<EdgeState>,
+    body: Bytes,
+) -> Result<Json<Out>, ApiError> {
+    todo!()
+}
+'''
+
+    def test_each_body_extractor_records_its_body_and_whether_it_is_required(self):
+        handlers, errors = parse_handlers(self.HANDLERS, "fixture")
+        requests = {
+            name.removeprefix("fixture::"): (entry["request_body"], entry["request_body_mode"], entry["query"])
+            for name, entry in handlers.items()
+        }
+        self.assertEqual(requests, {
+            "required": ("RequiredBody", "required", None),
+            "optional": ("OptionalBody", "optional", None),
+            "bodiless": (None, "ignored", "ListQuery"),
+            "refused": (None, "refused", None),
+        })
+        self.assertEqual(errors, ["handler fixture::unknown: unrecognised extractor `Bytes`"])
+
+    def test_a_handler_with_two_bodies_is_diagnostic(self):
+        handlers, errors = parse_handlers('''
+pub async fn twice(
+    ApiJson(a): ApiJson<A>,
+    b: Option<Json<B>>,
+) -> Result<Json<Out>, ApiError> {
+    todo!()
+}
+''', "fixture")
+        self.assertEqual(handlers, {})
+        self.assertEqual(errors, ["handler fixture::twice: more than one body extractor"])
+
+
 class CurrentEdgeDeclarations(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -133,6 +203,23 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         self.assertIn(("POST", "/v1/memories/feedback", "data"), routes)
         self.assertIn(("GET", "/v1/memories/speakers", "data"), routes)
         self.assertEqual(collect(SOURCE), self.manifest)
+
+    def test_optional_and_refused_bodies_are_recorded_as_the_handlers_accept_them(self):
+        requests = {
+            (r["method"], r["path"]): (r["request_body"], r["request_body_mode"])
+            for r in self.manifest["routes"]
+        }
+        self.assertEqual(requests[("POST", "/v1/spaces")], ("CreateSpaceBody", "optional"))
+        self.assertEqual(
+            requests[("POST", "/v1/procedural/materialize")],
+            ("MaterializeProceduralBody", "optional"),
+        )
+        self.assertEqual(requests[("DELETE", "/v1/spaces")], (None, "refused"))
+        self.assertEqual(requests[("DELETE", "/v1/llm-credential")], (None, "refused"))
+        self.assertEqual(requests[("POST", "/v1/memories")], ("EncodeBody", "required"))
+        self.assertEqual(requests[("GET", "/v1/spaces")], (None, "ignored"))
+        for name in ("CreateSpaceBody", "MaterializeProceduralBody"):
+            self.assertIn(name, self.dtos)
 
     def test_response_helpers_name_their_json_dto(self):
         responses = {
