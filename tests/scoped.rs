@@ -5,7 +5,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use brain_db_sdk::wire::types::{
     ActAs, EncodeRequest, EntityUpdateRequest, ExtractorListRequest, MemoryInspectRequest,
-    RecallRequest, SpacePermissions, StatementHistoryRequest, permissions,
+    RecallRequest, SpacePermissions, StatementHistoryRequest, TxnAbortRequest, TxnCommitRequest,
+    permissions,
 };
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 use brain_edge::port::{
@@ -376,3 +377,64 @@ fn a_grant_cannot_exceed_what_the_delegator_holds() {
 }
 
 // --- the metering port ------------------------------------------------------
+
+fn another_space() -> ActAs {
+    ActAs {
+        namespace: "acme".into(),
+        space: "support-bot:user999".into(),
+        subject: String::new(),
+        grant: u32::MAX,
+    }
+}
+
+/// A delegated commit or abort runs in the granted (namespace, space): a body
+/// naming another space is rebound to the grant before it reaches Brain, so
+/// a delegated key cannot settle a transaction outside the space it holds.
+#[test]
+fn a_delegated_commit_or_abort_naming_another_space_is_bound_to_the_granted_space() {
+    let mut commit = TxnCommitRequest {
+        txn_id: [0x5a; 16],
+        act_as: Some(another_space()),
+    };
+    let mut abort = TxnAbortRequest {
+        txn_id: [0x5a; 16],
+        act_as: Some(another_space()),
+    };
+
+    let ident = hosted();
+    ident.scope(&mut commit);
+    ident.scope(&mut abort);
+
+    for (verb, act_as) in [("commit", commit.act_as), ("abort", abort.act_as)] {
+        assert_eq!(
+            act_as, ident.act_as,
+            "{verb} must carry the granted identity"
+        );
+    }
+    assert_eq!(commit.txn_id, [0x5a; 16], "the transaction id is preserved");
+}
+
+/// The granted space is what a delegated commit or abort carries, and a
+/// self-host connection forwards neither verb as a delegation.
+#[test]
+fn a_commit_or_abort_in_the_granted_space_carries_the_grant() {
+    let mut commit = TxnCommitRequest {
+        txn_id: [0x5b; 16],
+        act_as: None,
+    };
+    let mut abort = TxnAbortRequest {
+        txn_id: [0x5b; 16],
+        act_as: None,
+    };
+    hosted().scope(&mut commit);
+    hosted().scope(&mut abort);
+    for act_as in [&commit.act_as, &abort.act_as] {
+        let act_as = act_as.as_ref().expect("granted identity reaches the wire");
+        assert_eq!(act_as.namespace, "acme");
+        assert_eq!(act_as.space, "support-bot:user123");
+    }
+
+    self_host().scope(&mut commit);
+    self_host().scope(&mut abort);
+    assert!(commit.act_as.is_none() && abort.act_as.is_none());
+}

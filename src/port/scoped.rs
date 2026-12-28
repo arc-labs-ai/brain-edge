@@ -46,8 +46,8 @@ use brain_db_sdk::wire::types::{
     SpaceStateRequest, SpaceStatusRequest, StatementCreateRequest, StatementGetRequest,
     StatementHistoryRequest, StatementListRequest, StatementResolveConflictRequest,
     StatementRetierRequest, StatementRetractRequest, StatementSupersedeRequest,
-    StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest, TxnBeginRequest,
-    UnlinkRequest,
+    StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest, TxnAbortRequest,
+    TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
 };
 
 /// A wire request that can be run on behalf of a tenant other than the one the
@@ -134,6 +134,10 @@ impl_scoped!(
     StatementListRequest,
     SubscribeRequest,
     TxnBeginRequest,
+    // Commit and abort restate the identity fixed at begin; Brain routes them
+    // to that (namespace, space) and refuses one the caller may not act as.
+    TxnCommitRequest,
+    TxnAbortRequest,
     UnlinkRequest,
     // The sixteen that gained a selector when the protocol grew one for them.
     EntityUpdateRequest,
