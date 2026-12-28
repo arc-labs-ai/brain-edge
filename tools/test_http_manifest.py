@@ -286,6 +286,20 @@ class CurrentEdgeDeclarations(unittest.TestCase):
         self.assertEqual(failure["stage"]["shape"], "string")
         self.assertEqual(failure["cause"]["shape"], "string")
 
+    def test_borrowed_want_matches_pinned_sdk_discriminants(self):
+        want = self.enums["WantWire"]
+        self.assertEqual(want["shape"], "int")
+        self.assertEqual(want["serde"], {})
+        self.assertEqual(want["variants"], [
+            {"name": "Singular", "value": 0},
+            {"name": "Set", "value": 1},
+            {"name": "Scalar", "value": 2},
+            {"name": "Passages", "value": 3},
+            {"name": "Checked", "value": 4},
+            {"name": "CheckedList", "value": 5},
+            {"name": "CheckedCount", "value": 6},
+        ])
+
     def test_borrowed_generic_enum_is_specialised_per_use(self):
         row = named(self.dtos["MemoryListItemDto"]["fields"])
         self.assertEqual(row["counts"]["shape"], "Known<MemoryRowCounts>")

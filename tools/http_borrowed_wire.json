@@ -2407,6 +2407,18 @@
         {
           "name": "Passages",
           "value": 3
+        },
+        {
+          "name": "Checked",
+          "value": 4
+        },
+        {
+          "name": "CheckedList",
+          "value": 5
+        },
+        {
+          "name": "CheckedCount",
+          "value": 6
         }
       ]
     },
@@ -2432,8 +2444,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "be826bd2c40df506da92fc47d8256a6cbc30fa9c",
-    "sha256": "11fee38143681e31bcbf739f35362653259cb5fe2d213f056db038023ffa4274"
+    "revision": "8c54ee7eb2068b2fb8a31e69c658788922d10b01",
+    "sha256": "2bab056936a20674ce34046d23684d9bd2606e15bb1dcc0b25aa2e60031a4115"
   },
   "sources": {
     "assertion": {
