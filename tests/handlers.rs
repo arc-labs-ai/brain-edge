@@ -920,8 +920,9 @@ fn statement_recall_hit() -> MemoryResult {
 }
 
 /// Two claims in Brain's native shape: Ada's dog, a resolved entity under a
-/// one-valued property; and a denied literal with no resolved holder, cited
-/// by four memories of which three are listed.
+/// one-valued property with the cited time of its supporting assertion; and
+/// a denied literal with no resolved holder and no projected assertion,
+/// cited by four memories of which three are listed.
 fn sample_hit_claims() -> brain_db_sdk::wire::types::HitClaims {
     serde_json::from_value(json!([
         {
@@ -933,7 +934,23 @@ fn sample_hit_claims() -> brain_db_sdk::wire::types::HitClaims {
                 "classes": ["dog"]
             }},
             "polarity": "positive", "modality": "actual", "kind": "state",
-            "event_at_unix_nanos": 1_000_000_001_u64, "currency": "current",
+            "event_at_unix_nanos": 1_000_000_001_u64,
+            "assertion_times": [{
+                "assertion_id": {"memory_id": 170_u64 << 16, "generation": 1, "ordinal": 0},
+                "citation": {"start": 0, "end": 12},
+                "time": {"stated": {
+                    "axis": "occurred",
+                    "bounds": {
+                        "start": {"known": {"Instant": 1_000_000_001_u64}},
+                        "end": {"uncertain": {"Instant": 1_000_000_002_u64}}
+                    },
+                    "precision": "Second",
+                    "approximate": false,
+                    "anchor": {"assertion": {"ordinal": 2, "relation": "after"}}
+                }},
+                "recorded_at_unix_nanos": 5
+            }],
+            "currency": "current",
             "sources": {"count": 1, "first": [{"memory_id": 170, "session_ordinal": 4}]}
         },
         {
@@ -988,12 +1005,13 @@ fn sample_sets() -> brain_db_sdk::wire::types::Sets {
 
 /// Two graph paths in Brain's native shape from Ada: a complete one through
 /// her vet to the clinic, and a partial one that found no live claim past
-/// the vet.
+/// the vet. The first edge crosses a stored claim, the second a relation an
+/// assertion projects.
 fn sample_paths() -> brain_db_sdk::wire::types::Paths {
     let ada = json!({"id": vec![17_u8; 16], "name": "Ada", "kind": "person"});
     let vet = json!({"id": vec![34_u8; 16], "name": "Dr. Lee", "kind": "person"});
     let sees = json!({
-        "statement": vec![51_u8; 16],
+        "evidence": {"claim": {"statement_id": vec![51_u8; 16]}},
         "relation": {"label": "sees", "class": "sense"},
         "direction": "forward",
         "from": ada,
@@ -1001,7 +1019,12 @@ fn sample_paths() -> brain_db_sdk::wire::types::Paths {
         "memories": [{"memory_id": 170, "quote": "Ada sees Dr. Lee"}]
     });
     let works_at = json!({
-        "statement": vec![68_u8; 16],
+        "evidence": {"assertion_relation": {
+            "relation_id": vec![68_u8; 16],
+            "from_role": {"slot": "subject"},
+            "to_role": {"slot": "qualifier", "name": "workplace"},
+            "time": {"unknown": {"axis": "valid"}}
+        }},
         "relation": {"label": "works_at", "class": "declared"},
         "direction": "backward",
         "from": vet,
@@ -8954,7 +8977,22 @@ async fn recall_carries_the_final_frames_sets_and_the_evidence_a_fault_omitted()
                     "classes": ["dog"]
                 },
                 "polarity": "positive", "modality": "actual", "kind": "state",
-                "event_at_unix_nanos": 1_000_000_001_u64, "currency": "current",
+                "event_at_unix_nanos": 1_000_000_001_u64,
+                "assertion_times": [{
+                    "assertion_id": {"memory_id": "11141120", "generation": "1", "ordinal": 0},
+                    "citation": {"start": 0, "end": 12},
+                    "time": {
+                        "state": "stated",
+                        "axis": "occurred",
+                        "start": {"known": {"instant": "1000000001"}},
+                        "end": {"uncertain": {"instant": "1000000002"}},
+                        "precision": "second",
+                        "approximate": false,
+                        "anchor": {"type": "assertion", "ordinal": 2, "relation": "after"}
+                    },
+                    "recorded_at_unix_nanos": 5
+                }],
+                "currency": "current",
                 "sources": {"count": 1, "first": [{"memory_id": "170", "session_ordinal": 4}]}
             },
             {
@@ -8963,7 +9001,7 @@ async fn recall_carries_the_final_frames_sets_and_the_evidence_a_fault_omitted()
                 "relation": {"class": "sense", "label": "reduces"},
                 "value": {"type": "literal", "text": "glare"},
                 "polarity": "negative", "modality": "possible", "kind": "event",
-                "event_at_unix_nanos": null, "currency": "superseded",
+                "event_at_unix_nanos": null, "assertion_times": [], "currency": "superseded",
                 "sources": {"count": 4, "first": [
                     {"memory_id": "170", "session_ordinal": null},
                     {"memory_id": "171", "session_ordinal": null},
@@ -8988,7 +9026,7 @@ async fn recall_carries_the_final_frames_sets_and_the_evidence_a_fault_omitted()
                     "relation": {"class": "holding", "label": "pet"},
                     "value": {"type": "quantity", "value": "2.5", "high": "3", "unit": "kg"},
                     "polarity": "positive", "modality": "actual", "kind": "state",
-                    "event_at_unix_nanos": null, "currency": "ended",
+                    "event_at_unix_nanos": null, "assertion_times": [], "currency": "ended",
                     "sources": {"count": 0, "first": []}
                 },
                 "role": "object",
@@ -9066,7 +9104,7 @@ async fn recall_carries_the_graph_paths_its_chain_walked_and_the_walk_trace() {
     let vet =
         json!({"id": "22222222-2222-2222-2222-222222222222", "name": "Dr. Lee", "kind": "person"});
     let sees = json!({
-        "statement": "33333333-3333-3333-3333-333333333333",
+        "evidence": {"type": "claim", "statement_id": "33333333-3333-3333-3333-333333333333"},
         "relation": {"class": "sense", "label": "sees"},
         "direction": "forward",
         "from": ada,
@@ -9079,7 +9117,13 @@ async fn recall_carries_the_graph_paths_its_chain_walked_and_the_walk_trace() {
             {
                 "anchor": {"entity": ada, "operand": 0, "ambiguous": false},
                 "edges": [sees, {
-                    "statement": "44444444-4444-4444-4444-444444444444",
+                    "evidence": {
+                        "type": "assertion_relation",
+                        "relation_id": "44444444-4444-4444-4444-444444444444",
+                        "from_role": {"slot": "subject"},
+                        "to_role": {"slot": "qualifier", "name": "workplace"},
+                        "time": {"state": "unknown", "axis": "valid"}
+                    },
                     "relation": {"class": "declared", "label": "works_at"},
                     "direction": "backward",
                     "from": vet,

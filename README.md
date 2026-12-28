@@ -244,11 +244,17 @@ chain. A path is `{ anchor, edges, answer, completion, score, truncated_steps }`
 `anchor` is `{ entity, operand, ambiguous }`: the entity the path starts from,
 the position of the query's subject operand it binds, and whether that subject
 named several entities (an answer reached from one is not certain). `edges`
-lists at most eight claims crossed in order, each `{ statement, relation,
-direction, from, to, memories }`: the statement UUID, the relation shaped as on
-a hit claim, `direction` `forward` (`from` is the claim's subject) or
-`backward` (`from` is its object), `from` an entity `{ id, name, kind }`, `to`
-a value shaped as a hit claim's `value`, and at most two citing memories
+lists at most eight edges crossed in order, each `{ evidence, relation,
+direction, from, to, memories }`. `evidence` names the stored row the edge
+crossed, tagged by `type`: `{ type: "claim", statement_id }` (a statement
+UUID) or `{ type: "assertion_relation", relation_id, from_role, to_role, time
+}`, a relation an assertion projects: its relation UUID, the roles
+`{ slot, name? }` the edge's `from` and `to` ends fill in that assertion (as on
+`/v1/relations`), and the assertion's `time`, shaped as a claim's
+`assertion_times[].time`. `relation` is shaped as on a hit claim, `direction`
+is `forward` (`from` is the claim's subject) or `backward` (`from` is its
+object), `from` an entity `{ id, name, kind }`, `to` a value shaped as a hit
+claim's `value`, and `memories` at most two citing memories
 `{ memory_id, quote }` in source order (empty for a claim stated directly;
 `quote` null when the text could not be read or `include_text` is false).
 `completion` is `{ state: "complete" }` or `{ state: "partial", reached, of,
@@ -322,7 +328,7 @@ Each hit carries:
 - `claims` lists at most six claims the memory evidences that helped
   retrieve it, each attributed to its holder; it is empty when none did. A
   claim is `{ holder, subject_text, relation, value, polarity, modality, kind,
-  event_at_unix_nanos, currency, sources }`: `holder` is null or the entity
+  event_at_unix_nanos, assertion_times, currency, sources }`: `holder` is null or the entity
   `{ id, name, kind }` (UUID, nullable canonical name, nullable open kind such
   as `person`); `subject_text` is the subject as the memory spells it;
   `relation` is `{ class, label }` with `class` `holding`, `property` (with
@@ -330,7 +336,23 @@ Each hit carries:
   `type`: `entity` (`entity`, `classes`, at most two), `literal` (`text`),
   `quantity` (decimal strings `value` and nullable `high`, nullable `unit`) or
   `time` (`stated`, ISO 8601 / EDTF); `kind` is `event` or `state`;
-  `event_at_unix_nanos` is nullable; `currency` is `current`, `ended`,
+  `event_at_unix_nanos` is nullable; `assertion_times` lists, for at most
+  three supporting assertions, `{ assertion_id, citation, time,
+  recorded_at_unix_nanos }` (empty when none was projected): the assertion
+  `{ memory_id, generation, ordinal }` (decimal-string memory id and
+  generation), the half-open byte range `{ start, end }` it occupies in its
+  memory's text, when Brain recorded it, and `time` tagged by `state`:
+  `{ state: "unknown", axis }` or `{ state: "stated", axis, start, end,
+  precision, approximate, anchor }`, with `axis` `occurred`, `valid` or
+  `recorded`; `start` and `end` each `{ known: <point> }`,
+  `{ uncertain: <point> }`, `"open"`, `"unknown"` or `"unresolved"`, a point
+  being `{ instant: "<decimal Unix nanoseconds>" }` or `{ civil: { year,
+  month, day, hour, minute, second, nanosecond } }`; `precision` as on
+  `source_context.created_at`; and `anchor` tagged by `type`: `absolute`,
+  `source_created` or `source_recorded` (`at`, a point or null) or
+  `assertion` (`ordinal` of another assertion of the same derivation,
+  `relation` `before`, `after`, `during`, `starts`, `ends` or `until`);
+  `currency` is `current`, `ended`,
   `superseded` or `contested`; `sources` is `{ count, first }`, `first`
   listing exactly `min(count, 3)` citing `{ memory_id, session_ordinal }`.
   `matched_question` is null or `{ ordinal, source, text, answer_range }`: the

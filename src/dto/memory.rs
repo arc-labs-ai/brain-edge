@@ -48,11 +48,13 @@ use brain_db_sdk::wire::types::{
     StageKind, TraceModality, WaitMode, WantWire, WireMemoryId,
 };
 use brain_db_sdk::wire::types::{
+    AssertionPathEdgeWire, AssertionTimeAnchor, AssertionTimeAxis, CitedAssertionTime,
     ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources, ClaimValueWire,
     EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire, PathCompletionWire,
-    PathDirectionWire, PathEdgeWire, PathStopWire, PathView, PropertyCardinalityWire,
-    RecallTraceEvidencePart, RecallTraceWalk, RelationClassWire, SetMemberWire, SetOccurrencesWire,
-    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
+    PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire, PathStopWire, PathView,
+    ProjectedAssertionTime, PropertyCardinalityWire, RecallTraceEvidencePart, RecallTraceWalk,
+    RelationClassWire, RelationRole, SetMemberWire, SetOccurrencesWire, SetReadingKindWire,
+    SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
 };
 use brain_db_sdk::wire::types::{
     EnrichedEntity as WireEnrichedEntity, EnrichedRelation as WireEnrichedRelation,
@@ -971,7 +973,7 @@ enum TimePrecisionDto {
     UnknownWithinRange,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "CivilDateTime", deny_unknown_fields)]
 struct CivilDateTimeDto {
     year: i32,
@@ -1541,6 +1543,10 @@ pub struct RecallHitClaimDto {
     pub kind: RecallClaimKindDto,
     /// The claim's absolute event time, or `null` when it states none.
     pub event_at_unix_nanos: Option<u64>,
+    /// The time each supporting assertion states and where its memory cites
+    /// it, for at most three supporting assertions; empty when none was
+    /// projected.
+    pub assertion_times: Vec<RecallCitedAssertionTimeDto>,
     pub currency: RecallClaimCurrencyDto,
     pub sources: RecallClaimSourcesDto,
 }
@@ -1556,8 +1562,146 @@ impl From<HitClaim> for RecallHitClaimDto {
             modality: claim.modality,
             kind: claim.kind.into(),
             event_at_unix_nanos: claim.event_at_unix_nanos,
+            assertion_times: claim
+                .assertion_times
+                .map(|times| times.iter().copied().map(Into::into).collect())
+                .unwrap_or_default(),
             currency: claim.currency.into(),
             sources: claim.sources.into(),
+        }
+    }
+}
+
+/// The time one supporting assertion states, and where its memory cites it.
+#[derive(Debug, Serialize)]
+pub struct RecallCitedAssertionTimeDto {
+    pub assertion_id: AssertionIdDto,
+    /// The half-open byte range of the assertion in its memory's text.
+    pub citation: Span,
+    pub time: ProjectedAssertionTimeDto,
+    /// When Brain recorded the assertion, in Unix nanoseconds.
+    pub recorded_at_unix_nanos: u64,
+}
+
+impl From<CitedAssertionTime> for RecallCitedAssertionTimeDto {
+    fn from(time: CitedAssertionTime) -> Self {
+        Self {
+            assertion_id: time.assertion_id.into(),
+            citation: time.citation,
+            time: time.time.into(),
+            recorded_at_unix_nanos: time.recorded_at_unix_nanos,
+        }
+    }
+}
+
+/// An assertion's time on one clock, by `state`: `unknown` when the
+/// assertion states none on that clock, or `stated` with the interval
+/// `[start, end)`, its precision, whether it is approximate, and what
+/// positions it.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProjectedAssertionTimeDto {
+    Unknown {
+        #[serde(with = "AssertionTimeAxisDto")]
+        axis: AssertionTimeAxis,
+    },
+    Stated {
+        #[serde(with = "AssertionTimeAxisDto")]
+        axis: AssertionTimeAxis,
+        #[serde(with = "AssertionTimeBoundDto")]
+        start: AssertionTimeBound,
+        #[serde(with = "AssertionTimeBoundDto")]
+        end: AssertionTimeBound,
+        #[serde(with = "TimePrecisionDto")]
+        precision: TimePrecision,
+        approximate: bool,
+        anchor: ProjectedAssertionTimeAnchorDto,
+    },
+}
+
+impl From<ProjectedAssertionTime> for ProjectedAssertionTimeDto {
+    fn from(time: ProjectedAssertionTime) -> Self {
+        match time {
+            ProjectedAssertionTime::Unknown { axis } => Self::Unknown { axis },
+            ProjectedAssertionTime::Stated {
+                axis,
+                bounds,
+                precision,
+                approximate,
+                anchor,
+            } => Self::Stated {
+                axis,
+                start: bounds.start,
+                end: bounds.end,
+                precision,
+                approximate,
+                anchor: anchor.into(),
+            },
+        }
+    }
+}
+
+/// The clock a projected interval applies to: when the event occurred, when
+/// the stated fact holds, or when it was recorded.
+#[derive(Serialize)]
+#[serde(remote = "AssertionTimeAxis", rename_all = "snake_case")]
+enum AssertionTimeAxisDto {
+    Occurred,
+    Valid,
+    Recorded,
+}
+
+/// What positions a projected interval, by `type`: an `absolute` statement;
+/// the source's creation or recording time (`at`, `null` when the source
+/// gives none); or another assertion of the same derivation, by `ordinal`,
+/// in the stated `relation`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProjectedAssertionTimeAnchorDto {
+    Absolute,
+    SourceCreated {
+        at: Option<AnchorTimePointDto>,
+    },
+    SourceRecorded {
+        at: Option<AnchorTimePointDto>,
+    },
+    Assertion {
+        ordinal: u32,
+        relation: AnchorRelation,
+    },
+}
+
+impl From<AssertionTimeAnchor> for ProjectedAssertionTimeAnchorDto {
+    fn from(anchor: AssertionTimeAnchor) -> Self {
+        match anchor {
+            AssertionTimeAnchor::Absolute => Self::Absolute,
+            AssertionTimeAnchor::SourceCreated(at) => Self::SourceCreated {
+                at: at.map(Into::into),
+            },
+            AssertionTimeAnchor::SourceRecorded(at) => Self::SourceRecorded {
+                at: at.map(Into::into),
+            },
+            AssertionTimeAnchor::Assertion { ordinal, relation } => {
+                Self::Assertion { ordinal, relation }
+            }
+        }
+    }
+}
+
+/// A point in time: an `instant` in signed decimal Unix nanoseconds, or a
+/// `civil` date-time with no zone.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorTimePointDto {
+    Instant(#[serde(serialize_with = "serialize_nanos")] i128),
+    Civil(#[serde(with = "CivilDateTimeDto")] CivilDateTime),
+}
+
+impl From<TimePoint> for AnchorTimePointDto {
+    fn from(point: TimePoint) -> Self {
+        match point {
+            TimePoint::Instant(nanos) => Self::Instant(nanos),
+            TimePoint::Civil(civil) => Self::Civil(civil),
         }
     }
 }
@@ -2018,8 +2162,8 @@ pub struct RecallPathAnchorDto {
 /// end it left by.
 #[derive(Debug, Serialize)]
 pub struct RecallPathEdgeDto {
-    /// The statement id.
-    pub statement: String,
+    /// The stored row the edge crossed.
+    pub evidence: RecallPathEdgeEvidenceDto,
     pub relation: RecallClaimRelationDto,
     pub direction: RecallPathDirectionDto,
     pub from: RecallEntityRefDto,
@@ -2032,7 +2176,7 @@ pub struct RecallPathEdgeDto {
 impl RecallPathEdgeDto {
     fn new(edge: PathEdgeWire, include_text: bool) -> Self {
         Self {
-            statement: uuid_string(&edge.statement),
+            evidence: edge.evidence.into(),
             relation: edge.relation.into(),
             direction: edge.direction.into(),
             from: edge.from.into(),
@@ -2045,6 +2189,50 @@ impl RecallPathEdgeDto {
                     quote: memory.quote.filter(|_| include_text).map(Into::into),
                 })
                 .collect(),
+        }
+    }
+}
+
+/// The stored row a path edge crossed, by `type`: a `claim` by its
+/// statement id (UUID), or an `assertion_relation` an assertion projects.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecallPathEdgeEvidenceDto {
+    Claim { statement_id: String },
+    AssertionRelation(Box<RecallAssertionPathEdgeDto>),
+}
+
+impl From<PathEdgeEvidenceWire> for RecallPathEdgeEvidenceDto {
+    fn from(evidence: PathEdgeEvidenceWire) -> Self {
+        match evidence {
+            PathEdgeEvidenceWire::Claim { statement_id } => Self::Claim {
+                statement_id: uuid_string(&statement_id),
+            },
+            PathEdgeEvidenceWire::AssertionRelation(edge) => {
+                Self::AssertionRelation(Box::new((*edge).into()))
+            }
+        }
+    }
+}
+
+/// A relation an assertion projects, by its relation id (UUID), with the
+/// roles the edge's `from` and `to` ends fill in that assertion and the
+/// assertion's time.
+#[derive(Debug, Serialize)]
+pub struct RecallAssertionPathEdgeDto {
+    pub relation_id: String,
+    pub from_role: RelationRole,
+    pub to_role: RelationRole,
+    pub time: ProjectedAssertionTimeDto,
+}
+
+impl From<AssertionPathEdgeWire> for RecallAssertionPathEdgeDto {
+    fn from(edge: AssertionPathEdgeWire) -> Self {
+        Self {
+            relation_id: uuid_string(&edge.relation_id),
+            from_role: edge.from_role,
+            to_role: edge.to_role,
+            time: edge.time.into(),
         }
     }
 }
@@ -8063,5 +8251,197 @@ mod recall_trace_tests {
             .expect("serialize cache temperature"),
             "unobserved",
         );
+    }
+}
+
+#[cfg(test)]
+mod path_evidence_tests {
+    use super::*;
+    use brain_db_sdk::wire::types::{AssertionId, AssertionTimeBounds, GenericRelationSlot};
+    use serde_json::json;
+
+    fn role(slot: GenericRelationSlot, name: Option<&str>) -> RelationRole {
+        RelationRole {
+            slot,
+            name: name.map(Into::into),
+        }
+    }
+
+    fn stated(anchor: AssertionTimeAnchor) -> ProjectedAssertionTime {
+        ProjectedAssertionTime::Stated {
+            axis: AssertionTimeAxis::Valid,
+            bounds: AssertionTimeBounds {
+                start: AssertionTimeBound::Known(TimePoint::Instant(1_700_000_000_000_000_000)),
+                end: AssertionTimeBound::Open,
+            },
+            precision: TimePrecision::Day,
+            approximate: true,
+            anchor,
+        }
+    }
+
+    fn edge(evidence: PathEdgeEvidenceWire) -> serde_json::Value {
+        let wire: PathEdgeWire = serde_json::from_value(json!({
+            "evidence": serde_json::to_value(evidence).unwrap(),
+            "relation": {"label": "works_at", "class": "declared"},
+            "direction": "forward",
+            "from": {"id": vec![1_u8; 16], "name": "Ada", "kind": "person"},
+            "to": {"literal": {"text": "Northside Clinic"}},
+            "memories": [{"memory_id": 170, "quote": "Ada works at Northside"}]
+        }))
+        .expect("path edge fixture");
+        serde_json::to_value(RecallPathEdgeDto::new(wire, true)).unwrap()
+    }
+
+    /// A claim edge names its statement by UUID under `evidence`, with no
+    /// other evidence field.
+    #[test]
+    fn a_claim_edge_names_its_statement() {
+        let json = edge(PathEdgeEvidenceWire::Claim {
+            statement_id: [0x33; 16],
+        });
+        assert_eq!(
+            json["evidence"],
+            json!({"type": "claim", "statement_id": "33333333-3333-3333-3333-333333333333"})
+        );
+        assert!(json.get("statement").is_none(), "{json}");
+        assert_eq!(json["memories"][0]["memory_id"], "170");
+    }
+
+    /// An assertion-relation edge carries its relation UUID, the roles of
+    /// both ends and the assertion's stated interval.
+    #[test]
+    fn an_assertion_relation_edge_carries_its_roles_and_time() {
+        let json = edge(PathEdgeEvidenceWire::AssertionRelation(Box::new(
+            AssertionPathEdgeWire {
+                relation_id: [0x44; 16],
+                from_role: role(GenericRelationSlot::Subject, None),
+                to_role: role(GenericRelationSlot::Qualifier, Some("employer")),
+                time: stated(AssertionTimeAnchor::SourceCreated(Some(
+                    TimePoint::Instant(-5),
+                ))),
+            },
+        )));
+        assert_eq!(
+            json["evidence"],
+            json!({
+                "type": "assertion_relation",
+                "relation_id": "44444444-4444-4444-4444-444444444444",
+                "from_role": {"slot": "subject"},
+                "to_role": {"slot": "qualifier", "name": "employer"},
+                "time": {
+                    "state": "stated",
+                    "axis": "valid",
+                    "start": {"known": {"instant": "1700000000000000000"}},
+                    "end": "open",
+                    "precision": "day",
+                    "approximate": true,
+                    "anchor": {"type": "source_created", "at": {"instant": "-5"}}
+                }
+            })
+        );
+    }
+
+    /// Every anchor and the unknown time reach the response under their own
+    /// names, a civil point with its fields and an absent point as null.
+    #[test]
+    fn every_projected_time_and_anchor_has_its_own_shape() {
+        let civil = CivilDateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            hour: 9,
+            minute: 30,
+            second: 0,
+            nanosecond: 0,
+        };
+        for (anchor, expected) in [
+            (AssertionTimeAnchor::Absolute, json!({"type": "absolute"})),
+            (
+                AssertionTimeAnchor::SourceCreated(None),
+                json!({"type": "source_created", "at": null}),
+            ),
+            (
+                AssertionTimeAnchor::SourceRecorded(Some(TimePoint::Civil(civil))),
+                json!({"type": "source_recorded", "at": {"civil": {
+                    "year": 2024, "month": 2, "day": 29, "hour": 9,
+                    "minute": 30, "second": 0, "nanosecond": 0
+                }}}),
+            ),
+            (
+                AssertionTimeAnchor::Assertion {
+                    ordinal: 3,
+                    relation: AnchorRelation::Until,
+                },
+                json!({"type": "assertion", "ordinal": 3, "relation": "until"}),
+            ),
+        ] {
+            let json =
+                serde_json::to_value(ProjectedAssertionTimeDto::from(stated(anchor))).unwrap();
+            assert_eq!(json["anchor"], expected);
+        }
+        for (axis, name) in [
+            (AssertionTimeAxis::Occurred, "occurred"),
+            (AssertionTimeAxis::Valid, "valid"),
+            (AssertionTimeAxis::Recorded, "recorded"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(ProjectedAssertionTimeDto::from(
+                    ProjectedAssertionTime::Unknown { axis }
+                ))
+                .unwrap(),
+                json!({"state": "unknown", "axis": name})
+            );
+        }
+    }
+
+    fn claim(assertion_times: serde_json::Value) -> serde_json::Value {
+        let mut wire = json!({
+            "holder": null,
+            "subject_text": "Ada",
+            "relation": {"label": "works_at", "class": "declared"},
+            "value": {"literal": {"text": "Northside Clinic"}},
+            "polarity": "positive", "modality": "actual", "kind": "state",
+            "event_at_unix_nanos": null, "currency": "current",
+            "sources": {"count": 1, "first": [{"memory_id": 170, "session_ordinal": null}]}
+        });
+        if !assertion_times.is_null() {
+            wire["assertion_times"] = assertion_times;
+        }
+        let claim: HitClaim = serde_json::from_value(wire).expect("hit claim fixture");
+        serde_json::to_value(RecallHitClaimDto::from(claim)).unwrap()
+    }
+
+    /// A claim lists the cited time of each supporting assertion; a claim
+    /// whose supporting assertions were not projected lists none.
+    #[test]
+    fn a_claim_lists_the_cited_times_of_its_supporting_assertions() {
+        let cited = CitedAssertionTime {
+            assertion_id: AssertionId {
+                memory_id: 170 << 16,
+                generation: 2,
+                ordinal: 1,
+            },
+            citation: Span { start: 4, end: 21 },
+            time: ProjectedAssertionTime::Unknown {
+                axis: AssertionTimeAxis::Occurred,
+            },
+            recorded_at_unix_nanos: 1_700_000_000_000_000_001,
+        };
+        let json = claim(json!([serde_json::to_value(cited).unwrap()]));
+        assert_eq!(
+            json["assertion_times"],
+            json!([{
+                "assertion_id": {
+                    "memory_id": (170_u64 << 16).to_string(),
+                    "generation": "2",
+                    "ordinal": 1
+                },
+                "citation": {"start": 4, "end": 21},
+                "time": {"state": "unknown", "axis": "occurred"},
+                "recorded_at_unix_nanos": 1_700_000_000_000_000_001_u64
+            }])
+        );
+        assert_eq!(claim(serde_json::Value::Null)["assertion_times"], json!([]));
     }
 }

@@ -192,6 +192,7 @@ tempfile = "3"
 # Already in the lock graph via axum/tower-http, so this adds no download.
 tower = { version = "0.5", features = ["util"] }
 
-# The native RECALL trace schema is pinned to the SDK revision that defines it.
+# Native RECALL path-edge evidence and claim assertion times are pinned to
+# the SDK revision that defines them.
 [patch.crates-io]
-brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "e3b542744c4d4aad637f1a4268d8fe69c93a9f2c" }
+brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "be826bd2c40df506da92fc47d8256a6cbc30fa9c" }

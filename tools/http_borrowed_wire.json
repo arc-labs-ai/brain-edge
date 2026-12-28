@@ -697,8 +697,7 @@
       ],
       "serde": {
         "deny_unknown_fields": true
-      },
-      "source": "relation"
+      }
     },
     "RoleReferenceView": {
       "fields": [
@@ -1239,7 +1238,6 @@
       "serde": {
         "rename_all": "snake_case"
       },
-      "source": "relation",
       "variants": [
         {
           "name": "Object"
@@ -1261,6 +1259,30 @@
         },
         {
           "name": "Qualifier"
+        },
+        {
+          "name": "Subject"
+        },
+        {
+          "name": "Content"
+        },
+        {
+          "name": "About"
+        },
+        {
+          "name": "Time"
+        },
+        {
+          "name": "Reason"
+        },
+        {
+          "name": "Manner"
+        },
+        {
+          "name": "Condition"
+        },
+        {
+          "name": "Quantity"
         }
       ]
     },
@@ -2410,8 +2432,8 @@
   },
   "source": {
     "path": "rust/src/wire/types.rs",
-    "revision": "728e1dfa68fcf4c2a4f5e6c69cc396d09ca802e7",
-    "sha256": "560033a640d932b8ed784b05b2b25df89da8529064503517872151cb4837bd2d"
+    "revision": "be826bd2c40df506da92fc47d8256a6cbc30fa9c",
+    "sha256": "11fee38143681e31bcbf739f35362653259cb5fe2d213f056db038023ffa4274"
   },
   "sources": {
     "assertion": {
@@ -2433,11 +2455,6 @@
       "path": "crates/brain-protocol/src/ops/memory/recall_paths.rs",
       "revision": "f0d9baeeee5aa269e42bbb02d3b155062080f578",
       "sha256": "9fd100b4795ac66383e9e876e890b0f772404f8eee42b3431bb2cd501807d771"
-    },
-    "relation": {
-      "path": "crates/brain-core/src/nodes/relation.rs",
-      "revision": "c3a8e7c036f85252d9820bc81c2a05e9105d461a",
-      "sha256": "31a5868bc2a27e27085de06af76eb3a0e130f2761e9a99e81c3462d3e8b7b543"
     }
   }
 }
