@@ -1,38 +1,21 @@
 //! Schema handlers: get / upload / validate / replace.
 
-use std::time::Instant;
-
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use axum::response::Json;
+use axum::response::{IntoResponse, Json, Response};
 
 use crate::app::extract::{ApiJson, ApiQuery};
+use crate::app::telemetry::{ReceiptJson, call_options, split_answer};
 use crate::dto::schema::{
-    ListExtractorsResponseDto, ListSchemasQuery, ListSchemasResponseDto, SchemaDropQuery,
-    SchemaDropResponseDto, SchemaDto, SchemaErrorDto, SchemaGetQuery, SchemaReplaceBody,
-    SchemaReplaceDto, SchemaUploadBody, SchemaUploadDto, SchemaValidateBody, SchemaValidateDto,
-    extractor_list_request,
+    ListExtractorsQuery, ListExtractorsResponseDto, ListSchemasQuery, ListSchemasResponseDto,
+    SchemaDropQuery, SchemaDropResponseDto, SchemaDto, SchemaErrorDto, SchemaGetQuery,
+    SchemaReplaceBody, SchemaReplaceDto, SchemaUploadBody, SchemaUploadDto, SchemaValidateBody,
+    SchemaValidateDto,
 };
 use crate::error::ApiError;
-use crate::port::{Op, Outcome};
 use crate::state::EdgeState;
 
-/// The severity Brain marks a blocking validation error with.
-const SEVERITY_ERROR: u8 = 2;
-
-/// Refuse a write whose document did not become the active schema.
-///
-/// Brain reports a rejected document inside a SUCCESSFUL wire response: the
-/// reply carries `schema_version: 0` and the parse errors, and the call itself
-/// did not fail. Handed straight to the caller that is `200 OK` for a request
-/// which stored nothing — so every client that branches on the status, which
-/// is all three SDKs and the console, reads a schema that does not exist as
-/// live, and the next typed-graph call fails for a reason the caller has no
-/// way to connect to the upload it watched succeed.
-///
-/// `dry_run` is the one case where version `0` is the correct outcome: the
-/// caller asked for the document to be checked and not stored, so a clean
-/// dry run is a success.
+/// Require successful validation and a published schema revision for writes.
 fn ensure_stored(
     schema_version: u32,
     errors: &[SchemaErrorDto],
@@ -40,12 +23,12 @@ fn ensure_stored(
 ) -> Result<(), ApiError> {
     let blocking = errors
         .iter()
-        .filter(|e| e.severity >= SEVERITY_ERROR)
+        .filter(|e| e.severity.blocks_storage())
         .count();
     if blocking > 0 {
         let first = errors
             .iter()
-            .find(|e| e.severity >= SEVERITY_ERROR)
+            .find(|e| e.severity.blocks_storage())
             .map_or_else(String::new, |e| e.message.clone());
         let plural = if blocking == 1 { "error" } else { "errors" };
         return Err(ApiError::schema_rejected(format!(
@@ -53,13 +36,8 @@ fn ensure_stored(
         )));
     }
     if !dry_run && schema_version == 0 {
-        // No validation error and still no version: the document parsed but
-        // the change was refused. The reachable case is a breaking change
-        // without `allow_breaking`, which is a conflict with what the
-        // namespace already declares rather than a fault in the document.
         return Err(ApiError::conflict(
-            "schema not stored: the document conflicts with the namespace's active schema; \
-             set allow_breaking to accept a breaking change",
+            "schema not stored: the document conflicts with the active schema",
         ));
     }
     Ok(())
@@ -71,50 +49,47 @@ pub async fn get(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<SchemaGetQuery>,
-) -> Result<Json<SchemaDto>, ApiError> {
+) -> Result<ReceiptJson<SchemaDto>, ApiError> {
     let mut req = query.to_request();
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::GetSchema, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.get_schema(&req).await;
-    state.record(Op::GetSchema, &ident, Outcome::of(&out), started.elapsed());
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(SchemaDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.get_schema(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    Ok(metadata.json(SchemaDto::from(resp)))
 }
 
 /// `POST /v1/schema` — merge a document into the namespace's active schema.
 ///
-/// Additive and versioned. A document the validator refuses is answered
-/// `422 schema.rejected` and nothing is stored; a document that parses but
-/// breaks what the namespace already declares is `409` unless `allow_breaking`
-/// is set. A clean `dry_run` is `200` with `schema_version: 0`, because being
-/// checked and not stored is what the caller asked for.
+/// Validation errors return `422 schema.rejected`. Declaration conflicts return
+/// `409`. A successful dry run returns `200` with `schema_version: 0`.
 pub async fn upload(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<SchemaUploadBody>,
-) -> Result<Json<SchemaUploadDto>, ApiError> {
+) -> Result<ReceiptJson<SchemaUploadDto>, ApiError> {
     let mut req = body.to_request()?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::UploadSchema, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.upload_schema(&req).await;
-    state.record(
-        Op::UploadSchema,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    let dto = SchemaUploadDto::from(resp);
-    ensure_stored(dto.schema_version, &dto.validation_errors, req.dry_run)?;
-    Ok(Json(dto))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.upload_schema(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    let dto = match SchemaUploadDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    if let Err(error) = ensure_stored(dto.schema_version, &dto.validation_errors, req.dry_run) {
+        return Err(metadata.refusal(error));
+    }
+    Ok(metadata.json(dto))
 }
 
 /// `POST /v1/schema/validate` — parse and check a document without persisting.
@@ -122,23 +97,24 @@ pub async fn validate(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<SchemaValidateBody>,
-) -> Result<Json<SchemaValidateDto>, ApiError> {
+) -> Result<ReceiptJson<SchemaValidateDto>, ApiError> {
     let mut req = body.to_request()?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ValidateSchema, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.validate_schema(&req).await;
-    state.record(
-        Op::ValidateSchema,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(SchemaValidateDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.validate_schema(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    let dto = match SchemaValidateDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    Ok(metadata.json(dto))
 }
 
 /// `PUT /v1/schema` — DESTRUCTIVE namespace swap.
@@ -155,26 +131,28 @@ pub async fn replace(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<SchemaReplaceBody>,
-) -> Result<Json<SchemaReplaceDto>, ApiError> {
+) -> Result<ReceiptJson<SchemaReplaceDto>, ApiError> {
     let mut req = body.to_request()?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ReplaceSchema, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.replace_schema(&req).await;
-    state.record(
-        Op::ReplaceSchema,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    let dto = SchemaReplaceDto::from(resp);
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.replace_schema(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    let dto = match SchemaReplaceDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
     // PUT has no dry-run mode: it either replaced the schema or it did not.
-    ensure_stored(dto.schema_version, &dto.validation_errors, false)?;
-    Ok(Json(dto))
+    if let Err(error) = ensure_stored(dto.schema_version, &dto.validation_errors, false) {
+        return Err(metadata.refusal(error));
+    }
+    Ok(metadata.json(dto))
 }
 
 /// `GET /v1/schemas` — the namespace's schema version history
@@ -186,9 +164,8 @@ pub async fn list(
     State(state): State<EdgeState>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<ListSchemasQuery>,
-) -> Result<Json<ListSchemasResponseDto>, ApiError> {
+) -> Result<ReceiptJson<ListSchemasResponseDto>, ApiError> {
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ListSchemas, &ident).await?;
     let client = state.client_for(&ident.credential).await?;
     // The namespace the request runs in, not one the caller asked for.
     // Via `ident`, not `connection()`: under the hosted gateway the connection
@@ -198,43 +175,43 @@ pub async fn list(
         .map_err(ApiError::bad_request)?;
     ident.scope(&mut req);
 
-    let started = Instant::now();
-    let out = client.list_schemas_frames(&req).await;
-    state.record(
-        Op::ListSchemas,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let frames = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListSchemasResponseDto::from_frames(frames)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.list_schemas_frames(&req, &options).await;
+    let (frames, metadata) = split_answer(out)?;
+    Ok(metadata.json(ListSchemasResponseDto::from_frames(frames)))
 }
 
-/// `GET /v1/extractors` — the extractors registered on the shard
-/// (`EXTRACTOR_LIST`).
+/// `GET /v1/extractors` — one cursor page of the extractors the caller's
+/// scope resolves (`EXTRACTOR_LIST`).
 ///
 /// Read-only: extraction is always-on and cannot be toggled. It is here so a
 /// caller reading `extractor_id` on a statement can find out what produced it.
 pub async fn extractors(
     State(state): State<EdgeState>,
     headers: HeaderMap,
-) -> Result<Json<ListExtractorsResponseDto>, ApiError> {
-    let mut req = extractor_list_request();
+    ApiQuery(query): ApiQuery<ListExtractorsQuery>,
+) -> Result<Response, ApiError> {
+    let mut req = query.into_request()?;
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::ExtractorList, &ident).await?;
     ident.scope(&mut req);
     let client = state.client_for(&ident.credential).await?;
 
-    let started = Instant::now();
-    let out = client.extractor_list(&req).await;
-    state.record(
-        Op::ExtractorList,
-        &ident,
-        Outcome::of(&out),
-        started.elapsed(),
-    );
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(ListExtractorsResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let (frame, metadata) = split_answer(client.extractor_list(&req, &options).await)?;
+    let receipt = metadata.receipt().clone();
+    let mut answered = HeaderMap::new();
+    metadata.apply_headers(&mut answered);
+    let mut response = Json(
+        ListExtractorsResponseDto::try_from(frame).map_err(|message| {
+            metadata.refusal(ApiError::from_brain(&brain_db_sdk::BrainError::Protocol(
+                message,
+            )))
+        })?,
+    )
+    .into_response();
+    response.headers_mut().extend(answered);
+    response.extensions_mut().insert(receipt);
+    Ok(response)
 }
 
 /// `DELETE /v1/schema/{kind}/{name}` — drop one declared predicate or
@@ -249,28 +226,36 @@ pub async fn drop(
     headers: HeaderMap,
     Path((kind, name)): Path<(String, String)>,
     ApiQuery(query): ApiQuery<SchemaDropQuery>,
-) -> Result<Json<SchemaDropResponseDto>, ApiError> {
+) -> Result<ReceiptJson<SchemaDropResponseDto>, ApiError> {
     let ident = state.resolve(&headers).await?;
-    state.admit(Op::DropSchema, &ident).await?;
     let client = state.client_for(&ident.credential).await?;
     // See `list` for why the namespace comes from `ident`.
     let mut req = query.to_request(ident.namespace(client.connection()), &kind, &name)?;
     ident.scope(&mut req);
 
-    let started = Instant::now();
-    let out = client.drop_schema(&req).await;
-    state.record(Op::DropSchema, &ident, Outcome::of(&out), started.elapsed());
-    let resp = out.map_err(|e| ApiError::from_brain(&e))?;
-    Ok(Json(SchemaDropResponseDto::from(resp)))
+    let options = call_options(&headers, &ident, client.connection())?;
+    let out = client.drop_schema(&req, &options).await;
+    let (resp, metadata) = split_answer(out)?;
+    let dto = match SchemaDropResponseDto::try_from(resp) {
+        Ok(dto) => dto,
+        Err(message) => {
+            return Err(metadata.refusal(ApiError::from_brain(
+                &brain_db_sdk::BrainError::Protocol(message),
+            )));
+        }
+    };
+    Ok(metadata.json(dto))
 }
 
 #[cfg(test)]
 mod stored_tests {
-    use super::{SEVERITY_ERROR, ensure_stored};
-    use crate::dto::schema::SchemaErrorDto;
+    use super::ensure_stored;
+    use crate::dto::schema::{SchemaErrorDto, SchemaSeverityDto};
     use axum::http::StatusCode;
 
-    fn err(message: &str, severity: u8) -> SchemaErrorDto {
+    const SEVERITY_ERROR: SchemaSeverityDto = SchemaSeverityDto::Error;
+
+    fn err(message: &str, severity: SchemaSeverityDto) -> SchemaErrorDto {
         SchemaErrorDto {
             code: "Syntax".to_string(),
             message: message.to_string(),
@@ -353,7 +338,11 @@ mod stored_tests {
     fn a_non_blocking_note_does_not_refuse_a_stored_document() {
         // Severities below error are advisory. A warning on a schema that DID
         // land must not be turned into a refusal.
-        ensure_stored(3, &[err("deprecated attribute form", 1)], false)
-            .expect("a warning on a stored schema is not a refusal");
+        ensure_stored(
+            3,
+            &[err("deprecated attribute form", SchemaSeverityDto::Warning)],
+            false,
+        )
+        .expect("a warning on a stored schema is not a refusal");
     }
 }

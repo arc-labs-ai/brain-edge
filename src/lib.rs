@@ -8,13 +8,12 @@
 //!   client at it and the self-host experience matches the cloud, only the base
 //!   URL differs; and
 //! - a **library** — the Arc cloud gateway embeds [`app::router`] and injects
-//!   its own [`CredentialResolver`] + [`MeteringSink`] (via
-//!   [`EdgeState::with_ports`]) to add API-key auth and usage metering without
+//!   its own [`CredentialResolver`] (via
+//!   [`EdgeState::with_resolver`]) to add API-key auth without
 //!   forking the wire↔JSON translation layer.
 //!
 //! The two deployments share one engine: the same DTOs, the same mapping, the
-//! same per-credential connection pool. They differ only in the two injected
-//! ports.
+//! same per-credential connection pool. The resolver supplies the deployment's credentials.
 
 pub mod app;
 pub mod config;
@@ -26,13 +25,14 @@ pub mod port;
 pub mod provider;
 pub mod state;
 pub mod wire_proxy;
+mod wire_text;
 
 pub use config::EdgeConfig;
 pub use error::ApiError;
 pub use pool::{BrainPool, BrainPoolConfig};
 pub use port::{
-    BearerResolver, CredentialResolver, MeterEvent, MeteringSink, NoopMeter, Op, Outcome,
-    ResolvedCredential, bearer_token,
+    BearerResolver, CredentialResolver, Op, ResolvedCredential, SUBJECT_HEADER, SUBJECT_MAX_BYTES,
+    bearer_token, subject_from_headers,
 };
 pub use state::EdgeState;
 pub use wire_proxy::{RateLimitConfig, WireProxyConfig};
@@ -42,6 +42,10 @@ pub use wire_proxy::{RateLimitConfig, WireProxyConfig};
 /// space_id }` (or the SDK request builders' `.act_as(..)`) to run each op as a
 /// resolved tenant on behalf of the trusted service principal. Re-exported so a
 /// gateway consuming `brain_edge` need not also name `brain_db_sdk` directly.
+///
+/// Its namespace, space and grant come from the credential; its `subject`
+/// comes from the request's [`SUBJECT_HEADER`], read with
+/// [`subject_from_headers`].
 pub use brain_db_sdk::wire::types::ActAs;
 
 use std::time::Duration;
@@ -157,10 +161,10 @@ pub fn harden(router: Router, request_timeout: Duration, max_body_bytes: usize) 
 }
 
 /// Run the self-host edge: build default state (bearer passthrough, no
-/// metering), bind the listener, and serve until shutdown.
+/// resolution), bind the listener, and serve until shutdown.
 ///
 /// The hosted gateway does not call this — it builds its own [`EdgeState`] with
-/// [`EdgeState::with_ports`], merges [`app::router`] under its middleware, and
+/// [`EdgeState::with_resolver`], merges [`app::router`] under its middleware, and
 /// serves itself.
 ///
 /// # Errors
@@ -186,17 +190,15 @@ pub async fn run(config: EdgeConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = EdgeState::new(config);
 
     // The transparent wire-protocol proxy is a second listener alongside HTTP.
-    // Opt-in (only when an address is configured); it reuses the state's metering
-    // sink so wire-path ops meter through the same sink as the HTTP data plane.
+    // An explicit listen address enables the wire proxy.
     if let Some(wire_addr) = wire_listen_addr {
-        let meter = state.meter();
         let wcfg = WireProxyConfig {
             wire_listen_addr: wire_addr,
             brain_addr,
             rate: wire_rate,
         };
         tokio::spawn(async move {
-            if let Err(e) = wire_proxy::serve(wcfg, meter).await {
+            if let Err(e) = wire_proxy::serve(wcfg).await {
                 error!(error = %e, "wire proxy listener exited");
             }
         });

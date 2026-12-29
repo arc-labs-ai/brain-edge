@@ -16,11 +16,22 @@
 //! so a reader that already understands one trace understands this one.
 
 use brain_db_sdk::wire::types::{
-    PlanTrace, PlanTraceMeetingPoint, PlanTraceNode, ReasonTrace, ReasonTraceBase,
-    ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceIdWithText,
-    ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk,
+    PlanTrace, PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode, ReasonTrace,
+    ReasonTraceBase, ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate,
+    ReasonTraceIdWithText, ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk,
 };
 use serde_json::{Value, json};
+
+use super::edge_kind::EdgeKindName;
+
+/// Which search of a PLAN visited a node: `forward` from the start, `backward`
+/// from the goal, or `unknown`.
+fn direction_name(d: PlanTraceDirection) -> &'static str {
+    match d {
+        PlanTraceDirection::Forward => "forward",
+        PlanTraceDirection::Backward => "backward",
+    }
+}
 
 /// A trace as the string the response carries, or `None` when there is none.
 ///
@@ -48,7 +59,7 @@ fn plan_trace_node_json(n: &PlanTraceNode) -> Value {
     json!({
         "memory_id": n.memory_id.to_string(),
         "text": n.text,
-        "direction": n.direction as u8,
+        "direction": direction_name(n.direction),
         "depth": n.depth,
         "parent_edge": n.parent_edge.map(|id| id.to_string()),
         "alignment_score": n.alignment_score,
@@ -82,12 +93,29 @@ fn reason_trace_candidate_json(c: &ReasonTraceCandidate) -> Value {
     })
 }
 
+/// The base candidate set, plus the two buckets that separate the ways a
+/// REASON reaches confidence `0.0` with no evidence: `undetermined` is the
+/// topic covered with no agreement readable, `unrelated` is the space holding
+/// nothing on the topic at all. A reader must not take `undetermined` for
+/// agreement, nor for the topic being unknown.
+///
+/// Ids only — every one also appears in `candidates` with its text and score.
 fn reason_trace_base_json(b: &ReasonTraceBase) -> Value {
     json!({
         "candidates": b
             .candidates
             .iter()
             .map(reason_trace_candidate_json)
+            .collect::<Vec<_>>(),
+        "undetermined": b
+            .undetermined
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "unrelated": b
+            .unrelated
+            .iter()
+            .map(ToString::to_string)
             .collect::<Vec<_>>(),
     })
 }
@@ -96,7 +124,7 @@ fn reason_trace_edge_candidate_json(e: &ReasonTraceEdgeCandidate) -> Value {
     json!({
         "memory_id": e.memory_id.to_string(),
         "text": e.text,
-        "edge_kind": e.edge_kind as u8,
+        "edge_kind": EdgeKindName::of(e.edge_kind),
         "depth": e.depth,
         "from_memory_id": e.from_memory_id.to_string(),
         "raw_score": e.raw_score,
@@ -220,7 +248,7 @@ mod reasoning_trace_tests {
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["explored"][0]["memory_id"], json!(id.to_string()));
         assert_eq!(v["explored"][0]["parent_edge"], json!(id.to_string()));
-        assert_eq!(v["explored"][0]["direction"], json!(1));
+        assert_eq!(v["explored"][0]["direction"], json!("backward"));
         assert_eq!(v["meeting_points"][0]["memory_id"], json!(id.to_string()));
         assert_eq!(v["meeting_points"][0]["included_in_result"], json!(true));
     }
@@ -237,6 +265,8 @@ mod reasoning_trace_tests {
                     text: "base".into(),
                     score: 0.8,
                 }],
+                undetermined: vec![id],
+                unrelated: vec![],
             },
             walk: ReasonTraceWalk {
                 considered: vec![ReasonTraceEdgeCandidate {
@@ -276,6 +306,7 @@ mod reasoning_trace_tests {
             v["walk"]["considered"][0]["from_memory_id"],
             json!(id.to_string())
         );
+        assert_eq!(v["walk"]["considered"][0]["edge_kind"], json!("supports"));
         for bucket in [
             "dropped_by_edge_kind",
             "dropped_by_tombstone",
@@ -286,6 +317,11 @@ mod reasoning_trace_tests {
         ] {
             assert!(v["walk"][bucket].is_array(), "{bucket} must be reported");
         }
+        // The two buckets that tell "covered, no agreement readable" from
+        // "nothing on this topic at all". Both are always reported, so an
+        // empty one says the base set held none of that sort.
+        assert_eq!(v["base"]["undetermined"], json!([id.to_string()]));
+        assert_eq!(v["base"]["unrelated"], json!([]));
         assert_eq!(v["centroid"]["computed"], json!(false));
         assert_eq!(v["centroid"]["skipped_reason"], json!("no topic"));
     }

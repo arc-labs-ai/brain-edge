@@ -5,16 +5,21 @@
 //! fields, 16-byte entity/relation ids as hyphenated UUID strings.
 
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityCreateResponse, EntityGetRequest, EntityGetResponse,
-    EntityListRequest, EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse,
-    EntityRenameRequest, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
-    EntityTombstoneResponse, EntityTypeListResponseFrame, EntityUnmergeRequest,
-    EntityUnmergeResponse, EntityUpdateRequest, EntityView, RelationTraverseRequest,
-    RelationTraverseResponseFrame, ResolutionOutcomeWire, TraversalPathWire,
+    ENTITY_TYPE_LIST_MAX_LIMIT, EntityCreateRequest, EntityCreateResponse, EntityGetRequest,
+    EntityGetResponse, EntityListRequest, EntityListResponseFrame, EntityMergeRequest,
+    EntityMergeResponse, EntityRenameRequest, EntityResolveRequest, EntityResolveResponse,
+    EntityTombstoneRequest, EntityTombstoneResponse, EntityTypeListRequest,
+    EntityTypeListResponseFrame, EntityUnmergeRequest, EntityUnmergeResponse, EntityUpdateRequest,
+    EntityView, Modality, Polarity, Recurrence, RelationTraverseRequest,
+    RelationTraverseResponseFrame, ResolutionOutcomeWire, StepDirectionWire, TraversalNodeWire,
+    TraversalPathWire,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{hex_decode, hex_encode, parse_uuid, uuid_string};
+use super::bounds::CountBound;
+use super::relation::RelationIdentityDto;
+use crate::error::ApiError;
+use crate::wire_text::{Hex, UuidText};
 
 /// Default page size for `GET /v1/entities` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -32,7 +37,7 @@ const MAX_TRAVERSE_NODES: u32 = 1000;
 /// Whether an entity is unmerged: the wire carries an all-zero `merged_into`
 /// sentinel for "not merged".
 fn merged_into_string(id: &[u8; 16]) -> Option<String> {
-    (id != &[0u8; 16]).then(|| uuid_string(id))
+    (id != &[0u8; 16]).then(|| UuidText::render(id))
 }
 
 // --- Resolve ---------------------------------------------------------------
@@ -65,7 +70,7 @@ impl ResolveEntityBody {
             resolution_context: self.resolution_context.clone(),
             entity_type_hint: self.type_hint,
             allow_create: self.allow_create,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -76,15 +81,52 @@ impl ResolveEntityBody {
 pub struct ResolveEntityResponseDto {
     /// The resolution outcome: `resolved`, `created`, `ambiguous`, `not_found`.
     pub outcome: &'static str,
-    /// Which resolver tier matched (`1..=5`; `0` if unresolved).
-    pub tier: u8,
+    /// Which resolver tier decided the outcome; `none` when no tier matched.
+    pub tier: ResolutionTierDto,
     /// Match confidence in `[0,1]`.
     pub confidence: f32,
     /// The resolved (or created) entity id as a UUID; `null` when unresolved or
     /// ambiguous.
     pub entity_id: Option<String>,
-    /// Ranked candidate entity ids (UUIDs) when `ambiguous`; empty otherwise.
+    /// The candidate entity IDs (UUIDs) when `ambiguous`, possibly just one.
+    /// Empty otherwise.
     pub candidate_ids: Vec<String>,
+}
+
+/// The resolver tier that decided an entity resolve, cheapest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionTierDto {
+    /// No tier matched.
+    None,
+    /// The canonical name or an alias matched exactly.
+    Exact,
+    /// A name or alias matched exactly after leading words common in the
+    /// space were set aside (`the patient` for `Patient`, confidence 0.9),
+    /// or trigram similarity yielded candidates.
+    Fuzzy,
+    /// The nearest entity embedding.
+    Embedding,
+    /// A second-opinion check chose between candidates.
+    Disambiguated,
+    /// Nothing matched and a new entity was created.
+    Created,
+    /// A tier this edge does not recognise.
+    Unknown,
+}
+
+impl From<u8> for ResolutionTierDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::None,
+            1 => Self::Exact,
+            2 => Self::Fuzzy,
+            3 => Self::Embedding,
+            4 => Self::Disambiguated,
+            5 => Self::Created,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl From<EntityResolveResponse> for ResolveEntityResponseDto {
@@ -96,16 +138,13 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
             ResolutionOutcomeWire::Created => ("created", true),
             ResolutionOutcomeWire::Ambiguous => ("ambiguous", false),
             ResolutionOutcomeWire::NotFound => ("not_found", false),
-            // A newer server's outcome is not evidence of any known outcome
-            // or of a bound entity.
-            ResolutionOutcomeWire::Unknown => ("unknown", false),
         };
         Self {
             outcome,
-            tier: r.tier,
+            tier: ResolutionTierDto::from(r.tier),
             confidence: r.confidence,
-            entity_id: bound.then(|| uuid_string(&r.resolved_entity)),
-            candidate_ids: r.candidate_ids.iter().map(uuid_string).collect(),
+            entity_id: bound.then(|| UuidText::render(&r.resolved_entity)),
+            candidate_ids: r.candidate_ids.iter().map(UuidText::render).collect(),
         }
     }
 }
@@ -113,6 +152,11 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
 // --- Create ----------------------------------------------------------------
 
 /// `POST /v1/entities` body — create a typed entity.
+///
+/// In a space created with `SPACE_CREATE`, a name that already belongs to an
+/// entity resolves to that entity instead of creating a second one. The
+/// request needs no `X-Brain-Subject`: without one the entity is owned by the
+/// tenant.
 #[derive(Debug, Deserialize)]
 pub struct CreateEntityBody {
     /// The registered entity type id (built-in Person=1, …, or a
@@ -120,7 +164,9 @@ pub struct CreateEntityBody {
     pub entity_type_id: u32,
     /// The canonical display name.
     pub canonical_name: String,
-    /// Known aliases.
+    /// Alternate names, forwarded unchanged. Brain accepts at most 8, each
+    /// non-blank and at most 256 bytes, deduplicated after normalising, and
+    /// refuses a breach naming the `aliases` field.
     #[serde(default)]
     pub aliases: Vec<String>,
 }
@@ -141,7 +187,7 @@ impl CreateEntityBody {
             aliases: self.aliases.clone(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -150,14 +196,15 @@ impl CreateEntityBody {
 /// `POST /v1/entities` response.
 #[derive(Debug, Serialize)]
 pub struct CreateEntityResponseDto {
-    /// The new entity's id (UUID).
+    /// The entity's id (UUID): the new entity's, or in a created space an
+    /// existing one when a same-name entity exists.
     pub entity_id: String,
 }
 
 impl From<EntityCreateResponse> for CreateEntityResponseDto {
     fn from(r: EntityCreateResponse) -> Self {
         Self {
-            entity_id: uuid_string(&r.entity_id),
+            entity_id: UuidText::render(&r.entity_id),
         }
     }
 }
@@ -169,10 +216,29 @@ impl From<EntityCreateResponse> for CreateEntityResponseDto {
 pub struct EntityDetailDto {
     /// The entity id (UUID).
     pub entity_id: String,
-    /// Registered type id (`0` = none/unknown).
-    pub entity_type_id: u32,
-    /// Canonical display name.
-    pub canonical_name: String,
+    /// The declared entity type's registry id, as `GET /v1/entity-types`
+    /// lists it; `null` for an entity of open type, whose `kind` says what it
+    /// is.
+    pub entity_type_id: Option<u32>,
+    /// The entity's open, coarse kind — `person`, `organization`, `place`,
+    /// `thing` or a user detection label — taken from the labelled evidence
+    /// that created it. Not a declared type; `null` when no labelled
+    /// evidence created the entity.
+    pub kind: Option<String>,
+    /// Canonical display name, or `null` when no readable spelling is left.
+    ///
+    /// An entity row holds no name of its own: the spelling lives on the
+    /// mentions that supplied it, sealed under each contributing subject's
+    /// key. Erase every one of those subjects and the name is unrecoverable
+    /// while the entity itself remains — it keeps its type, its aliases, its
+    /// edges and this id.
+    ///
+    /// **Always present, `null` when absent.** The key is never omitted: the
+    /// name is a slot this entity has and cannot fill, not a concept the
+    /// response does not carry. Do not substitute `""` — an empty name and an
+    /// erased one are different facts, and only one of them is recoverable by
+    /// renaming.
+    pub canonical_name: Option<String>,
     /// Known aliases.
     pub aliases: Vec<String>,
     /// The opaque attribute blob, lowercase hex, or `null` when empty.
@@ -186,10 +252,17 @@ pub struct EntityDetailDto {
     pub attributes: Option<String>,
     /// How many memories mention this entity.
     pub mention_count: u32,
-    /// Creation time (unix nanos).
-    pub created_at_unix_nanos: u64,
-    /// Last-update time (unix nanos).
-    pub updated_at_unix_nanos: u64,
+    /// First-mention time (unix nanos), or `null` when none is readable.
+    ///
+    /// An entity row carries no time of its own; this is read from a readable
+    /// mention, so it is gone for the same reason the name is. **Never render
+    /// `null` as `0`** — the entity was not first mentioned at the epoch, and
+    /// a client that substitutes one will sort it to the beginning of every
+    /// list it appears in.
+    pub created_at_unix_nanos: Option<u64>,
+    /// Last-mention time (unix nanos), or `null` when none is readable. Same
+    /// rule as `created_at_unix_nanos`.
+    pub updated_at_unix_nanos: Option<u64>,
     /// Survivor id (UUID) if merged away; `null` otherwise.
     pub merged_into: Option<String>,
     /// Merge-redirect chain walked by `ENTITY_GET` to reach this (surviving)
@@ -198,33 +271,49 @@ pub struct EntityDetailDto {
     /// carry no redirect chain. For `A → B → C`, `GET /v1/entities/A` returns
     /// entity `C` with `resolved_from = ["A", "B"]`.
     pub resolved_from: Vec<String>,
+    /// Live entities (UUIDs) in the request's space that a merge proposal
+    /// pairs with this entity, on either side: at most 8, distinct, never this
+    /// entity. A non-empty list invites `POST /v1/entities/{id}/merge`; merging or
+    /// deleting either side removes the pair. Empty when no proposal names the
+    /// entity, and on list/create responses.
+    pub duplicate_candidates: Vec<String>,
 }
 
 impl From<EntityView> for EntityDetailDto {
     fn from(v: EntityView) -> Self {
         Self {
-            entity_id: uuid_string(&v.entity_id),
-            entity_type_id: v.entity_type_id,
+            entity_id: UuidText::render(&v.entity_id),
+            entity_type_id: (v.entity_type_id != 0).then_some(v.entity_type_id),
+            kind: v.kind,
             canonical_name: v.canonical_name,
             aliases: v.aliases,
-            attributes: (!v.attributes_blob.is_empty()).then(|| hex_encode(&v.attributes_blob)),
+            attributes: (!v.attributes_blob.is_empty()).then(|| Hex::encode(&v.attributes_blob)),
             mention_count: v.mention_count,
             created_at_unix_nanos: v.created_at_unix_nanos,
             updated_at_unix_nanos: v.updated_at_unix_nanos,
             merged_into: merged_into_string(&v.merged_into),
-            // A bare view carries no redirect chain; only ENTITY_GET does.
+            // A bare view carries no redirect chain or candidates; only
+            // ENTITY_GET does.
             resolved_from: Vec::new(),
+            duplicate_candidates: Vec::new(),
         }
     }
 }
 
 impl EntityDetailDto {
     /// Build from an `ENTITY_GET` response, surfacing the merge-redirect chain
-    /// (`resolved_from`) that a plain [`EntityView`] does not carry.
+    /// (`resolved_from`) and the duplicate candidates that a plain
+    /// [`EntityView`] does not carry.
     pub fn from_get_response(resp: EntityGetResponse) -> Self {
-        let resolved_from = resp.resolved_from.iter().map(uuid_string).collect();
+        let resolved_from = resp.resolved_from.iter().map(UuidText::render).collect();
+        let duplicate_candidates = resp
+            .duplicate_candidates
+            .iter()
+            .map(UuidText::render)
+            .collect();
         Self {
             resolved_from,
+            duplicate_candidates,
             ..Self::from(resp.entity)
         }
     }
@@ -233,27 +322,29 @@ impl EntityDetailDto {
 /// Build a wire `ENTITY_GET` request from a UUID path id.
 pub fn get_request_from_id(id: &str) -> Result<EntityGetRequest, String> {
     Ok(EntityGetRequest {
-        entity_id: parse_uuid(id)?,
+        entity_id: UuidText::parse(id)?.bytes(),
         act_as: None,
     })
 }
 
-/// `GET /v1/entities` query parameters.
+/// `GET /v1/entities` query parameters. Every filter is optional and an
+/// omitted one does not filter; the page size defaults to 100.
 ///
-/// `type_id` is REQUIRED in practice: Brain rejects ENTITY_LIST without a type
-/// filter in v1.0 with `entity_type_id filter is required in v1.0 ENTITY_LIST`
-/// (HTTP 400). It is `#[serde(default)]` here so the 400 comes from Brain with
-/// its own wording rather than from a deserialisation failure, but a caller
-/// that omits it gets an error, not an unfiltered list.
-///
-/// The rest are genuinely optional and fall back to "no filter" (and a default
-/// page size).
+/// The listing is keyset-paged in ascending `(entity_type_id, entity_id)`
+/// order. The cursor is bound to the caller's space: one minted for another
+/// space is refused. Repeat the filters unchanged on every page. A parameter
+/// this route does not take is refused (`422`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListEntitiesQuery {
-    /// Entity type to list. Required — see the note on the struct; `0`/omitted
-    /// is rejected by Brain rather than meaning "no type filter".
+    /// Entity type to list; `0`/omitted lists every type of the space.
     #[serde(default)]
     pub type_id: u32,
+    /// Open kind to list (`person`, `organization`, `place`, `thing` or a
+    /// user detection label); omitted lists every kind. An entity with no
+    /// kind is listed only without this filter.
+    #[serde(default)]
+    pub kind: String,
     /// Empty/omitted = no name-prefix filter.
     #[serde(default)]
     pub prefix: String,
@@ -268,9 +359,8 @@ pub struct ListEntitiesQuery {
     pub include_merged: bool,
     /// Page size; omitted → 100, clamped to `1..=1000`.
     pub limit: Option<u32>,
-    /// Opaque keyset cursor (hex) from a previous page's `next_cursor`. The
-    /// cursor is bound to the filters above, so they must be repeated
-    /// unchanged on every page.
+    /// Opaque keyset cursor (hex) from a previous page's `next_cursor`,
+    /// bound to the caller's space.
     #[serde(default)]
     pub cursor: Option<String>,
 }
@@ -281,16 +371,18 @@ impl ListEntitiesQuery {
     /// # Errors
     /// The cursor is not hex.
     pub fn to_request(&self) -> Result<EntityListRequest, String> {
-        let limit = super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
+        let limit =
+            CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT).resolve(self.limit)?;
         Ok(EntityListRequest {
             entity_type_id: self.type_id,
             name_prefix: self.prefix.clone(),
+            kind: self.kind.clone(),
             mention_count_min: self.mention_count_min,
             include_tombstoned: self.include_tombstoned,
             include_merged: self.include_merged,
             limit,
             cursor: match self.cursor.as_deref() {
-                Some(c) if !c.is_empty() => hex_decode(c)?,
+                Some(c) if !c.is_empty() => Hex::decode(c)?,
                 _ => Vec::new(),
             },
             act_as: None,
@@ -319,7 +411,7 @@ impl ListEntitiesResponseDto {
         let next_cursor = frames
             .last()
             .filter(|f| !f.next_cursor.is_empty())
-            .map(|f| hex_encode(&f.next_cursor));
+            .map(|f| Hex::encode(&f.next_cursor));
         let entities: Vec<EntityDetailDto> = frames
             .into_iter()
             .flat_map(|f| f.items)
@@ -338,8 +430,10 @@ impl ListEntitiesResponseDto {
 
 /// `POST /v1/entities/{id}/traverse` body. The anchor entity comes from the
 /// path id; the body carries the walk parameters. All optional with sane
-/// defaults (outgoing, depth 3, 100 nodes).
+/// defaults (outgoing, depth 3, 100 nodes). A field this route does not take
+/// is refused (`422`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraverseBody {
     /// `outgoing` (default), `incoming`, or `both`.
     #[serde(default)]
@@ -347,72 +441,120 @@ pub struct TraverseBody {
     /// Relation types to follow (empty = every type).
     #[serde(default)]
     pub relation_types: Vec<String>,
-    /// Max hop depth; omitted → 3, clamped to `1..=5`.
+    /// Open labels to follow (empty = every label); an edge passes when its
+    /// open label has the wording of one of them, case and punctuation aside.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Max hop depth; omitted → 3, in `1..=5`.
     #[serde(default)]
     pub max_depth: Option<u32>,
-    /// Max nodes to visit; omitted → 100, clamped to `1..=1000`.
+    /// Most entities to reach besides the start; omitted → 100, in `1..=1000`.
     #[serde(default)]
     pub max_nodes: Option<u32>,
+    /// Follow only relations valid at this instant.
+    #[serde(default)]
+    pub as_of_unix_nanos: Option<u64>,
+    /// Follow only relations whose validity overlaps `[valid_from, valid_to)`;
+    /// either bound may be omitted.
+    #[serde(default)]
+    pub valid_from_unix_nanos: Option<u64>,
+    /// End of the validity window (exclusive).
+    #[serde(default)]
+    pub valid_to_unix_nanos: Option<u64>,
     /// Include superseded relations (default `false`).
     #[serde(default)]
     pub include_superseded: bool,
+    /// Follow every relation whatever its polarity and modality (default
+    /// `false`). Without it the walk follows affirmed actual or habitual
+    /// relations, and affirmed intended or scheduled ones whose `valid_from`
+    /// has come by `as_of_unix_nanos` when given, else by the time of the read.
+    #[serde(default)]
+    pub include_qualified: bool,
 }
 
 /// The traversal-direction wire byte (`0` = outgoing, `1` = incoming, `2` = both).
 fn traverse_direction_wire(raw: &str) -> Result<u8, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "outgoing" | "out" => Ok(0),
-        "incoming" | "in" => Ok(1),
+    match raw {
+        "" | "outgoing" => Ok(0),
+        "incoming" => Ok(1),
         "both" => Ok(2),
         _ => Err("direction must be one of: outgoing, incoming, both".into()),
     }
 }
 
 impl TraverseBody {
-    /// Build the wire request from the path id and this body. `time_at = 0`
-    /// means "as of now".
+    /// Build the wire request from the path id and this body.
+    ///
+    /// # Errors
+    /// The id is not a UUID, a bound is out of range, or the validity
+    /// parameters conflict.
     pub fn to_request(&self, id: &str) -> Result<RelationTraverseRequest, String> {
-        let start_entity = parse_uuid(id)?;
+        let start_entity = UuidText::parse(id)?.bytes();
         let direction = traverse_direction_wire(&self.direction)?;
-        let max_depth = super::bounded(
-            "max_depth",
-            self.max_depth,
-            DEFAULT_TRAVERSE_DEPTH,
-            MAX_TRAVERSE_DEPTH,
-        )?;
-        let max_nodes = super::bounded(
-            "max_nodes",
-            self.max_nodes,
-            DEFAULT_TRAVERSE_NODES,
-            MAX_TRAVERSE_NODES,
-        )?;
+        let max_depth = CountBound::new("max_depth", DEFAULT_TRAVERSE_DEPTH, MAX_TRAVERSE_DEPTH)
+            .resolve(self.max_depth)?;
+        let max_nodes = CountBound::new("max_nodes", DEFAULT_TRAVERSE_NODES, MAX_TRAVERSE_NODES)
+            .resolve(self.max_nodes)?;
         Ok(RelationTraverseRequest {
             start_entity,
             relation_types: self.relation_types.clone(),
+            labels: self.labels.clone(),
             direction,
             max_depth,
             max_nodes,
-            time_at_unix_nanos: 0,
+            validity: super::validity_filter(
+                self.as_of_unix_nanos,
+                self.valid_from_unix_nanos,
+                self.valid_to_unix_nanos,
+            )?,
             include_superseded: self.include_superseded,
-            request_id: brain_db_sdk::new_id(),
+            include_qualified: self.include_qualified,
             act_as: None,
         })
     }
 }
 
-/// One hop in a traversal path (public JSON). Ids are UUID strings.
+/// How a traversal step walked its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDirectionDto {
+    /// From the relation's stored source to its stored target.
+    Forward,
+    /// From the relation's stored target back to its stored source.
+    Reverse,
+}
+
+impl From<StepDirectionWire> for StepDirectionDto {
+    fn from(direction: StepDirectionWire) -> Self {
+        match direction {
+            StepDirectionWire::Forward => Self::Forward,
+            StepDirectionWire::Reverse => Self::Reverse,
+        }
+    }
+}
+
+/// One hop in a traversal path (public JSON), in walk order: `from` is the
+/// entity the walk left and `to` the entity it reached, so each step's `to`
+/// is the next step's `from`. Ids are UUID strings.
 #[derive(Debug, Serialize)]
 pub struct TraversalStepDto {
-    /// The relation traversed (UUID).
-    pub relation_id: String,
-    /// The `from` endpoint (UUID).
+    #[serde(flatten)]
+    identity: RelationIdentityDto,
+    /// The entity the walk left (UUID).
     pub from: String,
-    /// The `to` endpoint (UUID).
+    /// The entity the walk reached (UUID).
     pub to: String,
-    /// The relation type (`namespace:name`).
-    pub relation_type: String,
+    /// `forward` when the walk followed the relation from its source to its
+    /// target, `reverse` when it walked it backwards (as `incoming` does).
+    pub direction: StepDirectionDto,
     /// Hop depth (`1`-based).
     pub depth: u32,
+    /// Whether the relation is positive or negative.
+    pub polarity: Polarity,
+    /// The relation's modality.
+    pub modality: Modality,
+    /// Whether the relation concerns one instance or a recurring pattern.
+    pub recurrence: Recurrence,
 }
 
 /// One full path (public JSON).
@@ -429,13 +571,38 @@ impl From<TraversalPathWire> for TraversalPathDto {
                 .steps
                 .into_iter()
                 .map(|s| TraversalStepDto {
-                    relation_id: uuid_string(&s.relation_id),
-                    from: uuid_string(&s.from),
-                    to: uuid_string(&s.to),
-                    relation_type: s.relation_type,
+                    identity: s.identity.into(),
+                    from: UuidText::render(&s.from),
+                    to: UuidText::render(&s.to),
+                    direction: s.direction.into(),
                     depth: s.depth,
+                    polarity: s.polarity,
+                    modality: s.modality,
+                    recurrence: s.recurrence,
                 })
                 .collect(),
+        }
+    }
+}
+
+/// One entity a traversal touched: the start or the end of a path.
+#[derive(Debug, Serialize)]
+pub struct TraversalNodeDto {
+    /// The entity id (UUID).
+    pub entity_id: String,
+    /// Readable name, or `null` when no readable mention names it.
+    pub name: Option<String>,
+    /// Open kind (`person`, `organization`, …), or `null` when no labelled
+    /// evidence created the entity.
+    pub kind: Option<String>,
+}
+
+impl From<TraversalNodeWire> for TraversalNodeDto {
+    fn from(n: TraversalNodeWire) -> Self {
+        Self {
+            entity_id: UuidText::render(&n.entity_id),
+            name: n.name,
+            kind: n.kind,
         }
     }
 }
@@ -443,28 +610,35 @@ impl From<TraversalPathWire> for TraversalPathDto {
 /// `POST /v1/entities/{id}/traverse` response.
 #[derive(Debug, Serialize)]
 pub struct TraverseResponseDto {
-    /// The paths found.
+    /// The paths found, one per entity reached.
     pub paths: Vec<TraversalPathDto>,
-    /// Total paths (may exceed `paths.len()` when truncated).
+    /// The start and every entity a path reaches, named and kinded.
+    pub nodes: Vec<TraversalNodeDto>,
+    /// Paths found: equal to `paths.len()`, exact when `truncated` is `false`
+    /// and a lower bound when it is `true`.
     pub total_paths: u32,
-    /// Whether a bound was hit before the graph was exhausted.
+    /// Whether a bound cut the walk: `max_nodes` was reached while another
+    /// entity was reachable, or an entity had more relations than one
+    /// expansion reads. `max_depth` never sets it.
     pub truncated: bool,
 }
 
 impl TraverseResponseDto {
-    /// Fold the streamed `RELATION_TRAVERSE` frames into one response. v1 emits a
-    /// single final frame; this aggregates defensively — paths flatten across
-    /// frames, `truncated` is true if any frame hit a bound, `total_paths` comes
-    /// from the final frame's running total.
+    /// Fold the `RELATION_TRAVERSE` frames into one response. Brain emits a
+    /// single final frame; paths and nodes flatten across frames, `truncated`
+    /// is true if any frame was cut, and `total_paths` sums the frames.
     pub fn from_frames(frames: Vec<RelationTraverseResponseFrame>) -> Self {
         let truncated = frames.iter().any(|f| f.truncated);
-        let total_paths = frames.last().map_or(0, |f| f.total_paths);
-        let paths = frames
-            .into_iter()
-            .flat_map(|f| f.paths.into_iter().map(TraversalPathDto::from))
-            .collect();
+        let total_paths = frames.iter().map(|f| f.total_paths).sum();
+        let mut paths = Vec::new();
+        let mut nodes = Vec::new();
+        for f in frames {
+            paths.extend(f.paths.into_iter().map(TraversalPathDto::from));
+            nodes.extend(f.nodes.into_iter().map(TraversalNodeDto::from));
+        }
         Self {
             paths,
+            nodes,
             total_paths,
             truncated,
         }
@@ -474,7 +648,10 @@ impl TraverseResponseDto {
 #[cfg(test)]
 mod entity_tests {
     use super::*;
-    use brain_db_sdk::wire::types::{EntityListItem, TraversalPathWire, TraversalStepWire};
+    use brain_db_sdk::wire::types::{
+        EntityListItem, RelationEvidence, RelationIdentity, RelationSource, TraversalPathWire,
+        TraversalStepWire,
+    };
 
     #[test]
     fn create_body_rejects_zero_type_and_blank_name() {
@@ -512,13 +689,14 @@ mod entity_tests {
         let view = EntityView {
             entity_id: survivor,
             entity_type_id: 1,
-            canonical_name: "Ada Lovelace".into(),
-            normalized_name: "ada lovelace".into(),
+            kind: Some("person".into()),
+            canonical_name: Some("Ada Lovelace".into()),
+            normalized_name: Some("ada lovelace".into()),
             aliases: vec![],
             attributes_blob: vec![],
             mention_count: 4,
-            created_at_unix_nanos: 1,
-            updated_at_unix_nanos: 2,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
             merged_into: [0u8; 16],
             embedding_version: 1,
             flags: 0,
@@ -526,13 +704,60 @@ mod entity_tests {
         let resp = EntityGetResponse {
             entity: view.clone(),
             resolved_from: vec![a, b],
+            duplicate_candidates: Vec::new(),
         };
         let dto = EntityDetailDto::from_get_response(resp);
-        assert_eq!(dto.entity_id, uuid_string(&survivor));
+        assert_eq!(dto.entity_id, UuidText::render(&survivor));
         // The redirect chain is surfaced, oldest-first, as UUID strings.
-        assert_eq!(dto.resolved_from, vec![uuid_string(&a), uuid_string(&b)]);
+        assert_eq!(
+            dto.resolved_from,
+            vec![UuidText::render(&a), UuidText::render(&b)]
+        );
         // A bare view (list/create paths) carries no chain.
         assert_eq!(EntityDetailDto::from(view).resolved_from, [] as [String; 0]);
+    }
+
+    #[test]
+    fn entity_get_response_surfaces_duplicate_candidates_in_order() {
+        let mut survivor = [0u8; 16];
+        survivor[15] = 3;
+        let mut d1 = [0u8; 16];
+        d1[15] = 9;
+        let mut d2 = [0u8; 16];
+        d2[0] = 0xab;
+        let view = EntityView {
+            entity_id: survivor,
+            entity_type_id: 1,
+            kind: Some("person".into()),
+            canonical_name: Some("Ada Lovelace".into()),
+            normalized_name: Some("ada lovelace".into()),
+            aliases: vec![],
+            attributes_blob: vec![],
+            mention_count: 4,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
+            merged_into: [0u8; 16],
+            embedding_version: 1,
+            flags: 0,
+        };
+        let dto = EntityDetailDto::from_get_response(EntityGetResponse {
+            entity: view.clone(),
+            resolved_from: Vec::new(),
+            duplicate_candidates: vec![d1, d2],
+        });
+        assert_eq!(
+            dto.duplicate_candidates,
+            vec![UuidText::render(&d1), UuidText::render(&d2)]
+        );
+        assert_eq!(dto.resolved_from, [] as [String; 0]);
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(
+            json["duplicate_candidates"],
+            serde_json::json!([UuidText::render(&d1), UuidText::render(&d2)])
+        );
+        // List and create responses carry no candidates, and say so with `[]`.
+        let bare = serde_json::to_value(EntityDetailDto::from(view)).unwrap();
+        assert_eq!(bare["duplicate_candidates"], serde_json::json!([]));
     }
 
     #[test]
@@ -574,6 +799,7 @@ mod entity_tests {
         };
         let dto = ResolveEntityResponseDto::from(resolved);
         assert_eq!(dto.outcome, "resolved");
+        assert_eq!(serde_json::to_value(dto.tier).unwrap(), "exact");
         assert_eq!(
             dto.entity_id.as_deref(),
             Some("00000000-0000-0000-0000-000000000009")
@@ -589,6 +815,8 @@ mod entity_tests {
         };
         let dto = ResolveEntityResponseDto::from(ambiguous);
         assert_eq!(dto.outcome, "ambiguous");
+        assert_eq!(serde_json::to_value(dto.tier).unwrap(), "none");
+        assert_eq!(ResolutionTierDto::from(9), ResolutionTierDto::Unknown);
         assert!(dto.entity_id.is_none());
         assert_eq!(dto.candidate_ids.len(), 2);
     }
@@ -619,6 +847,19 @@ mod entity_tests {
         // Omitted is the caller declining to choose, so the default stands.
         let none = ListEntitiesQuery::default().to_request().unwrap();
         assert_eq!(none.limit, DEFAULT_LIST_LIMIT);
+    }
+
+    #[test]
+    fn a_list_without_a_type_filter_lists_every_type() {
+        let every = ListEntitiesQuery::default().to_request().unwrap();
+        assert_eq!(every.entity_type_id, 0);
+        let one = ListEntitiesQuery {
+            type_id: 7,
+            ..Default::default()
+        }
+        .to_request()
+        .unwrap();
+        assert_eq!(one.entity_type_id, 7);
     }
 
     #[test]
@@ -658,13 +899,14 @@ mod entity_tests {
                 entity: EntityView {
                     entity_id: [tag; 16],
                     entity_type_id: 1,
-                    canonical_name: "Ada".into(),
-                    normalized_name: "ada".into(),
+                    kind: Some("person".into()),
+                    canonical_name: Some("Ada".into()),
+                    normalized_name: Some("ada".into()),
                     aliases: vec![],
                     attributes_blob: vec![],
                     mention_count: 1,
-                    created_at_unix_nanos: 1,
-                    updated_at_unix_nanos: 2,
+                    created_at_unix_nanos: Some(1),
+                    updated_at_unix_nanos: Some(2),
                     merged_into: [0u8; 16],
                     embedding_version: 1,
                     flags: 0,
@@ -687,6 +929,16 @@ mod entity_tests {
     }
 
     #[test]
+    fn a_traversal_follows_only_affirmed_relations_unless_every_qualification_is_asked_for() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let omitted: TraverseBody = serde_json::from_str("{}").unwrap();
+        assert!(!omitted.to_request(id).unwrap().include_qualified);
+        let asked: TraverseBody = serde_json::from_str(r#"{"include_qualified":true}"#).unwrap();
+        assert!(asked.to_request(id).unwrap().include_qualified);
+        assert!(serde_json::from_str::<TraverseBody>(r#"{"include_qualified":"yes"}"#).is_err());
+    }
+
+    #[test]
     fn traverse_body_parses_direction_and_refuses_out_of_range_budgets() {
         let id = "00000000-0000-0000-0000-000000000001";
         let req = TraverseBody {
@@ -695,6 +947,7 @@ mod entity_tests {
             max_depth: Some(MAX_TRAVERSE_DEPTH),
             max_nodes: Some(MAX_TRAVERSE_NODES),
             include_superseded: true,
+            ..Default::default()
         }
         .to_request(id)
         .unwrap();
@@ -740,24 +993,47 @@ mod entity_tests {
     #[test]
     fn traverse_response_folds_frames_and_uuidifies() {
         let step = TraversalStepWire {
-            relation_id: [0x01u8; 16],
+            identity: RelationIdentity {
+                relation_id: [0x01u8; 16],
+                relation_type: "tenant:works_at".into(),
+                open_label: None,
+                symmetric: false,
+                evidence: RelationEvidence {
+                    count: 1,
+                    sources: vec![RelationSource {
+                        memory_id: 4,
+                        assertion_id: None,
+                    }],
+                    assertion_times: Vec::new(),
+                },
+            },
             from: [0x02u8; 16],
             to: [0x03u8; 16],
-            relation_type: "brain:works_at".into(),
+            direction: StepDirectionWire::Reverse,
             depth: 1,
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Recurring,
+        };
+        let node = |seed: u8, name: Option<&str>| TraversalNodeWire {
+            entity_id: [seed; 16],
+            name: name.map(Into::into),
+            kind: name.map(|_| "person".into()),
         };
         let frames = vec![
             RelationTraverseResponseFrame {
                 paths: vec![TraversalPathWire {
                     steps: vec![step.clone()],
                 }],
-                total_paths: 2,
+                nodes: vec![node(0x02, Some("Ward Lead")), node(0x03, None)],
+                total_paths: 1,
                 truncated: false,
                 is_final: false,
             },
             RelationTraverseResponseFrame {
                 paths: vec![TraversalPathWire { steps: vec![step] }],
-                total_paths: 2,
+                nodes: Vec::new(),
+                total_paths: 1,
                 truncated: true,
                 is_final: true,
             },
@@ -767,6 +1043,103 @@ mod entity_tests {
         assert_eq!(dto.total_paths, 2);
         assert!(dto.truncated);
         assert!(dto.paths[0].steps[0].from.contains('-'));
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["paths"][0]["steps"][0]["direction"], "reverse");
+        assert_eq!(json["paths"][0]["steps"][0]["symmetric"], false);
+        assert_eq!(
+            json["paths"][0]["steps"][0]["evidence"]["sources"][0]["memory_id"],
+            "4"
+        );
+        assert_eq!(json["nodes"][0]["name"], "Ward Lead");
+        assert_eq!(json["nodes"][0]["kind"], "person");
+        assert!(json["nodes"][1]["kind"].is_null());
+    }
+
+    #[test]
+    fn traverse_body_carries_labels_and_one_validity_filter() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let req = TraverseBody {
+            labels: vec!["moved to".into()],
+            as_of_unix_nanos: Some(150),
+            ..Default::default()
+        }
+        .to_request(id)
+        .unwrap();
+        assert_eq!(req.labels, ["moved to"]);
+        assert_eq!(
+            req.validity,
+            brain_db_sdk::wire::types::ValidityFilterWire::AsOf { at_unix_nanos: 150 }
+        );
+        let window = TraverseBody {
+            valid_to_unix_nanos: Some(9),
+            ..Default::default()
+        }
+        .to_request(id)
+        .unwrap();
+        assert_eq!(
+            window.validity,
+            brain_db_sdk::wire::types::ValidityFilterWire::Window {
+                from_unix_nanos: None,
+                to_unix_nanos: Some(9)
+            }
+        );
+        for bad in [
+            TraverseBody {
+                as_of_unix_nanos: Some(1),
+                valid_from_unix_nanos: Some(0),
+                ..Default::default()
+            },
+            TraverseBody {
+                valid_from_unix_nanos: Some(9),
+                valid_to_unix_nanos: Some(9),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.to_request(id).is_err());
+        }
+    }
+
+    #[test]
+    fn traverse_and_list_refuse_a_parameter_they_do_not_take() {
+        let body = serde_json::json!({"max_depth": 2, "as_of": 5});
+        assert!(serde_json::from_value::<TraverseBody>(body).is_err());
+        let parse = |q: &str| {
+            let uri: axum::http::Uri = format!("/v1/entities?{q}").parse().unwrap();
+            axum::extract::Query::<ListEntitiesQuery>::try_from_uri(&uri).map(|q| q.0)
+        };
+        assert!(parse("limit=5&knd=person").is_err());
+        assert_eq!(
+            parse("limit=5&kind=person")
+                .unwrap()
+                .to_request()
+                .unwrap()
+                .kind,
+            "person"
+        );
+    }
+
+    #[test]
+    fn an_open_type_entity_has_a_null_type_id() {
+        let view = |entity_type_id| EntityView {
+            entity_id: [0x01; 16],
+            entity_type_id,
+            kind: Some("place".into()),
+            canonical_name: Some("Depot 7".into()),
+            normalized_name: Some("depot 7".into()),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            mention_count: 1,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(1),
+            merged_into: [0; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let open = serde_json::to_value(EntityDetailDto::from(view(0))).unwrap();
+        assert!(open["entity_type_id"].is_null());
+        assert_eq!(open["kind"], "place");
+        let declared = serde_json::to_value(EntityDetailDto::from(view(7))).unwrap();
+        assert_eq!(declared["entity_type_id"], 7);
     }
 }
 
@@ -807,14 +1180,14 @@ impl UpdateEntityBody {
             return Err("canonical_name must not be blank".into());
         }
         Ok(EntityUpdateRequest {
-            entity_id: parse_uuid(id)?,
+            entity_id: UuidText::parse(id)?.bytes(),
             canonical_name,
             aliases: self.aliases.clone(),
             attributes_blob: match self.attributes.as_deref() {
-                Some(hex) => hex_decode(hex)?,
+                Some(hex) => Hex::decode(hex)?,
                 None => Vec::new(),
             },
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -822,21 +1195,12 @@ impl UpdateEntityBody {
 
 /// `POST /v1/entities/{id}/rename` body.
 ///
-/// Separate from the update above because a rename is the one revision with a
-/// question of its own: what happens to the name being replaced.
+/// The replaced canonical spelling becomes an alias.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenameEntityBody {
-    /// The new canonical display name.
+    /// The spelling to install as the canonical name.
     pub new_canonical_name: String,
-    /// Keep the old canonical name as an alias instead of dropping it.
-    /// Defaults to keeping it: a name an entity was known by is how a later
-    /// mention still resolves, and losing it silently breaks resolution.
-    #[serde(default = "default_move_to_alias")]
-    pub move_to_alias: bool,
-}
-
-const fn default_move_to_alias() -> bool {
-    true
 }
 
 impl RenameEntityBody {
@@ -850,10 +1214,9 @@ impl RenameEntityBody {
             return Err("new_canonical_name must not be blank".into());
         }
         Ok(EntityRenameRequest {
-            entity_id: parse_uuid(id)?,
+            entity_id: UuidText::parse(id)?.bytes(),
             new_canonical_name,
-            move_to_alias: self.move_to_alias,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -884,8 +1247,8 @@ impl MergeEntityBody {
     /// Either id is not a UUID, they are the same entity, or the confidence
     /// is outside `0.0..=1.0`.
     pub fn to_request(&self, survivor: &str) -> Result<EntityMergeRequest, String> {
-        let survivor_id = parse_uuid(survivor)?;
-        let merged_id = parse_uuid(&self.merged)?;
+        let survivor_id = UuidText::parse(survivor)?.bytes();
+        let merged_id = UuidText::parse(&self.merged)?.bytes();
         if survivor_id == merged_id {
             return Err("an entity cannot be merged into itself".into());
         }
@@ -897,7 +1260,7 @@ impl MergeEntityBody {
             merged: merged_id,
             confidence: self.confidence,
             reason: self.reason.clone(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -909,8 +1272,8 @@ impl MergeEntityBody {
 /// The id is not a UUID.
 pub fn unmerge_request(id: &str) -> Result<EntityUnmergeRequest, String> {
     Ok(EntityUnmergeRequest {
-        merged_entity: parse_uuid(id)?,
-        request_id: brain_db_sdk::new_id(),
+        merged_entity: UuidText::parse(id)?.bytes(),
+
         act_as: None,
     })
 }
@@ -933,9 +1296,9 @@ pub fn tombstone_request(
     query: &TombstoneEntityQuery,
 ) -> Result<EntityTombstoneRequest, String> {
     Ok(EntityTombstoneRequest {
-        entity_id: parse_uuid(id)?,
+        entity_id: UuidText::parse(id)?.bytes(),
         reason: query.reason.clone().unwrap_or_default(),
-        request_id: brain_db_sdk::new_id(),
+
         act_as: None,
     })
 }
@@ -952,7 +1315,7 @@ pub struct MergeEntityResponseDto {
 impl From<EntityMergeResponse> for MergeEntityResponseDto {
     fn from(r: EntityMergeResponse) -> Self {
         Self {
-            audit_id: uuid_string(&r.audit_id),
+            audit_id: UuidText::render(&r.audit_id),
             grace_period_seconds: r.grace_period_seconds,
         }
     }
@@ -968,7 +1331,7 @@ pub struct UnmergeEntityResponseDto {
 impl From<EntityUnmergeResponse> for UnmergeEntityResponseDto {
     fn from(r: EntityUnmergeResponse) -> Self {
         Self {
-            restored_entity_id: uuid_string(&r.restored_entity_id),
+            restored_entity_id: UuidText::render(&r.restored_entity_id),
         }
     }
 }
@@ -1029,13 +1392,14 @@ mod entity_authoring_tests {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
-            canonical_name: "Ada".into(),
-            normalized_name: "ada".into(),
+            kind: Some("person".into()),
+            canonical_name: Some("Ada".into()),
+            normalized_name: Some("ada".into()),
             aliases: vec![],
             attributes_blob: vec![0xde, 0xad],
             mention_count: 0,
-            created_at_unix_nanos: 0,
-            updated_at_unix_nanos: 0,
+            created_at_unix_nanos: Some(0),
+            updated_at_unix_nanos: Some(0),
             merged_into: [0u8; 16],
             embedding_version: 0,
             flags: 0,
@@ -1046,35 +1410,87 @@ mod entity_authoring_tests {
     }
 
     #[test]
+    fn an_entity_carries_its_open_kind_and_null_without_labelled_evidence() {
+        let view = |kind: Option<String>| brain_db_sdk::wire::types::EntityView {
+            entity_id: [1u8; 16],
+            entity_type_id: 0,
+            kind,
+            canonical_name: Some("Vega".into()),
+            normalized_name: Some("vega".into()),
+            aliases: vec![],
+            attributes_blob: vec![],
+            mention_count: 1,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(1),
+            merged_into: [0u8; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let labelled =
+            serde_json::to_value(EntityDetailDto::from(view(Some("organization".into())))).unwrap();
+        assert_eq!(labelled["kind"], "organization");
+        let unlabelled = serde_json::to_value(EntityDetailDto::from(view(None))).unwrap();
+        assert!(unlabelled.as_object().unwrap().contains_key("kind"));
+        assert!(unlabelled["kind"].is_null());
+    }
+
+    /// An erased name is a present field with no value. Omitting the key
+    /// would say the response does not carry the concept, and the CBOR tier
+    /// keeps the key too — spelling absence two ways would make every client
+    /// handle it twice.
+    #[test]
+    fn an_erased_name_is_an_explicit_null_and_not_a_missing_key() {
+        let view = brain_db_sdk::wire::types::EntityView {
+            entity_id: [1u8; 16],
+            entity_type_id: 1,
+            kind: Some("person".into()),
+            canonical_name: None,
+            normalized_name: None,
+            aliases: vec!["Lovelace".into()],
+            attributes_blob: vec![],
+            mention_count: 3,
+            created_at_unix_nanos: None,
+            updated_at_unix_nanos: None,
+            merged_into: [0u8; 16],
+            embedding_version: 0,
+            flags: 0,
+        };
+        let v = serde_json::to_value(EntityDetailDto::from(view)).unwrap();
+        for key in [
+            "canonical_name",
+            "created_at_unix_nanos",
+            "updated_at_unix_nanos",
+        ] {
+            assert_eq!(v[key], serde_json::Value::Null, "{key} must be null");
+            assert!(
+                v.as_object().unwrap().contains_key(key),
+                "{key} must still be a key in the map"
+            );
+        }
+        // The entity is still real: the id, the type and the aliases survive
+        // the erasure of every subject that spelled its name.
+        assert_eq!(v["aliases"][0], "Lovelace");
+        assert_eq!(v["mention_count"], 3);
+    }
+
+    #[test]
     fn an_empty_blob_is_absent_rather_than_an_empty_string() {
         let view = brain_db_sdk::wire::types::EntityView {
             entity_id: [1u8; 16],
             entity_type_id: 1,
-            canonical_name: "Ada".into(),
-            normalized_name: "ada".into(),
+            kind: Some("person".into()),
+            canonical_name: Some("Ada".into()),
+            normalized_name: Some("ada".into()),
             aliases: vec![],
             attributes_blob: vec![],
             mention_count: 0,
-            created_at_unix_nanos: 0,
-            updated_at_unix_nanos: 0,
+            created_at_unix_nanos: Some(0),
+            updated_at_unix_nanos: Some(0),
             merged_into: [0u8; 16],
             embedding_version: 0,
             flags: 0,
         };
         assert!(EntityDetailDto::from(view).attributes.is_none());
-    }
-
-    #[test]
-    fn rename_keeps_the_old_name_as_an_alias_by_default() {
-        let req = RenameEntityBody {
-            new_canonical_name: "Ada King".into(),
-            move_to_alias: default_move_to_alias(),
-        }
-        .to_request(ID)
-        .unwrap();
-        // A name an entity was known by is how a later mention still
-        // resolves; losing it should be asked for.
-        assert!(req.move_to_alias);
     }
 
     #[test]
@@ -1129,7 +1545,6 @@ mod entity_authoring_tests {
         assert!(
             RenameEntityBody {
                 new_canonical_name: String::new(),
-                move_to_alias: true,
             }
             .to_request(ID)
             .is_err()
@@ -1157,10 +1572,47 @@ mod entity_authoring_tests {
 // Entity types
 // ---------------------------------------------------------------------------
 
+/// Default page size for `GET /v1/entity-types` when the client omits `limit`.
+const DEFAULT_TYPE_LIST_LIMIT: u32 = 50;
+
+/// `GET /v1/entity-types` query parameters: one cursor page of the types the
+/// caller's scope resolves, ascending by qualified name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListEntityTypesQuery {
+    /// Page size in `1..=1000`; omitted → 50.
+    limit: Option<String>,
+    /// The hex `meta.next_cursor` of the previous page; omitted → first page.
+    cursor: Option<String>,
+}
+
+impl ListEntityTypesQuery {
+    /// The native request, unscoped.
+    ///
+    /// # Errors
+    /// `400 request.invalid` naming `limit` outside `1..=1000` or not an
+    /// unsigned integer, and naming `cursor` when it is not the hex token a
+    /// previous page returned.
+    pub fn into_request(self) -> Result<EntityTypeListRequest, ApiError> {
+        let (limit, cursor) = super::page_query(
+            self.limit.as_deref(),
+            self.cursor.as_deref(),
+            DEFAULT_TYPE_LIST_LIMIT,
+            ENTITY_TYPE_LIST_MAX_LIMIT,
+        )?;
+        Ok(EntityTypeListRequest {
+            limit,
+            cursor,
+            act_as: None,
+        })
+    }
+}
+
 /// One entity type in `GET /v1/entity-types`.
 #[derive(Debug, Serialize)]
 pub struct EntityTypeDto {
-    /// What `entity_type_id` means on every other entity route.
+    /// The type's registry id: `entity_type_id` in the `POST /v1/entities`
+    /// body, `type_id` in the `GET /v1/entities` query.
     pub entity_type_id: u32,
     /// `"<namespace>:<Name>"` — `brain:Person` for a built-in, the caller's
     /// own namespace for a type they declared or the extractor coined.
@@ -1174,7 +1626,16 @@ pub struct EntityTypeDto {
     pub created_at_unix_nanos: u64,
 }
 
-/// `GET /v1/entity-types` response.
+/// A page's continuation, as every cursor list reports it.
+#[derive(Debug, Serialize)]
+pub struct ListEntityTypesMetaDto {
+    /// Hex continuation token; absent on the last page. A page may hold
+    /// fewer than `limit` types, even none, and still carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `GET /v1/entity-types` response: one cursor page.
 ///
 /// The types a caller may use, with the ids the rest of the API takes. Every
 /// other entity route identifies a type by number, and nothing else reports
@@ -1182,19 +1643,21 @@ pub struct EntityTypeDto {
 /// in no document at all.
 #[derive(Debug, Serialize)]
 pub struct ListEntityTypesResponseDto {
-    /// Every type the caller's scope resolves, narrowest scope first: a
-    /// space's own overlay, then the tenant's base, then the built-ins.
-    pub items: Vec<EntityTypeDto>,
-    /// How many were returned. The registry is bounded by a domain rather
-    /// than by corpus size, so this is a single frame with no cursor.
-    pub total: u32,
+    /// Types ascending by `type_qname`. Where a space's own overlay, the
+    /// tenant's base and the built-ins share a name, the narrowest scope's
+    /// type is the one listed.
+    pub data: Vec<EntityTypeDto>,
+    /// The page's continuation.
+    pub meta: ListEntityTypesMetaDto,
 }
 
 impl From<EntityTypeListResponseFrame> for ListEntityTypesResponseDto {
     fn from(f: EntityTypeListResponseFrame) -> Self {
         Self {
-            total: f.total,
-            items: f
+            meta: ListEntityTypesMetaDto {
+                next_cursor: super::next_cursor(&f.next_cursor),
+            },
+            data: f
                 .items
                 .into_iter()
                 .map(|i| EntityTypeDto {
@@ -1205,5 +1668,95 @@ impl From<EntityTypeListResponseFrame> for ListEntityTypesResponseDto {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod entity_type_list_tests {
+    use super::*;
+    use brain_db_sdk::wire::types::EntityTypeListItem;
+
+    fn list(raw: &str) -> Result<EntityTypeListRequest, String> {
+        let pairs: serde_json::Map<String, serde_json::Value> = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (name.to_owned(), serde_json::Value::from(value))
+            })
+            .collect();
+        let query: ListEntityTypesQuery =
+            serde_json::from_value(pairs.into()).map_err(|error| error.to_string())?;
+        query
+            .into_request()
+            .map_err(|error| error.message().to_owned())
+    }
+
+    #[test]
+    fn entity_types_default_to_fifty_from_the_first_page() {
+        let request = list("").expect("defaults");
+        assert_eq!(request.limit, 50);
+        assert_eq!(request.cursor, Vec::<u8>::new());
+        assert!(request.act_as.is_none());
+    }
+
+    #[test]
+    fn entity_types_limit_and_cursor_are_validated() {
+        assert_eq!(list("limit=1").expect("lower bound").limit, 1);
+        assert_eq!(
+            list("limit=1000").expect("upper bound").limit,
+            ENTITY_TYPE_LIST_MAX_LIMIT
+        );
+        for raw in ["limit=0", "limit=1001"] {
+            assert_eq!(list(raw).expect_err(raw), "limit: must be in 1..=1000");
+        }
+        assert_eq!(
+            list("limit=many").expect_err("text"),
+            "limit: must be an unsigned integer"
+        );
+        assert_eq!(
+            list("cursor=61636d653a446576696365").expect("hex").cursor,
+            b"acme:Device".to_vec()
+        );
+        for raw in ["cursor=", "cursor=zz", "cursor=abc"] {
+            assert_eq!(
+                list(raw).expect_err(raw),
+                "cursor: must be a hex continuation token"
+            );
+        }
+        let unknown = list("total=1").expect_err("unknown parameter");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+    }
+
+    #[test]
+    fn entity_types_page_omits_the_cursor_on_the_last_page() {
+        let page = |next_cursor| {
+            serde_json::to_value(ListEntityTypesResponseDto::from(
+                EntityTypeListResponseFrame {
+                    items: vec![EntityTypeListItem {
+                        entity_type_id: 7,
+                        type_qname: "acme:Device".into(),
+                        declared: true,
+                        created_at_unix_nanos: 9,
+                    }],
+                    next_cursor,
+                },
+            ))
+            .unwrap()
+        };
+        let row = serde_json::json!({
+            "entity_type_id": 7,
+            "type_qname": "acme:Device",
+            "declared": true,
+            "created_at_unix_nanos": 9
+        });
+        assert_eq!(
+            page(Vec::new()),
+            serde_json::json!({"data": [row], "meta": {}})
+        );
+        assert_eq!(
+            page(b"acme:Device".to_vec()),
+            serde_json::json!({"data": [row], "meta": {"next_cursor": "61636d653a446576696365"}})
+        );
     }
 }

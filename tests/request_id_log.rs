@@ -51,7 +51,7 @@ fn get_req(path: &str) -> Request<Body> {
 }
 
 #[test]
-fn an_internal_error_uses_one_request_id_in_header_body_and_log() {
+fn an_internal_error_uses_one_request_id_in_header_and_log() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let writer = Capture(captured.clone());
     let subscriber = tracing_subscriber::fmt()
@@ -88,7 +88,9 @@ fn an_internal_error_uses_one_request_id_in_header_body_and_log() {
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("body is json");
-        assert_eq!(body["error"]["request_id"], id);
+        assert_eq!(body["status"], 500);
+        assert!(body.get("request_id").is_none(), "{body}");
+        assert!(body.get("receipt").is_none(), "{body}");
 
         let log =
             String::from_utf8(captured.lock().expect("capture lock").clone()).expect("log is utf8");

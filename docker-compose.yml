@@ -63,8 +63,8 @@ services:
       # host:container.
       - "7878:8080"
     environment:
-      # The ONLY thing Brain needs to boot. Extraction and write-time HyPE are
-      # mandatory and always-on, so an absent or invalid key is a fatal startup
+      # The ONLY thing Brain needs to boot. Extraction is mandatory and
+      # always-on, so an absent or invalid key is a fatal startup
       # error — Brain verifies the credential against the provider at boot
       # rather than failing silently on the first write.
       BRAIN__LLM__API_KEY: "${BRAIN__LLM__API_KEY:?set BRAIN__LLM__API_KEY in .env}"

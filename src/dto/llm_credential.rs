@@ -15,9 +15,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::provider::KeyCheck;
-
 use brain_db_sdk::wire::types::{LlmCredentialPutResponse, LlmCredentialView, VerifyOutcome};
+
+use crate::config::ProviderDefaultModels;
+use crate::provider::{BaseUrl, BaseUrlError, BaseUrlPolicy, Upstream};
 
 /// The providers a tenant may register a key for.
 ///
@@ -35,112 +36,77 @@ pub fn supported_providers() -> Vec<&'static str> {
 pub struct PutLlmCredentialRequest {
     /// `"openai"` or `"anthropic"`.
     pub provider: String,
-    /// Model this key should serve (e.g. `gpt-4o-mini`, `claude-haiku-4-5`).
-    pub model: String,
-    /// The provider key. Sealed immediately and never stored or returned.
-    pub api_key: String,
+    /// Model override. Omission or null selects the configured provider model.
+    pub model: Option<String>,
+    /// Provider API prefix. Omission or null names the official endpoint.
+    pub base_url: Option<String>,
+    /// A new provider key. Omission or null changes only the model of the
+    /// installed credential, whose provider and API prefix must match.
+    pub api_key: Option<String>,
 }
 
-/// `POST /v1/llm-credential/test` request — a key to check, nothing stored.
-///
-/// Deliberately NOT `PutLlmCredentialRequest`. Registering a key records which
-/// model it serves, because the extraction and HyPE stages need one. Checking a
-/// key does not: the probe asks the provider to list its models with that key
-/// and reports whether the provider accepted it, so a model is not part of the
-/// question being asked. Requiring one here refuses a caller who has a key to
-/// check and has not yet chosen a model — which is the ordinary case while
-/// someone is still deciding whether the key works at all.
-#[derive(Deserialize)]
-pub struct TestLlmCredentialRequest {
-    /// `"openai"` or `"anthropic"`.
-    pub provider: String,
-    /// The provider key to probe. Never stored, logged or returned.
-    pub api_key: String,
-}
-
-/// Redacting `Debug` for the same reason as [`PutLlmCredentialRequest`]: a
-/// derived one is a single `tracing` call away from a live key in a log.
-impl fmt::Debug for TestLlmCredentialRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TestLlmCredentialRequest")
-            .field("provider", &self.provider)
-            .field("api_key", &"[redacted]")
-            .finish()
-    }
-}
-
-impl TestLlmCredentialRequest {
-    /// Validate the request, returning the normalised provider.
-    ///
-    /// # Errors
-    /// A human-readable reason. **Never quotes the key**, including on failure.
-    pub fn validate(&self) -> Result<&'static str, String> {
-        let provider = self.provider.trim().to_ascii_lowercase();
-        let Some(known) = crate::provider::Upstream::from_name(&provider) else {
-            return Err(format!(
-                "unsupported provider `{}`: expected one of {}",
-                self.provider,
-                supported_providers().join(", ")
-            ));
-        };
-        if self.api_key.trim().is_empty() {
-            return Err("`api_key` must not be empty".into());
-        }
-        // A key with surrounding whitespace is almost always a copy-paste
-        // artifact, and it would fail upstream with an opaque 401 that reads
-        // like a wrong key rather than a stray space.
-        if self.api_key != self.api_key.trim() {
-            return Err("`api_key` has leading or trailing whitespace".into());
-        }
-        Ok(known.provider())
-    }
-}
-
-/// Redacting `Debug`, written by hand rather than derived.
-///
-/// A derived `Debug` on a request body is one `tracing` call away from putting
-/// a live provider key in a log file, and request-logging middleware is exactly
-/// the kind of thing that gets added later by someone who has not read this
-/// file.
 impl fmt::Debug for PutLlmCredentialRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PutLlmCredentialRequest")
             .field("provider", &self.provider)
             .field("model", &self.model)
+            .field("base_url", &self.base_url.as_ref().map(|_| "[redacted]"))
             .field("api_key", &"[redacted]")
             .finish()
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnsupportedProvider;
+
+impl fmt::Display for UnsupportedProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "expected one of {}", supported_providers().join(", "))
+    }
+}
+
+impl std::error::Error for UnsupportedProvider {}
+
 impl PutLlmCredentialRequest {
-    /// Validate the request, returning the normalised provider.
+    /// Resolve the caller's provider name to a supported upstream.
     ///
     /// # Errors
-    /// A human-readable reason. **Never quotes the key**, including on
-    /// failure — an error string is the most likely thing to be logged.
-    pub fn validate(&self) -> Result<&'static str, String> {
+    /// Returns an error for names outside the supported provider set.
+    pub fn validate(&self) -> Result<crate::provider::Upstream, UnsupportedProvider> {
         let provider = self.provider.trim().to_ascii_lowercase();
-        let Some(known) = crate::provider::Upstream::from_name(&provider) else {
-            return Err(format!(
-                "unsupported provider `{}`: expected one of {}",
-                self.provider,
-                supported_providers().join(", ")
-            ));
-        };
-        let known = known.provider();
-        if self.model.trim().is_empty() {
-            return Err("`model` must not be empty".into());
+        crate::provider::Upstream::from_name(&provider).ok_or(UnsupportedProvider)
+    }
+
+    /// Resolve the effective endpoint: the supplied prefix or the official one.
+    pub fn registration_base_url(
+        &self,
+        upstream: Upstream,
+        policy: BaseUrlPolicy,
+    ) -> Result<BaseUrl, BaseUrlError> {
+        policy.parse(self.base_url.as_deref().unwrap_or_else(|| upstream.base()))
+    }
+
+    /// The supplied key when it is non-blank: the key a pre-registration
+    /// provider probe can exercise. A blank key still reaches Brain, which
+    /// refuses it as invalid input.
+    pub fn supplied_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|key| !key.trim().is_empty())
+    }
+}
+
+/// Resolved model names used when registration supplies no override.
+#[derive(Debug, Serialize)]
+pub struct LlmProviderDefaultsDto {
+    pub openai: String,
+    pub anthropic: String,
+}
+
+impl From<&ProviderDefaultModels> for LlmProviderDefaultsDto {
+    fn from(models: &ProviderDefaultModels) -> Self {
+        Self {
+            openai: Upstream::OpenAi.default_model(models).to_owned(),
+            anthropic: Upstream::Anthropic.default_model(models).to_owned(),
         }
-        if self.api_key.trim().is_empty() {
-            return Err("`api_key` must not be empty".into());
-        }
-        // A key with surrounding whitespace is almost always a copy-paste
-        // artifact; it would be sealed verbatim and then fail upstream with an
-        // opaque 401 that looks like a wrong key rather than a stray space.
-        if self.api_key != self.api_key.trim() {
-            return Err("`api_key` has leading or trailing whitespace".into());
-        }
-        Ok(known)
     }
 }
 
@@ -149,37 +115,68 @@ impl PutLlmCredentialRequest {
 pub struct LlmCredentialDto {
     pub provider: String,
     pub model: String,
+    /// Effective provider API prefix.
+    pub base_url: String,
+    /// Policy refusal for a legacy endpoint that needs replacement.
+    pub base_url_allowed: bool,
     /// Display-safe tail (e.g. `…4f2a`) so an operator can tell which key is
     /// installed. Not reversible into the key.
     pub fingerprint: String,
-    pub created_at_unix_secs: u64,
+    pub created_at_unix_nanos: u64,
 }
 
-/// Brain reports nanoseconds; this surface has always reported seconds.
-fn secs_from_nanos(nanos: u64) -> u64 {
-    nanos / 1_000_000_000
+/// Stored credential returned after registration.
+#[derive(Debug, Serialize)]
+pub struct PutLlmCredentialDto {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub fingerprint: String,
+    pub created_at_unix_nanos: u64,
 }
 
-impl From<LlmCredentialPutResponse> for LlmCredentialDto {
+impl From<LlmCredentialPutResponse> for PutLlmCredentialDto {
     fn from(r: LlmCredentialPutResponse) -> Self {
         Self {
             provider: r.provider,
             model: r.model,
+            base_url: r.base_url,
             fingerprint: r.fingerprint,
-            created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
+            created_at_unix_nanos: r.created_at_unix_nanos,
         }
     }
 }
 
-impl From<LlmCredentialView> for LlmCredentialDto {
-    fn from(r: LlmCredentialView) -> Self {
+impl LlmCredentialDto {
+    /// Project a stored credential, omitting sensitive URL components from legacy rows.
+    pub fn from_view(r: LlmCredentialView, policy: BaseUrlPolicy) -> Self {
+        let (base_url, base_url_allowed) = match policy.parse(&r.base_url) {
+            Ok(url) => (url.into_string(), true),
+            Err(_) => (display_legacy_url(&r.base_url), false),
+        };
         Self {
             provider: r.provider,
             model: r.model,
+            base_url,
+            base_url_allowed,
             fingerprint: r.fingerprint,
-            created_at_unix_secs: secs_from_nanos(r.created_at_unix_nanos),
+            created_at_unix_nanos: r.created_at_unix_nanos,
         }
     }
+}
+
+fn display_legacy_url(input: &str) -> String {
+    let Ok(mut url) = url::Url::parse(input) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str().trim_end_matches('/').to_owned()
 }
 
 /// `GET /llm/ns/{namespace}/resolve` response — what Brain needs to route.
@@ -208,25 +205,33 @@ mod tests {
     fn req(provider: &str, model: &str, key: &str) -> PutLlmCredentialRequest {
         PutLlmCredentialRequest {
             provider: provider.into(),
-            model: model.into(),
-            api_key: key.into(),
+            model: Some(model.into()),
+            api_key: Some(key.into()),
+            base_url: None,
         }
     }
 
     #[test]
     fn accepts_both_supported_providers_case_insensitively() {
         assert_eq!(
-            req("openai", "gpt-4o-mini", "sk-x").validate().unwrap(),
+            req("openai", "gpt-4o-mini", "sk-x")
+                .validate()
+                .unwrap()
+                .provider(),
             "openai"
         );
         assert_eq!(
             req("ANTHROPIC", "claude-haiku-4-5", "sk-x")
                 .validate()
-                .unwrap(),
+                .unwrap()
+                .provider(),
             "anthropic"
         );
         assert_eq!(
-            req(" OpenAI ", "gpt-4o", "sk-x").validate().unwrap(),
+            req(" OpenAI ", "gpt-4o", "sk-x")
+                .validate()
+                .unwrap()
+                .provider(),
             "openai"
         );
     }
@@ -234,37 +239,32 @@ mod tests {
     #[test]
     fn rejects_an_unknown_provider() {
         let err = req("cohere", "m", "sk-x").validate().unwrap_err();
-        assert!(err.contains("cohere"), "{err}");
-        assert!(err.contains("openai"), "names the accepted set: {err}");
+        assert_eq!(err, UnsupportedProvider);
+        assert!(!err.to_string().contains("cohere"), "{err}");
+        assert!(
+            err.to_string().contains("openai"),
+            "names the accepted set: {err}"
+        );
     }
 
     #[test]
-    fn rejects_empty_model_and_key() {
-        assert!(req("openai", "", "sk-x").validate().is_err());
-        assert!(req("openai", "m", "").validate().is_err());
-        assert!(req("openai", "m", "   ").validate().is_err());
-    }
-
-    #[test]
-    fn rejects_a_key_with_stray_whitespace() {
-        // Sealed verbatim, this would fail upstream as an opaque 401 that looks
-        // like a wrong key rather than a copy-paste artifact.
-        let err = req("openai", "m", " sk-x\n").validate().unwrap_err();
-        assert!(err.contains("whitespace"), "{err}");
+    fn provider_translation_leaves_model_and_key_for_engine_validation() {
+        for (model, key) in [("", "sk-x"), ("m", ""), ("m", "   "), ("m", " sk-x\n")] {
+            let request = req("openai", model, key);
+            assert_eq!(request.validate().unwrap().provider(), "openai");
+            assert_eq!(request.model.as_deref(), Some(model));
+            assert_eq!(request.api_key.as_deref(), Some(key));
+        }
     }
 
     #[test]
     fn no_validation_error_ever_quotes_the_key() {
-        // Error strings are the most likely thing to reach a log.
         let secret = "sk-live-must-never-appear";
-        for r in [
-            req("cohere", "m", secret),
-            req("openai", "", secret),
-            req("openai", "m", &format!(" {secret} ")),
-        ] {
-            let err = r.validate().unwrap_err();
-            assert!(!err.contains(secret), "key leaked into error: {err}");
-        }
+        let err = req("cohere", "m", secret).validate().unwrap_err();
+        assert!(
+            !err.to_string().contains(secret),
+            "key leaked into error: {err}"
+        );
     }
 
     #[test]
@@ -284,118 +284,101 @@ mod tests {
         let dto = LlmCredentialDto {
             provider: "openai".into(),
             model: "gpt-4o-mini".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            base_url_allowed: true,
             fingerprint: "…4f2a".into(),
-            created_at_unix_secs: 7,
+            created_at_unix_nanos: 7_000_000_000,
         };
         let json = serde_json::to_string(&dto).unwrap();
         assert!(json.contains("…4f2a"));
+        assert!(
+            json.contains(r#""created_at_unix_nanos":7000000000"#),
+            "{json}"
+        );
         assert!(!json.contains("api_key"), "{json}");
     }
 }
 
-/// `POST /v1/llm-credential/{test,verify}` response — what the provider said
-/// about a key.
-///
-/// Three outcomes, not two. "The provider says this key is bad" and "I could
-/// not reach the provider" demand opposite responses, and collapsing them
-/// would either accept dead keys during an outage or refuse good ones during
-/// someone else's incident.
+/// The result of an outbound provider check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmCredentialVerifyOutcome {
+    Ok,
+    Unauthorized,
+    NotFound,
+    Unreachable,
+    RefusedByPolicy,
+    TlsError,
+    Timeout,
+    RateLimited,
+}
+
+/// Provider check response.
 #[derive(Debug, Serialize)]
 pub struct LlmCredentialCheckDto {
-    /// `valid` | `rejected` | `unreachable`.
-    pub status: &'static str,
-    /// Whether the key is usable. `false` for `rejected`; for `unreachable`
-    /// this is `null`, because nothing was learned about the key.
+    pub status: LlmCredentialVerifyOutcome,
+    /// Whether the requested check definitively succeeded or failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid: Option<bool>,
-    /// What went wrong, when something did.
+    /// Safe public detail when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The provider that was probed.
     pub provider: String,
 }
 
 impl LlmCredentialCheckDto {
-    /// Project Brain's verification outcome.
-    ///
-    /// Brain resolves the credential through the same path derivation uses, so
-    /// this says more than a probe from here could: a pass means the stages
-    /// will actually work, where an independent probe can pass while
-    /// derivation still fails.
-    #[must_use]
-    pub fn from_verify(
-        outcome: VerifyOutcome,
-        provider: Option<String>,
-        detail: Option<String>,
+    /// Construct a check result with derived validity.
+    pub fn new(
+        status: LlmCredentialVerifyOutcome,
+        provider: String,
+        reason: Option<String>,
     ) -> Self {
-        let provider = provider.unwrap_or_default();
-        match outcome {
-            VerifyOutcome::Ok => Self {
-                status: "valid",
-                valid: Some(true),
-                reason: None,
-                provider,
-            },
-            VerifyOutcome::Unauthorized => Self {
-                status: "rejected",
-                valid: Some(false),
-                reason: detail,
-                provider,
-            },
-            // The key authenticated and the model did not answer. `valid` is
-            // false because this endpoint answers "will derivation work",
-            // not "is the secret well-formed" — a green tick beside writes
-            // that fail is the thing this surface exists to prevent. The
-            // status keeps the distinction a reader needs.
-            VerifyOutcome::ModelUnavailable => Self {
-                status: "model_unavailable",
-                valid: Some(false),
-                reason: detail,
-                provider,
-            },
-            // `valid` stays absent for both: neither learned anything about
-            // the key itself, and `false` would read as "the provider
-            // rejected it".
-            VerifyOutcome::Unreachable => Self {
-                status: "unreachable",
-                valid: None,
-                reason: detail,
-                provider,
-            },
-            VerifyOutcome::NoCredential => Self {
-                status: "missing",
-                valid: None,
-                reason: detail,
-                provider,
-            },
+        use LlmCredentialVerifyOutcome as Outcome;
+        let valid = match status {
+            Outcome::Ok => Some(true),
+            Outcome::Unauthorized | Outcome::NotFound => Some(false),
+            _ => None,
+        };
+        Self {
+            status,
+            valid,
+            reason,
+            provider,
         }
     }
 
-    /// Project a probe outcome, naming the provider that was asked.
+    /// Project the result of Brain's check of the stored credential.
     #[must_use]
-    pub fn from_check(check: KeyCheck, provider: &str) -> Self {
-        let provider = provider.to_owned();
-        match check {
-            KeyCheck::Valid => Self {
-                status: "valid",
-                valid: Some(true),
-                reason: None,
-                provider,
-            },
-            KeyCheck::Rejected(why) => Self {
-                status: "rejected",
-                valid: Some(false),
-                reason: Some(why),
-                provider,
-            },
-            // `valid` stays absent: the probe learned nothing about the key,
-            // and reporting `false` would read as "the provider rejected it".
-            KeyCheck::Unreachable(why) => Self {
-                status: "unreachable",
-                valid: None,
-                reason: Some(why),
-                provider,
-            },
-        }
+    pub fn from_verify(outcome: VerifyOutcome, provider: String) -> Self {
+        use LlmCredentialVerifyOutcome as Outcome;
+        let (status, reason) = match outcome {
+            VerifyOutcome::Ok => (Outcome::Ok, None),
+            VerifyOutcome::Unauthorized => (
+                Outcome::Unauthorized,
+                Some("the provider rejected the stored key"),
+            ),
+            VerifyOutcome::NotFound => (
+                Outcome::NotFound,
+                Some("the provider endpoint or stored model was not found"),
+            ),
+            VerifyOutcome::Unreachable => (
+                Outcome::Unreachable,
+                Some("the stored provider could not be reached"),
+            ),
+            VerifyOutcome::RefusedByPolicy => (
+                Outcome::RefusedByPolicy,
+                Some("the stored provider destination is refused by policy"),
+            ),
+            VerifyOutcome::TlsError => (
+                Outcome::TlsError,
+                Some("the provider TLS connection failed"),
+            ),
+            VerifyOutcome::Timeout => (Outcome::Timeout, Some("the provider check timed out")),
+            VerifyOutcome::RateLimited => (
+                Outcome::RateLimited,
+                Some("the provider rate limited the check"),
+            ),
+        };
+        Self::new(status, provider, reason.map(str::to_owned))
     }
 }

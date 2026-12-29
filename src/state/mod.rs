@@ -1,25 +1,17 @@
-//! Shared state: the [`BrainPool`] connection cache to Brain plus the injected
-//! [`CredentialResolver`] + [`MeteringSink`] ports.
-//!
-//! The resolver turns an incoming request into a Brain wire credential; the
-//! [`BrainPool`] reuses one handshake per credential so we don't re-connect on
-//! every request; the metering sink observes each op's outcome. Self-host uses
-//! the bearer/no-op defaults ([`EdgeState::new`]); the gateway injects its own
-//! ports ([`EdgeState::with_ports`]).
+//! Connection pooling and credential resolution for HTTP handlers.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::HeaderMap;
 use brain_db_sdk::BrainClient;
+use brain_db_sdk::wire::types::ClientRequestId;
 
-use crate::config::EdgeConfig;
+use crate::config::{EdgeConfig, ProviderDefaultModels};
 use crate::error::ApiError;
 use crate::pool::{BrainPool, BrainPoolConfig};
-use crate::port::{
-    BearerResolver, CredentialResolver, MeterEvent, MeteringSink, NoopMeter, Op, Outcome,
-    RecallSignals, ResolvedCredential,
-};
+use crate::port::{BearerResolver, CredentialResolver, ResolvedCredential};
+use crate::provider::BaseUrlPolicy;
 
 /// Cheap-to-clone application state.
 #[derive(Clone)]
@@ -40,24 +32,20 @@ impl std::fmt::Debug for EdgeState {
 struct Inner {
     pool: BrainPool,
     resolver: Arc<dyn CredentialResolver>,
-    meter: Arc<dyn MeteringSink>,
+    provider_default_models: ProviderDefaultModels,
+    provider_base_url_policy: BaseUrlPolicy,
 }
 
 impl EdgeState {
-    /// The self-host default: bearer passthrough, no metering.
+    /// Build state with bearer credential passthrough.
     #[must_use]
     pub fn new(config: EdgeConfig) -> Self {
-        Self::with_ports(config, Arc::new(BearerResolver), Arc::new(NoopMeter))
+        Self::with_resolver(config, Arc::new(BearerResolver))
     }
 
-    /// Build state with an injected resolver + metering sink (the hosted gateway
-    /// path). The gateway passes an API-key resolver and its analytics sink.
+    /// Build state with an injected credential resolver.
     #[must_use]
-    pub fn with_ports(
-        config: EdgeConfig,
-        resolver: Arc<dyn CredentialResolver>,
-        meter: Arc<dyn MeteringSink>,
-    ) -> Self {
+    pub fn with_resolver(config: EdgeConfig, resolver: Arc<dyn CredentialResolver>) -> Self {
         let pool = BrainPool::new(BrainPoolConfig {
             brain_addr: config.brain_addr,
             brain_tls: config.brain_tls.clone(),
@@ -69,71 +57,60 @@ impl EdgeState {
             inner: Arc::new(Inner {
                 pool,
                 resolver,
-                meter,
+                provider_default_models: config.provider_default_models,
+                provider_base_url_policy: config.provider_base_url_policy,
             }),
         }
     }
 
+    /// Deployment defaults for credential registration.
+    #[must_use]
+    pub fn provider_default_models(&self) -> &ProviderDefaultModels {
+        &self.inner.provider_default_models
+    }
+
+    /// Deployment policy for provider API destinations.
+    #[must_use]
+    pub fn provider_base_url_policy(&self) -> BaseUrlPolicy {
+        self.inner.provider_base_url_policy
+    }
+
     /// Resolve a request to a Brain credential via the injected resolver.
     ///
+    /// A credential that is itself the tenant (no `act_as`) also carries the
+    /// name its key binds its space by, which Brain reported when the
+    /// credential's connection authenticated. Its space is then reported, and
+    /// its idempotency keys scoped, exactly as a delegated request naming that
+    /// space would be.
+    ///
     /// # Errors
-    /// Propagates the resolver's `401`/`403` when no valid credential is present.
+    /// Propagates the resolver's `401`/`403` when no valid credential is
+    /// present, and an engine error when a tenant credential's connection
+    /// cannot be opened.
     pub async fn resolve(&self, headers: &HeaderMap) -> Result<ResolvedCredential, ApiError> {
-        self.inner.resolver.resolve(headers).await
+        let mut ident = self.inner.resolver.resolve(headers).await?;
+        if ident.act_as.is_none() {
+            let client = self.client_for(&ident.credential).await?;
+            ident.key_space.clone_from(&client.connection().space_name);
+        }
+        Ok(ident)
     }
 
-    /// Record one op's outcome via the injected sink (fire-and-forget).
-    ///
-    /// The op is an [`Op`], not a string: the vocabulary a sink has to account
-    /// for is only knowable if nothing can report a verb outside it.
-    pub fn record(&self, op: Op, ident: &ResolvedCredential, outcome: Outcome, latency: Duration) {
-        self.record_recall(op, ident, outcome, Some(latency), None, None);
-    }
-
-    /// Ask the injected sink whether this op may run.
-    ///
-    /// Handlers call this between resolving the caller and reaching Brain, so
-    /// a refusal costs nothing but the resolve.
+    /// The slug the deployment names `ident`'s space by, via the injected
+    /// resolver.
     ///
     /// # Errors
-    /// Whatever the sink decides to refuse with — a plan ceiling, typically.
-    pub async fn admit(&self, op: Op, ident: &ResolvedCredential) -> Result<(), ApiError> {
-        self.inner.meter.admit(op.as_str(), ident).await
+    /// Propagates the resolver's `503` when its slug store cannot answer.
+    pub async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
+        self.inner.resolver.space_slug(ident).await
     }
 
-    /// Whether the injected sink wants RECALL's pipeline trace on every call.
+    /// The write's `client_request_id` the host supplies for this request, via
+    /// the injected resolver. `Some` replaces any body value on encode and
+    /// supersede; `None` leaves the body's value in force.
     #[must_use]
-    pub fn wants_recall_trace(&self) -> bool {
-        self.inner.meter.wants_recall_trace()
-    }
-
-    /// Record an op that never reached Brain, so has no round trip to report.
-    pub fn record_untimed(&self, op: Op, ident: &ResolvedCredential, outcome: Outcome) {
-        self.record_recall(op, ident, outcome, None, None, None);
-    }
-
-    /// Record one op, carrying RECALL's answer-quality signals.
-    ///
-    /// Split from [`Self::record`] so the other fifty-odd call sites do not
-    /// each pass a `None` that means nothing for them.
-    pub fn record_recall(
-        &self,
-        op: Op,
-        ident: &ResolvedCredential,
-        outcome: Outcome,
-        latency: Option<Duration>,
-        recall: Option<RecallSignals>,
-        trace: Option<&str>,
-    ) {
-        self.inner.meter.record(&MeterEvent {
-            tenant: ident.tenant.as_deref(),
-            act_as: ident.act_as.as_ref(),
-            op: op.as_str(),
-            outcome,
-            latency,
-            recall,
-            trace,
-        });
+    pub fn client_request_id(&self, headers: &HeaderMap) -> Option<ClientRequestId> {
+        self.inner.resolver.client_request_id(headers)
     }
 
     /// A Brain client authenticated as `credential`, from the [`BrainPool`]'s
@@ -154,12 +131,5 @@ impl EdgeState {
     #[must_use]
     pub fn pool(&self) -> &BrainPool {
         &self.inner.pool
-    }
-
-    /// The injected metering sink, shared. The wire proxy reuses it so wire-path
-    /// ops meter through the same sink as the HTTP data plane.
-    #[must_use]
-    pub fn meter(&self) -> Arc<dyn MeteringSink> {
-        Arc::clone(&self.inner.meter)
     }
 }

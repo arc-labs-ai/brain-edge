@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """Emit brain-edge's HTTP contract as a machine-readable manifest.
 
-The edge's JSON surface is a contract with three SDK HTTP clients, and until
-now nothing connected the two sides — the DTOs here and the clients' types were
-independent hand transcriptions of the same JSON, with no artifact in between.
-That is the exact setup that produced `session_filter` and `RetrieverWire` on
-the wire side, and it has already produced one instance here (`whoami` was
-documented as returning `agent_id`; it returns `space_id`).
+The manifest records route bindings, JSON shapes, and Serde metadata for
+the SDK and Bruno contract checks. The borrowed input pins shared declarations
+to their owning Rust sources and names them as they are used by Edge. Unsupported
+and unresolved declarations, and handler arguments whose extractor is not
+recognised, appear in `unparsed`. Validation rules inside custom adapters
+require handler review.
 
-This emits what the wire side gets from `protocol.json`: every route with its
-method, its request body / query type, its response type, and every DTO's
-fields with their shapes and serde attributes. The SDKs check themselves
-against the vendored copy.
+Every route records `request_body_mode`, how its handler treats a body:
 
-Parsing Rust with regexes is normally a bad idea; it is workable here for the
-same reason it is workable for the wire types — the DTOs are deliberately plain
-`#[derive(Serialize/Deserialize)]` structs with a closed set of serde
-attributes. Anything the parser cannot read lands in `unparsed` rather than
-being dropped, because a silent drop is the failure this exists to prevent.
+    required     `ApiJson<T>`: the body must be JSON of `request_body`
+    optional     `OptionalApiJson<T>` (or `Option<Json<T>>`): an empty body is
+                 absent; a non-empty one must be JSON of `request_body`
+    refused      `NoBody<R>`: a non-empty body is refused with 400
+    ignored      no body extractor: any body is discarded unread
+    passthrough  the provider's body, forwarded as is
 
 Usage:
     http_manifest.py <brain-edge-src-dir> > routes.json
@@ -28,17 +26,16 @@ from __future__ import annotations
 import json
 import re
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 # --- route table -----------------------------------------------------------
 
 # `.route("/v1/x", get(handlers::a::b).post(handlers::c::d))` — one entry per
 # HTTP method on the path. The argument list is scanned with balanced parens
-# rather than a non-greedy regex: a lookahead to the next `.route(` runs past
-# the closing paren on multi-method chains and attributes one path's handlers
-# to another. It did exactly that, giving /v1/capabilities four methods.
+# for both direct registrations and the `define_data_routes!` table.
 ROUTE_START = re.compile(r'\.route\(\s*"([^"]+)"\s*,')
-METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch)\s*\(\s*handlers::(\w+)::(\w+)")
+METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch|head|options|trace|connect)\s*\(\s*handlers::(\w+)::(\w+)")
 
 
 # Which `fn *_router()` a `.route(` call sits in. The router split is the
@@ -50,14 +47,16 @@ METHOD_CALL = re.compile(r"\b(get|post|put|delete|patch)\s*\(\s*handlers::(\w+):
 # surface, and without this the contract checker reports those routes missing
 # from all three clients forever — an alarm that can never be silenced
 # correctly, which is the kind that gets ignored.
-ROUTER_FN = re.compile(r"^fn (\w+)\s*\(\s*\)\s*->\s*Router", re.M)
+ROUTE_OWNER = re.compile(
+    r"^(?:fn (\w+)\s*\(\s*\)\s*->\s*Router|(define_data_routes)!\s*\{)", re.M
+)
 
 
 def plane_of(text: str, pos: int) -> str:
     """The plane a route registered at `pos` belongs to."""
-    fns = [(m.start(), m.group(1)) for m in ROUTER_FN.finditer(text)]
+    owners = [(m.start(), m.group(1) or m.group(2)) for m in ROUTE_OWNER.finditer(text)]
     owner = ""
-    for start, name in fns:
+    for start, name in owners:
         if start < pos:
             owner = name
         else:
@@ -132,47 +131,140 @@ def parse_routes(text: str) -> list[dict]:
 #   -> Result<Json<R>, ApiError>                     a plain JSON response
 #   -> Result<(StatusCode, Json<R>), ApiError>       201-vs-200 on an idempotent create
 #   -> Result<Sse<SseStream<R>>, ApiError>           a Server-Sent Events stream
-#   -> Result<Response, ApiError>                    an opaque byte passthrough
+#   -> Result<Response, ApiError>                    a JSON DTO or an opaque byte passthrough
 #
 # `Json` may be written qualified (`axum::response::Json<R>`), which is how
 # `llm_proxy::resolve` writes it — that route was reported unparsed purely
 # because the path prefix was not allowed for, and it carries an ordinary
 # JSON DTO like any other.
 #
-# The `Response` arm is the broker's proxy to OpenAI and Anthropic. Those
-# bodies are those providers' shapes, not ours, so there is no DTO to record
-# — but "this route is a passthrough" is a fact about the contract, while
-# "the parser could not read this" is a defect. Recording it as the former
-# keeps `unparsed` meaningful: contract/SOURCE.txt makes a non-empty
-# unparsed list the signal that the manifest is not to be trusted, and three
-# permanent entries would have retired that signal by making it always true.
+# A bare `Response` names its JSON DTO at the construction site, either
+# directly (`Json(Dto::from(..))`) or through a local wrapper that renders its
+# argument with `Json(arg).into_response()`. A `Response` that constructs no
+# JSON value is the broker's proxy to OpenAI and Anthropic: those bodies are
+# the providers' shapes, not ours, so the route is recorded as a passthrough
+# rather than left unparsed.
 SIGNATURE = re.compile(
     r"\s*\((?P<args>.*?)\)\s*->\s*Result<\s*"
     r"(?:"
-    r"\(\s*StatusCode\s*,\s*(?:\w+::)*Json<(?:\w+::)*(?P<resp_created>\w+)>\s*\)"
-    r"|Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>"
-    r"|(?:\w+::)*Json<(?:\w+::)*(?P<resp_json>\w+)>"
-    r"|(?P<passthrough>Response)\s*,"
+    r"\(\s*StatusCode\s*,\s*(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_created>\w+)>\s*\)"
+    r"|(?:\(\s*HeaderMap\s*,\s*)?(?:Extension<[^>]*>\s*,\s*)?"
+    r"Sse<\s*SseStream<\s*(?P<resp_sse>\w+)\s*>\s*>\s*,?\s*\)?"
+    r"|(?:\w+::)*(?:Receipt)?Json<(?:\w+::)*(?P<resp_json>\w+)>"
+    r"|(?P<raw_response>Response)\s*,\s*ApiError>\s*\{"
     r")",
     re.S,
 )
 HANDLER_SPLIT = re.compile(r"pub async fn (\w+)")
 # The extractors are `ApiJson` / `ApiQuery` (see `src/app/extract.rs`), which
 # wrap axum's own so a refused body comes back in this API's error envelope
-# rather than as `text/plain`. `Api` is optional here so a handler written
-# either way is still read: the wrapper changes the REFUSAL, not the request
-# shape, and the shape is what this manifest is about.
+# rather than as `text/plain`. Plain `Json` / `Query` are read the same way:
+# the wrapper changes the REFUSAL, not the request shape, and the shape is what
+# this manifest is about. `OptionalApiJson<T>` (and `Option<Json<T>>`) is an
+# optional body, `NoBody<R>` a refused one, and `State`, `HeaderMap`, `Path` and `Extension` carry no body.
 #
-# Keeping the optional prefix is not politeness — a manifest that silently
-# stops recognising an extractor does not fail, it emits `request_body: null`
-# for every route, and the SDK conformance checks then pass against a contract
-# that says the API takes no bodies at all.
-JSON_ARG = re.compile(r"(?:Api)?Json\((?:\w+)\):\s*(?:Api)?Json<(\w+)>")
-QUERY_ARG = re.compile(r"(?:Api)?Query\((?:\w+)\):\s*(?:Api)?Query<(\w+)>")
+# Every argument is classified by its declared type, so an extractor this does
+# not know is reported in `unparsed` rather than read as "no body" — a contract
+# that silently drops a body lets the SDK conformance checks pass against it.
+EXTRACTOR = re.compile(r"((?:\w+::)*\w+)\s*(?:<(.*)>)?", re.S)
+CONTEXT_EXTRACTORS = {"State", "HeaderMap", "Path", "Extension"}
+
+JSON_VALUE = re.compile(r"\bJson\s*\(")
+RESPONSE_HELPER = re.compile(
+    r"^fn (\w+)<[^>]+>\(\s*(\w+)\s*:[^)]*\)\s*->\s*Response\s*\{",
+    re.M,
+)
+DTO_VALUE = re.compile(r"\s*(?:\w+::)*([A-Z]\w*)\s*(?:\{|::\s*\w+\s*\()")
 
 
-def parse_handlers(text: str, module: str) -> dict[str, dict]:
+def block_body(text: str, start: int) -> str:
+    """The body of the block whose `{` ends just before `start`."""
+    body, _ = group(text[start - 1:])
+    return body
+
+
+def json_response_type(body: str, constructors: re.Pattern, handler: str) -> str | None:
+    types = set()
+    for constructor in constructors.finditer(body):
+        dto = DTO_VALUE.match(body, constructor.end())
+        if dto is None:
+            raise ValueError(f"{handler}: cannot resolve JSON response DTO")
+        types.add(dto[1])
+    if len(types) > 1:
+        raise ValueError(f"{handler}: multiple JSON response DTOs: {', '.join(sorted(types))}")
+    return next(iter(types), None)
+
+
+def extractor(ty: str) -> tuple[str, str]:
+    """The extractor's bare name and its generic argument text."""
+    match = EXTRACTOR.fullmatch(ty.strip())
+    if match is None:
+        raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+    return match[1].rpartition("::")[2], (match[2] or "").strip()
+
+
+def dto_name(ty: str) -> str:
+    name, args = extractor(ty)
+    if args:
+        raise ValueError(f"unsupported generic request type `{ty.strip()}`")
+    return name
+
+
+def request_shape(args: str) -> dict:
+    """The request body and query a handler's arguments accept."""
+    found = {"request_body": None, "request_body_mode": "ignored", "query": None}
+    claimed = set()
+    for arg in parts(args):
+        _, colon, ty = arg.partition(":")
+        if not colon:
+            raise ValueError(f"unrecognised argument `{arg}`")
+        name, inner = extractor(ty)
+        if name == "Result":
+            # `Result<E, Rejection>` lets the handler phrase E's refusal; the
+            # request shape is E's.
+            name, inner = extractor(parts(inner)[0])
+        optional = name == "Option"
+        if optional:
+            name, inner = extractor(inner)
+        if name in CONTEXT_EXTRACTORS and not optional:
+            continue
+        if name in ("Json", "ApiJson", "OptionalApiJson", "NoBody"):
+            kind = "body"
+        elif name in ("Query", "ApiQuery") and not optional:
+            kind = "query"
+        else:
+            raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+        if kind in claimed:
+            raise ValueError(f"more than one {kind} extractor")
+        claimed.add(kind)
+        if kind == "query":
+            found["query"] = dto_name(inner)
+        elif name in ("NoBody", "OptionalApiJson") and optional:
+            raise ValueError(f"unrecognised extractor `{ty.strip()}`")
+        elif name == "NoBody":
+            found["request_body_mode"] = "refused"
+        else:
+            found["request_body"] = dto_name(inner)
+            absent_allowed = optional or name == "OptionalApiJson"
+            found["request_body_mode"] = "optional" if absent_allowed else "required"
+    return found
+
+
+def parse_handlers(text: str, module: str) -> tuple[dict[str, dict], list[str]]:
     out: dict[str, dict] = {}
+    errors: list[str] = []
+    text = strip_line_comments(text)
+    wrappers = [
+        re.escape(helper[1])
+        for helper in RESPONSE_HELPER.finditer(text)
+        if re.search(
+            rf"{JSON_VALUE.pattern}\s*{re.escape(helper[2])}\s*\)\s*\.into_response\(",
+            block_body(text, helper.end()),
+        )
+    ]
+    constructors = re.compile("|".join([JSON_VALUE.pattern] + [
+        rf"\bOk\s*\(\s*(?:\w+::)*{wrapper}\s*\(" for wrapper in wrappers
+    ]))
     marks = list(HANDLER_SPLIT.finditer(text))
     for i, m in enumerate(marks):
         # Everything up to the next `pub async fn`, so a match can never
@@ -181,277 +273,516 @@ def parse_handlers(text: str, module: str) -> dict[str, dict]:
         sig = SIGNATURE.match(text, m.end(), end)
         if sig is None:
             continue
-        args = sig.group("args")
-        body = JSON_ARG.search(args)
-        query = QUERY_ARG.search(args)
+        handler = f"{module}::{m.group(1)}"
+        try:
+            entry = request_shape(sig.group("args"))
+        except ValueError as error:
+            errors.append(f"handler {handler}: {error}")
+            continue
         sse = sig.group("resp_sse")
-        entry = {
-            "request_body": body.group(1) if body else None,
-            "query": query.group(1) if query else None,
-            "response": sse or sig.group("resp_created") or sig.group("resp_json"),
-        }
-        if sig.group("passthrough"):
-            # No DTO either way: the request body is whatever the provider
-            # takes and the response is whatever it returns.
-            entry["request_body"] = None
-            entry["streaming"] = "passthrough"
+        entry["response"] = sse or sig.group("resp_created") or sig.group("resp_json")
+        if sig.group("raw_response"):
+            entry["response"] = json_response_type(
+                block_body(text, sig.end()), constructors, handler
+            )
+            if entry["response"] is None:
+                # No DTO either way: the request body is whatever the provider
+                # takes and the response is whatever it returns.
+                entry["request_body"] = None
+                entry["request_body_mode"] = "passthrough"
+                entry["streaming"] = "passthrough"
         if sse:
             # A streaming route is not a JSON route that happens to be slow:
             # the client needs a reader, `response` is the type of EACH frame
             # rather than of the body, and the body never ends on its own. The
             # SDK checkers have to be able to tell the two apart.
             entry["streaming"] = "sse"
-        out[f"{module}::{m.group(1)}"] = entry
-    return out
+        out[handler] = entry
+    return out, errors
 
 
-# --- DTOs ------------------------------------------------------------------
+# --- DTO declarations -----------------------------------------------------
 
-SERDE_ATTR = re.compile(r"#\[serde\((.*?)\)\]", re.S)
-FIELD = re.compile(r"^\s*pub\s+(\w+)\s*:\s*(.+?),?\s*$")
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|->|[<>(){}\[\],]')
+LINE_TOKEN = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*')
+CLOSER = dict(zip("<({[", ">)}]"))
+IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
+RUST_PATH = re.compile(rf"(?:{IDENT}::)*({IDENT})$")
+HEADER = re.compile(rf"^#\[|^(?:pub\s+)?(struct|enum)\s+({IDENT})\b", re.M)
+SERDE_DERIVE = re.compile(r"derive\s*\(.*\b(?:Serialize|Deserialize)\b", re.S)
+FIELD = re.compile(rf"(?:pub\s+)?({IDENT})\s*:\s*(.+)", re.S)
+SERDE_FLAG = {"default", "flatten", "deny_unknown_fields", "skip", "transparent", "untagged",
+              "skip_serializing", "skip_deserializing"}
+SERDE_VALUE = {"default", "skip_serializing_if", "rename", "alias", "tag", "content",
+               "rename_all", "remote", "with", "serialize_with", "deserialize_with"}
+SCALARS = {"string", "bool", "int", "float"}
+BORROWED_WIRE = Path(__file__).with_name("http_borrowed_wire.json")
 
 
 def strip_line_comments(text: str) -> str:
-    out = []
-    for line in text.split("\n"):
-        in_str = escaped = False
-        cut = len(line)
-        for i, c in enumerate(line):
-            if escaped:
-                escaped = False
-                continue
-            if c == "\\":
-                escaped = True
-                continue
-            if c == '"':
-                in_str = not in_str
-                continue
-            if not in_str and c == "/" and i + 1 < len(line) and line[i + 1] == "/":
-                cut = i
-                break
-        out.append(line[:cut].rstrip())
-    return "\n".join(out)
+    return LINE_TOKEN.sub(lambda match: match[0] if match[0].startswith('"') else "", text)
 
 
-def serde_attrs(attr_text: str) -> dict:
-    found: dict = {}
-    for m in SERDE_ATTR.finditer(attr_text):
-        for part in re.split(r",(?![^()]*\))", m.group(1)):
-            part = part.strip()
-            if not part:
-                continue
-            key, _, value = part.partition("=")
-            key, value = key.strip(), value.strip().strip('"')
-            if key in (
-                "default", "skip", "skip_serializing_if", "rename", "alias",
-                "flatten", "tag", "rename_all",
-            ):
-                found[key] = value or True
+def separators(text: str, stack: list[str]):
+    for token in TOKEN.finditer(text):
+        mark = token[0]
+        if mark in CLOSER:
+            stack.append(CLOSER[mark])
+        elif mark in CLOSER.values():
+            if not stack or mark != stack.pop():
+                raise ValueError(f"unexpected `{mark}`")
+            if not stack:
+                yield token
+        elif mark == "," and not stack:
+            yield token
+    if stack:
+        raise ValueError(f"missing `{stack[-1]}`")
+
+
+def group(text: str) -> tuple[str, str]:
+    end = next(separators(text[1:], [CLOSER[text[0]]])).start() + 1
+    return text[1:end], text[end + 1:].lstrip()
+
+
+def parts(text: str) -> list[str]:
+    items = []
+    start = 0
+    for token in separators(text, []):
+        if token[0] == ",":
+            items.append(text[start:token.start()].strip())
+            start = token.end()
+    if tail := text[start:].strip():
+        items.append(tail)
+    return items
+
+
+def attributes(text: str) -> tuple[list[str], str]:
+    attrs = []
+    while text.startswith("#["):
+        attr, text = group(text[1:])
+        attrs.append(attr.strip())
+    return attrs, text
+
+
+def serde_attrs(attrs: list[str]) -> dict:
+    found = {}
+    for attr in attrs:
+        if not re.match(r"serde\b", attr):
+            continue
+        try:
+            opts = attr[5:].strip()
+            if not opts.startswith("("):
+                raise ValueError("expected `(…)`")
+            body, tail = group(opts)
+            if tail or not body.strip():
+                raise ValueError("expected Serde options")
+            for part in parts(body):
+                key, eq, value = (piece.strip() for piece in part.partition("="))
+                if key in found:
+                    raise ValueError(f"duplicate `{key}`")
+                if eq and key in SERDE_VALUE and re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+                    found[key] = json.loads(value)
+                elif not eq and key in SERDE_FLAG:
+                    found[key] = True
+                else:
+                    raise ValueError(f"unsupported option `{part}`")
+        except ValueError as error:
+            raise ValueError(f"Serde attribute: {error}") from error
     return found
 
 
-def shape(ty: str) -> str:
-    """Reduce a Rust type to the JSON shape a client must produce or expect."""
-    ty = re.sub(r"\s+", " ", ty).strip().rstrip(",")
-    ty = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*::", "", ty)
-    m = re.match(r"^Option<(.+)>$", ty)
-    if m:
-        return f"opt({shape(m.group(1))})"
-    m = re.match(r"^Vec<(.+)>$", ty)
-    if m:
-        return f"list({shape(m.group(1))})"
-    if ty in ("String", "&str", "&'static str"):
+def rust_shape(ty: str) -> str:
+    ty = re.sub(r"\s+", " ", ty.strip())
+    if ty.startswith("("):
+        body, tail = group(ty)
+        if not tail:
+            args = parts(body)
+            if len(args) == 1 and not body.rstrip().endswith(","):
+                return rust_shape(args[0])
+            if args:
+                return f"tuple({', '.join(map(rust_shape, args))})"
+    if "<" in ty:
+        base, _, raw = ty.partition("<")
+        path = RUST_PATH.fullmatch(base.strip())
+        body, tail = group("<" + raw)
+        if path and not tail:
+            name = path[1]
+            args = [rust_shape(arg) for arg in parts(body)]
+            if name in ("Option", "Vec", "Box") and len(args) == 1:
+                wrapper = {"Option": "opt", "Vec": "list", "Box": None}[name]
+                return f"{wrapper}({args[0]})" if wrapper else args[0]
+            if name in ("BTreeMap", "HashMap") and len(args) == 2 and args[0] == "string":
+                return f"map(string, {args[1]})"
+            return f"{name}<{', '.join(args)}>"
+    path = RUST_PATH.fullmatch(ty)
+    if path:
+        ty = path[1]
+    if ty in ("DecimalU64", "String", "str", "&str", "&'static str"):
         return "string"
     if ty == "bool":
-        return "bool"
-    if re.match(r"^[ui]\d+$", ty) or ty in ("usize", "isize"):
+        return ty
+    if re.fullmatch(r"[ui](?:8|16|32|64|128|size)", ty):
         return "int"
-    if re.match(r"^f\d+$", ty):
+    if ty in ("f32", "f64"):
         return "float"
-    return ty  # a named DTO; resolved by the reader
+    if path:
+        return ty
+    raise ValueError(f"unsupported Rust wire type `{ty}`")
 
 
-def parse_enums(text: str) -> tuple[dict, list]:
-    """Externally-tagged enum DTOs: `{"Variant": payload}` or a bare string."""
-    out: dict = {}
-    unparsed: list = []
-    for m in re.finditer(r"pub enum (\w+)\s*\{", text):
-        name = m.group(1)
-        # `#[serde(tag = "kind", rename_all = "snake_case")]` decides whether
-        # the JSON is `{"kind": "...", ...}` or externally tagged; a client
-        # cannot write the type without it.
-        head = text[max(0, m.start() - 300) : m.start()]
-        container = serde_attrs(head[head.rfind("#[serde") :] if "#[serde" in head else "")
-        brace = text.index("{", m.end() - 1)
-        depth = 0
-        for j in range(brace, len(text)):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-        else:
-            unparsed.append(f"enum {name}: unbalanced braces")
+def field_shape(ty: str, serde: dict) -> str:
+    shape = rust_shape(ty)
+    if adapter := serde.get("with"):
+        if not re.fullmatch(IDENT, adapter) or "serialize_with" in serde or "deserialize_with" in serde:
+            raise ValueError(f"unsupported Serde adapter `{adapter}`")
+        return adapter
+    serialize = serde.get("serialize_with")
+    deserialize = serde.get("deserialize_with")
+    if serialize:
+        if serialize == "serialize_nanos" and ty.strip() == "i128" and deserialize in (None, "deserialize_nanos"):
+            return "string"
+        raise ValueError(f"unsupported Serde serializer `{serialize}` for `{ty}`")
+    if (deserialize, shape) == ("deserialize_civil", "CivilDateTime"):
+        return "CivilDateTimeDto"
+    source_adapters = {
+        ("deserialize_created_at", "opt(CreatedAtDto)"),
+        ("deserialize_lang", "opt(string)"),
+        ("deserialize_source_rows::<_, _, 16>", "list(Attachment)"),
+        ("deserialize_source_rows::<_, _, 64>", "list(string)"),
+        ("deserialize_source_rows::<_, _, 4096>", "list(Audience)"),
+        ("deserialize_source_rows::<_, _, 4096>", "list(SegmentSourceDto)"),
+    }
+    if deserialize and (deserialize, shape) not in source_adapters:
+        raise ValueError(f"unsupported Serde deserializer `{deserialize}` for `{ty}`")
+    return shape
+
+
+def fields(body: str) -> dict:
+    result = {"fields": []}
+    names = set()
+    for item in parts(body):
+        attrs, field = attributes(item)
+        serde = serde_attrs(attrs)
+        match = FIELD.fullmatch(field)
+        if not match:
+            raise ValueError(f"unsupported field `{field}`")
+        name, ty = match.groups()
+        if serde.get("skip"):
             continue
+        if serde.get("flatten") and serde.get("deserialize_with") == "reject_retired_source_fields":
+            if rust_shape(ty) != "RemainingWriteFields":
+                raise ValueError(f"unsupported flattened guard type `{ty}`")
+            result.setdefault("flattened", []).append(serde)
+            continue
+        if not serde.get("flatten"):
+            wire_name = serde.get("rename", name)
+            if wire_name in names:
+                raise ValueError(f"duplicate field `{wire_name}`")
+            names.add(wire_name)
+        result["fields"].append({"name": name, "shape": field_shape(ty, serde), "serde": serde})
+    return result
 
-        variants = []
-        buf = ""
-        depth2 = 0
-        for raw in text[brace + 1 : j].split("\n"):
-            line = raw.strip()
-            if not line or line.startswith("#["):
-                continue
-            buf = (buf + " " + line).strip() if buf else line
-            # Count THIS line's brackets, not the whole accumulated buffer.
-            # Counting `buf` re-counted every earlier line on each pass, so
-            # `depth2` only ever climbed: a struct variant written across
-            # several lines — which is how rustfmt writes any variant with
-            # more than a field or two — never balanced back to 0 and was
-            # dropped without a word. `GraphEventDto`'s 13 variants all
-            # vanished that way, leaving `variants: []` in the manifest.
-            depth2 += line.count("(") - line.count(")") + line.count("{") - line.count("}")
-            if depth2 > 0:
-                continue
-            item = buf.rstrip(",").strip()
-            buf = ""
-            if not item:
-                continue
-            vm = re.match(r"^(\w+)\s*\((.+)\)$", item)
-            if vm:
-                variants.append({"name": vm.group(1), "payload": shape(vm.group(2))})
-                continue
-            # Struct variants: `Text { value: String }`. These are the actual
-            # shape of the object/value DTOs, which serde renders with an
-            # adjacent tag (`#[serde(tag = "kind")]`) plus the variant's own
-            # fields, so a client needs the field list, not just the name.
-            vm = re.match(r"^(\w+)\s*\{(.*)\}$", item)
-            if vm:
-                fields = []
-                for part in vm.group(2).split(","):
-                    part = part.strip()
-                    if not part:
-                        continue
-                    fname, _, fty = part.partition(":")
-                    fields.append({"name": fname.strip(), "shape": shape(fty)})
-                variants.append({"name": vm.group(1), "fields": fields})
-                continue
-            if re.match(r"^\w+$", item):
-                variants.append({"name": item})
+
+def payloads(body: str) -> list[tuple[str, dict]]:
+    result = []
+    for item in parts(body):
+        attrs, ty = attributes(item)
+        serde = serde_attrs(attrs)
+        if serde.get("skip"):
+            raise ValueError("skipped tuple members are unsupported")
+        result.append((field_shape(ty, serde), serde))
+    return result
+
+
+def variants(body: str, container: dict) -> list[dict]:
+    result = []
+    for item in parts(body):
+        attrs, item = attributes(item)
+        serde = serde_attrs(attrs)
+        match = re.fullmatch(rf"({IDENT})\s*(.*)", item, re.S)
+        if not match:
+            raise ValueError(f"unsupported variant `{item}`")
+        if serde.get("skip"):
+            continue
+        name, extra = match.groups()
+        variant = {"name": name}
+        if serde:
+            variant["serde"] = serde
+        if extra.startswith(("{", "(")):
+            members, tail = group(extra)
+            if tail:
+                raise ValueError(f"unsupported variant `{item}`")
+            if extra.startswith("{"):
+                variant.update(fields(members))
             else:
-                unparsed.append(f"enum {name}: {item}")
-        # A variant still being accumulated when the body ran out means the
-        # bracket tracking lost its place. Say so: silently returning a short
-        # variant list is what made the bug above invisible.
-        if buf.strip():
-            unparsed.append(f"enum {name}: unterminated variant `{buf.strip()[:60]}`")
-        out[name] = {"variants": variants, "serde": container}
-    return out, unparsed
+                payload = payloads(members)
+                if not payload:
+                    raise ValueError(f"empty tuple variant `{name}`")
+                shapes, metadata = zip(*payload)
+                if len(shapes) > 1 and "tag" in container and "content" not in container:
+                    raise ValueError(f"internally tagged tuple variant `{name}`")
+                variant["payload"] = shapes[0] if len(shapes) == 1 else f"tuple({', '.join(shapes)})"
+                if any(metadata):
+                    variant["payload_serde"] = metadata[0] if len(shapes) == 1 else list(metadata)
+        elif extra:
+            raise ValueError(f"unsupported variant `{item}`")
+        result.append(variant)
+    return result
 
 
-def parse_dtos(text: str) -> tuple[dict, list]:
+def parse_declarations(text: str) -> tuple[dict, dict, dict, list[str]]:
     text = strip_line_comments(text)
-    dtos: dict = {}
-    unparsed: list = []
-    for m in re.finditer(r"pub struct (\w+)\s*\{", text):
-        name = m.group(1)
-        brace = text.index("{", m.end() - 1)
-        depth = 0
-        for j in range(brace, len(text)):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
+    dtos, enums, aliases = {}, {}, {}
+    unparsed = []
+    pending = []
+    end = 0
+    for mark in HEADER.finditer(text):
+        if mark.start() < end:
+            continue
+        if text[end:mark.start()].strip():
+            pending = []
+        if mark[0] == "#[":
+            try:
+                attr, _ = group(text[mark.start() + 1:])
+                pending.append(attr.strip())
+                end = mark.start() + len(attr) + 3
+            except ValueError as error:
+                line = text.count("\n", 0, mark.start()) + 1
+                unparsed.append(f"attribute at line {line}: {error}")
+                pending = []
+            continue
+        kind, name = mark.groups()
+        attrs, pending = pending, []
+        end = mark.end()
+        if not any(SERDE_DERIVE.match(attr) for attr in attrs):
+            continue
+        try:
+            serde = serde_attrs(attrs)
+            header = text[end:].lstrip()
+            params = []
+            if header.startswith("<"):
+                raw, header = group(header)
+                params = parts(raw)
+                if not params or len(params) != len(set(params)) or any(
+                    re.fullmatch(IDENT, param) is None for param in params
+                ):
+                    raise ValueError("expected plain type parameters")
+            if not header.startswith(("{", "(")):
+                raise ValueError("expected named fields or a transparent newtype")
+            body, tail = group(header)
+            end = len(text) - len(tail)
+            if name in dtos or name in enums or name in aliases:
+                raise ValueError("duplicate declaration")
+            if kind == "enum" and header.startswith("{"):
+                enums[name] = {"variants": variants(body, serde), "serde": serde}
+                if params:
+                    enums[name]["parameters"] = params
+            elif kind == "struct" and header.startswith("{") and not serde.get("transparent"):
+                dtos[name] = fields(body)
+                if serde:
+                    dtos[name]["serde"] = serde
+                if params:
+                    dtos[name]["parameters"] = params
+            elif kind == "struct" and header.startswith("(") and serde.get("transparent"):
+                [(shape, _)] = payloads(body)
+                aliases[name] = shape
+            else:
+                raise ValueError("unsupported declaration")
+        except ValueError as error:
+            unparsed.append(f"{kind} {name}: {error}")
+    return dtos, enums, aliases, unparsed
+
+
+# --- Manifest closure -----------------------------------------------------
+
+
+def unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key `{key}`")
+        result[key] = value
+    return result
+
+
+def load_borrowed(path: Path) -> tuple[dict, dict]:
+    data = json.loads(path.read_text(), object_pairs_hook=unique_keys)
+    source = data["source"]
+    sources = data.get("sources", {})
+    for name, origin in [("sdk", source), *sources.items()]:
+        prefix = r"rust/src" if name == "sdk" else r"crates/brain-[a-z-]+/src"
+        if (not re.fullmatch(r"[a-f0-9]{40}", origin["revision"])
+                or not re.fullmatch(r"[a-f0-9]{64}", origin["sha256"])
+                or not re.fullmatch(rf"{prefix}/[\w/-]+\.rs", origin["path"])):
+            raise ValueError(f"invalid pinned source `{name}`")
+    dtos, enums = data["dtos"], data["enums"]
+    if set(dtos) & set(enums):
+        raise ValueError("a borrowed declaration is both a DTO and an enum")
+    for group, members_key, extra in ((dtos, "fields", {"parameters"}),
+                                      (enums, "variants", {"shape", "parameters"})):
+        for name, entry in group.items():
+            if (not re.fullmatch(IDENT, name) or name in SCALARS or not isinstance(entry, dict)
+                    or set(entry) - (extra | {members_key, "serde", "source"})
+                    or entry.get("shape") not in (None, "int")):
+                raise ValueError(f"invalid declaration for `{name}`")
+            if "source" in entry and entry.pop("source") not in sources:
+                raise ValueError(f"unknown pinned source for `{name}`")
+            validate_members(name, entry, members_key)
+    return dtos, enums
+
+
+def validate_members(owner: str, entry: dict, members_key: str) -> None:
+    members = entry.get(members_key)
+    if not isinstance(members, list) or not members:
+        raise ValueError(f"invalid {members_key} for borrowed declaration `{owner}`")
+    names = set()
+    values = set()
+    for member in members:
+        if not isinstance(member, dict) or not isinstance(member.get("name"), str):
+            raise ValueError(f"invalid {members_key} for borrowed declaration `{owner}`")
+        name = member["name"]
+        if not re.fullmatch(IDENT, name) or name in names:
+            raise ValueError(f"invalid or duplicate member `{owner}.{name}`")
+        names.add(name)
+        if members_key == "fields" and not isinstance(member.get("shape"), str):
+            raise ValueError(f"missing wire shape for `{owner}.{name}`")
+        if members_key == "variants":
+            if "payload" in member and (not isinstance(member["payload"], str) or "fields" in member):
+                raise ValueError(f"invalid payload for `{owner}::{name}`")
+            if "fields" in member:
+                validate_members(f"{owner}::{name}", member, "fields")
+            if entry.get("shape") == "int":
+                value = member.get("value")
+                if type(value) is not int or value in values or "payload" in member or "fields" in member:
+                    raise ValueError(f"invalid wire discriminant for `{owner}::{name}`")
+                values.add(value)
+            elif "value" in member:
+                raise ValueError(f"unexpected wire discriminant for `{owner}::{name}`")
+
+
+def resolve_declarations(dtos: dict, enums: dict, aliases: dict, borrowed_dtos: dict,
+                         borrowed_enums: dict, routes: list, unparsed: list) -> None:
+    local = dtos | enums
+    borrowed = borrowed_dtos | borrowed_enums
+    for name in sorted(set(borrowed) & (local.keys() | aliases.keys())):
+        unparsed.append(f"borrowed declaration `{name}` conflicts with a local declaration")
+    enum_templates = {name for name, entry in enums.items() if entry.get("parameters")}
+    templates = {
+        name: (enums if name in enum_templates else dtos).pop(name)
+        for name, entry in local.items() if entry.get("parameters")
+    }
+    definitions = borrowed | templates
+    seen = set()
+
+    def resolve(shape: str, bindings: dict, expanding: frozenset) -> str:
+        if shape in bindings:
+            return bindings[shape]
+        if shape in SCALARS:
+            return shape
+        wrapper = re.fullmatch(r"(opt|list|map|tuple)\((.*)\)", shape)
+        if wrapper:
+            kind, body = wrapper.groups()
+            args = parts(body)
+            if ((kind in ("opt", "list") and len(args) != 1)
+                    or (kind == "map" and (len(args) != 2 or args[0] != "string"))
+                    or (kind == "tuple" and not args)):
+                raise ValueError(f"invalid shape `{shape}`")
+            return f"{kind}({', '.join(resolve(arg, bindings, expanding) for arg in args)})"
+        generic = re.fullmatch(rf"({IDENT})<(.*)>", shape)
+        if generic:
+            name = generic[1]
+            args = [resolve(arg, bindings, expanding) for arg in parts(generic[2])]
+        elif re.fullmatch(IDENT, shape):
+            name, args = shape, []
         else:
-            unparsed.append(f"struct {name}: unbalanced braces")
-            continue
+            raise ValueError(f"unsupported wire shape `{shape}`")
+        if name in aliases and not args:
+            if name in expanding:
+                raise ValueError(f"cyclic transparent declaration `{name}`")
+            return resolve(aliases[name], {}, expanding | {name})
+        if name in local and name not in templates and not args:
+            return name
+        if name not in definitions:
+            raise ValueError(f"references `{name}`, which has no definition in this manifest")
+        entry = definitions[name]
+        params = entry.get("parameters", [])
+        if (not isinstance(params, list) or len(params) != len(args)
+                or any(not isinstance(param, str) or not re.fullmatch(IDENT, param) for param in params)
+                or len(params) != len(set(params))):
+            raise ValueError(f"inconsistent type parameters for declaration `{name}`")
+        concrete = f"{name}<{', '.join(args)}>" if args else name
+        if concrete not in seen:
+            if name in expanding:
+                raise ValueError(f"cyclic specializations of declaration `{name}`")
+            seen.add(concrete)
+            result = deepcopy(entry)
+            result.pop("parameters", None)
+            is_enum = name in borrowed_enums or name in enum_templates
+            target = enums if is_enum else dtos
+            target[concrete] = result
+            walk(concrete, result, dict(zip(params, args)), expanding | {name})
+        return concrete
 
-        fields = []
-        pending: list[str] = []
-        buf = ""
-        angle = 0
-        for raw in text[brace + 1 : j].split("\n"):
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith("#["):
-                pending.append(line)
-                continue
-            buf = (buf + " " + line).strip() if buf else line
-            angle += buf.count("<") - buf.count(">")
-            if angle > 0:
-                continue
-            fm = FIELD.match(buf)
-            if fm:
-                fields.append(
-                    {
-                        "name": fm.group(1),
-                        "shape": shape(fm.group(2)),
-                        "serde": serde_attrs(" ".join(pending)),
-                    }
-                )
-            elif buf not in ("", "}"):
-                unparsed.append(f"struct {name}: {buf}")
-            pending, buf = [], ""
-        dtos[name] = {"fields": fields}
-    return dtos, unparsed
+    def shape_at(owner: str, entry: dict, key: str, bindings: dict, expanding: frozenset) -> None:
+        try:
+            entry[key] = resolve(entry[key], bindings, expanding)
+        except (KeyError, TypeError, ValueError) as error:
+            unparsed.append(f"{owner}: {error}")
+
+    def walk(owner: str, entry: dict, bindings: dict, expanding: frozenset) -> None:
+        for field in entry.get("fields", []):
+            shape_at(f"{owner}.{field['name']}", field, "shape", bindings, expanding)
+        for variant in entry.get("variants", []):
+            variant_name = f"{owner}::{variant['name']}"
+            if "payload" in variant:
+                shape_at(variant_name, variant, "payload", bindings, expanding)
+            walk(variant_name, variant, bindings, expanding)
+
+    for name, entry in local.items():
+        if name not in templates:
+            walk(name, entry, {}, frozenset())
+    for route in routes:
+        for key in ("request_body", "query", "response"):
+            if route.get(key):
+                shape_at(f"route {route['method']} {route['path']} {key}", route, key, {}, frozenset())
 
 
-def collect(src: Path) -> dict:
+def collect(src: Path, borrowed_wire: Path = BORROWED_WIRE) -> dict:
     routes = parse_routes((src / "app" / "mod.rs").read_text())
-
-    handlers: dict = {}
+    handlers = {}
+    unparsed = []
     for f in sorted((src / "app" / "handlers").glob("*.rs")):
-        if f.stem == "mod":
-            continue
-        handlers.update(parse_handlers(f.read_text(), f.stem))
+        if f.stem != "mod":
+            file_handlers, errors = parse_handlers(f.read_text(), f.stem)
+            handlers.update(file_handlers)
+            unparsed.extend(f"{f.name}: {error}" for error in errors)
 
-    dtos: dict = {}
-    unparsed: list = []
-    enums: dict = {}
+    dtos, enums, aliases = {}, {}, {}
     for f in sorted((src / "dto").glob("*.rs")):
-        text = f.read_text()
-        d, u = parse_dtos(text)
-        dtos.update(d)
-        unparsed += [f"{f.name}: {x}" for x in u]
-        e, u2 = parse_enums(strip_line_comments(text))
-        enums.update(e)
-        unparsed += [f"{f.name}: {x}" for x in u2]
+        file_dtos, file_enums, file_aliases, errors = parse_declarations(f.read_text())
+        for name in sorted((file_dtos.keys() | file_enums.keys() | file_aliases.keys())
+                           & (dtos.keys() | enums.keys() | aliases.keys())):
+            unparsed.append(f"{f.name}: duplicate declaration `{name}`")
+        dtos.update(file_dtos)
+        enums.update(file_enums)
+        aliases.update(file_aliases)
+        unparsed.extend(f"{f.name}: {error}" for error in errors)
 
-    for r in routes:
-        sig = handlers.get(r["handler"])
+    for route in routes:
+        sig = handlers.get(route["handler"])
         if sig is None:
-            unparsed.append(f"route {r['method']} {r['path']}: handler {r['handler']} not found")
-            continue
-        r.update(sig)
+            unparsed.append(f"route {route['method']} {route['path']}: handler {route['handler']} not found")
+        else:
+            route.update(sig)
 
-    # Validate the manifest against itself. An empty `unparsed` only means
-    # nothing FAILED to parse -- it says nothing about types the parser never
-    # looked for, which is how the enum DTOs disappeared without a trace. Any
-    # type a field references but that has no definition is reported here.
-    scalars = {"string", "bool", "int", "float"}
-    defined = set(dtos) | set(enums) | scalars
-
-    def leaf(sh: str) -> str:
-        while True:
-            m = re.match(r"^(?:opt|list)\((.*)\)$", sh)
-            if not m:
-                return sh
-            sh = m.group(1)
-
-    for owner, d in dtos.items():
-        for f in d["fields"]:
-            ty = leaf(f["shape"])
-            if ty not in defined:
-                unparsed.append(
-                    f"{owner}.{f['name']} references `{ty}`, which has no definition "
-                    "in this manifest"
-                )
-
+    try:
+        borrowed_dtos, borrowed_enums = load_borrowed(borrowed_wire)
+    except (OSError, AttributeError, TypeError, KeyError, ValueError) as error:
+        unparsed.append(f"{borrowed_wire.name}: {error}")
+        borrowed_dtos, borrowed_enums = {}, {}
+    resolve_declarations(dtos, enums, aliases, borrowed_dtos, borrowed_enums, routes, unparsed)
     return {
-        "routes": sorted(routes, key=lambda r: (r["path"], r["method"])),
+        "routes": sorted(routes, key=lambda route: (route["path"], route["method"])),
         "dtos": dtos,
         "enums": enums,
         "unparsed": unparsed,

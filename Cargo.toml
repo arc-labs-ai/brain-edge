@@ -2,13 +2,6 @@
 name = "brain-edge"
 version = "0.4.3"
 edition = "2021"
-# The oldest toolchain this crate builds on. Stated, not assumed: without it
-# Cargo makes no promise, and a consumer pinned to an older rustc resolves the
-# crate happily and then fails deep inside it — naming a missing std method
-# rather than a version floor.
-#
-# 1.89 is set by `uuid`, not by anything written here, and the floor is left
-# where its dependencies put it rather than held down by pinning them back.
 rust-version = "1.89"
 license = "Apache-2.0"
 description = "The HTTP/JSON edge for the Brain memory database — a self-hostable binary and an embeddable library that speaks the same API the Arc cloud hosts."
@@ -26,6 +19,7 @@ name = "brain-edge"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 # Cross-cutting HTTP middleware for the self-host binary: per-request tracing,
@@ -51,6 +45,8 @@ tower-http = { version = "0.6", features = [
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2.5"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 
 # The `Stream` trait the SSE change-feed body is written against
 # (`axum::response::sse::Sse` takes any `Stream<Item = Result<Event, E>>`).
@@ -59,6 +55,8 @@ serde_json = "1"
 # implement a trait it does not name.
 futures-core = "0.3"
 tracing = "0.1"
+opentelemetry = "0.31"
+tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
     "fmt",
@@ -70,25 +68,7 @@ async-trait = "0.1"
 # transitive dep via the SDK; declared directly because BrainPool uses it.
 arc-swap = "1"
 
-# The wire client to Brain. brain-edge is axum on top of the Brain SDK — it does
-# not re-implement the wire protocol, it reuses the SDK that already speaks it.
-#
-# The floor is 0.4.5 and it is REQUIRED, not cosmetic: this crate does not
-# compile against anything older. It needs `TlsConfig` and `ClientConfig::tls`,
-# the `Unknown` sentinels on `ResolutionOutcomeWire` / `EdgeDirectionWire` /
-# `PlanStatus` / `ReasonStatus` / `EventType`, and
-# `MemoryInspectResponse::edge_total_count` / `edges_are_complete()`.
-#
-# An older SDK is wrong on the wire as well as at compile time:
-# `SchemaUploadRequest` carries `scope` — where a declaration lands, the
-# namespace base or an overlay at the caller's own space — and the field has no
-# serde default on either side, so an older SDK encodes a SCHEMA_UPLOAD this
-# server refuses to decode at all.
-#
-# A caret requirement cannot express that floor on its own: `"0.4.0"` means
-# >=0.4.0, <0.5.0, so a required field added inside the range is a source break
-# the requirement never warns about. Stating the floor is what makes the
-# dependency honest about which versions actually work.
+# The Brain SDK owns native framing, authentication, and typed payload decoding.
 brain-db-sdk = "0.4.5"
 
 # ---------------------------------------------------------------------------
@@ -115,7 +95,6 @@ subtle = "2"
 
 # Upstream HTTP for the BYOK broker. Already in the lock graph via
 # brain-db-sdk, so this adds no new download or TLS stack.
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 
 # Wipes decrypted provider keys on drop so plaintext does not linger in freed
 # memory after a request completes.
@@ -205,9 +184,15 @@ option_if_let_else = "allow"
 # suboptimal_flops, cargo_common_metadata.
 
 [dev-dependencies]
+opentelemetry_sdk = "0.31"
 # Scratch dirs for the file-backed credential-store tests.
 tempfile = "3"
 # `ServiceExt::oneshot` drives the router in-process, so the port tests
 # exercise the real routing + extractor stack without binding a socket.
 # Already in the lock graph via axum/tower-http, so this adds no download.
 tower = { version = "0.5", features = ["util"] }
+
+# Native RECALL path-edge evidence and claim assertion times are pinned to
+# the SDK revision that defines them.
+[patch.crates-io]
+brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "515188a50c1a161d364a280c4caccd4c4241e1d5" }

@@ -20,23 +20,34 @@
 //! resolver returned, discarding whatever the body carried. The self-host
 //! default resolves to `None`, so a deployment that plugs in nothing is
 //! unreachable by this path at all.
+//!
+//! The overwrite covers the whole selector, the `subject` field included. A
+//! subject reaches Brain only by riding on the identity the resolver built
+//! from [`SUBJECT_HEADER`](super::SUBJECT_HEADER); one that arrives in a
+//! request body is discarded exactly as a forged namespace is.
 
 use brain_db_sdk::wire::types::{
-    ActAs, EncodeRequest, EncodeVectorDirectRequest, EntityCreateRequest, EntityGetRequest,
+    ActAs, EmbedCredentialDeleteRequest, EmbedCredentialGetRequest, EmbedCredentialPutRequest,
+    EncodeRequest, EncodeVectorDirectRequest, EntityCreateRequest, EntityGetRequest,
     EntityListRequest, EntityMergeRequest, EntityRenameRequest, EntityResolveRequest,
     EntityTombstoneRequest, EntityTypeListRequest, EntityUnmergeRequest, EntityUpdateRequest,
     ExtractorListRequest, ForgetRequest, GetCapabilitiesRequest, GraphFetchRequest, LinkRequest,
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
-    LlmCredentialVerifyRequest, MaterializeProceduralRequest, MemoryInspectRequest,
-    MemoryListRequest, PlanRequest, QueryExplainRequest, QueryTraceRequest, ReasonRequest,
-    RecallRequest, RelationCreateRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationSupersedeRequest, RelationTombstoneRequest,
-    RelationTraverseRequest, SchemaDropRequest, SchemaGetRequest, SchemaListRequest,
-    SchemaReplaceRequest, SchemaUploadRequest, SchemaValidateRequest, SessionCreateRequest,
-    SessionDeleteRequest, SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest,
-    SpaceListRequest, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest, StatementRetractRequest, StatementSupersedeRequest,
-    StatementTombstoneRequest, SubscribeRequest, TxnBeginRequest, UnlinkRequest,
+    LlmCredentialVerifyRequest, MaterializeProceduralRequest, MemoryFeedbackRequest,
+    MemoryGetRequest, MemoryHistoryRequest, MemoryInspectRequest, MemoryListRequest,
+    MemoryRelatedRequest, MemorySimilarRequest, MemorySpeakersRequest, MemorySupersedeRequest,
+    PlanRequest, QueryExplainRequest, QueryTraceRequest, ReasonRequest, RecallRequest,
+    ReceiptLookupRequest, ReextractRequest, RelationCreateRequest, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
+    RelationTombstoneRequest, RelationTraverseRequest, RestoreRequest, SchemaDropRequest,
+    SchemaGetRequest, SchemaListRequest, SchemaReplaceRequest, SchemaUploadRequest,
+    SchemaValidateRequest, SessionCreateRequest, SessionDeleteRequest, SessionGetRequest,
+    SessionListRequest, SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
+    SpaceStateRequest, SpaceStatusRequest, StatementCreateRequest, StatementGetRequest,
+    StatementHistoryRequest, StatementListRequest, StatementResolveConflictRequest,
+    StatementRetierRequest, StatementRetractRequest, StatementSupersedeRequest,
+    StatementTombstoneRequest, StatementVoidRequest, SubscribeRequest, TxnAbortRequest,
+    TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
 };
 
 /// A wire request that can be run on behalf of a tenant other than the one the
@@ -49,7 +60,7 @@ use brain_db_sdk::wire::types::{
 ///
 /// [`ResolvedCredential::scope`]: super::ResolvedCredential::scope
 pub trait Scoped {
-    /// Overwrite the request's `act_as` with the resolved identity.
+    /// Overwrite `act_as` with the resolved identity and preserve the request payload.
     fn set_act_as(&mut self, act_as: Option<ActAs>);
 }
 
@@ -65,21 +76,17 @@ macro_rules! impl_scoped {
     };
 }
 
-// Every `*Request` in the wire protocol that has an `act_as` field — all 53
-// of them. The protocol used to leave sixteen of the typed-graph and
-// introspection verbs without one, so this list was once a subset and those
-// verbs had to be refused outright for a hosted tenant.
+// Every wire request with an `act_as` field must be scoped. Hosted requests
+// without a selector run as the shared service principal.
 //
-// The two directions of drift are not equally protected, so it is worth being
-// precise about which is which. Naming a type here that has no `act_as` field
-// fails to compile, so that direction is safe. The reverse — a new request
-// type that grows an `act_as` and is not added here — compiles fine and makes
-// the verb silently run as the connection identity, which under the hosted
-// gateway means running as the service principal instead of the tenant.
-// Nothing catches that automatically today; adding a request type to the
-// protocol means revisiting this list.
+// Both directions of drift are caught. Naming a type here that has no
+// `act_as` field fails to compile. A type that grows an `act_as` and is not
+// named here fails `every_request_carrying_act_as_is_scoped` in
+// `tests/ports.rs`, which reads the SDK's wire types and this list and
+// refuses any request type present in the first and absent from the second.
 impl_scoped!(
     EncodeRequest,
+    EncodeVectorDirectRequest,
     EntityCreateRequest,
     EntityGetRequest,
     EntityListRequest,
@@ -88,8 +95,16 @@ impl_scoped!(
     GetCapabilitiesRequest,
     GraphFetchRequest,
     LinkRequest,
+    MemoryGetRequest,
+    MemoryHistoryRequest,
     MemoryInspectRequest,
     MemoryListRequest,
+    MemoryRelatedRequest,
+    MemorySimilarRequest,
+    MemorySpeakersRequest,
+    MemorySupersedeRequest,
+    RestoreRequest,
+    ReextractRequest,
     PlanRequest,
     ReasonRequest,
     RecallRequest,
@@ -106,15 +121,23 @@ impl_scoped!(
     SchemaValidateRequest,
     SessionCreateRequest,
     SessionDeleteRequest,
+    SessionGetRequest,
     SessionListRequest,
     SpaceCreateRequest,
     SpaceDeleteRequest,
     SpaceListRequest,
+    SpaceStateRequest,
+    SpaceStatusRequest,
+    ReceiptLookupRequest,
     StatementCreateRequest,
     StatementGetRequest,
     StatementListRequest,
     SubscribeRequest,
     TxnBeginRequest,
+    // Commit and abort restate the identity fixed at begin; Brain routes them
+    // to that (namespace, space) and refuses one the caller may not act as.
+    TxnCommitRequest,
+    TxnAbortRequest,
     UnlinkRequest,
     // The sixteen that gained a selector when the protocol grew one for them.
     EntityUpdateRequest,
@@ -133,9 +156,25 @@ impl_scoped!(
     QueryExplainRequest,
     QueryTraceRequest,
     MaterializeProceduralRequest,
-    EncodeVectorDirectRequest,
     LlmCredentialPutRequest,
     LlmCredentialGetRequest,
     LlmCredentialDeleteRequest,
     LlmCredentialVerifyRequest,
+    // Currency-moving statement verbs and the embedder-credential registry,
+    // each carrying a selector from the moment it entered the protocol.
+    StatementResolveConflictRequest,
+    StatementVoidRequest,
+    StatementRetierRequest,
+    EmbedCredentialPutRequest,
+    EmbedCredentialGetRequest,
+    EmbedCredentialDeleteRequest,
 );
+
+// A request whose fields are private keeps its bounds through its own setter.
+// `every_request_carrying_act_as_is_scoped` in `tests/ports.rs` accepts an
+// `impl Scoped for` here in place of a name in `impl_scoped!`.
+impl Scoped for MemoryFeedbackRequest {
+    fn set_act_as(&mut self, act_as: Option<ActAs>) {
+        Self::set_act_as(self, act_as);
+    }
+}
