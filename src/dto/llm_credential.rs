@@ -198,6 +198,90 @@ pub struct DeleteLlmCredentialDto {
     pub deleted: bool,
 }
 
+/// The result of an outbound provider check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmCredentialVerifyOutcome {
+    Ok,
+    Unauthorized,
+    NotFound,
+    Unreachable,
+    RefusedByPolicy,
+    TlsError,
+    Timeout,
+    RateLimited,
+}
+
+/// Provider check response.
+#[derive(Debug, Serialize)]
+pub struct LlmCredentialCheckDto {
+    pub status: LlmCredentialVerifyOutcome,
+    /// Whether the requested check definitively succeeded or failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid: Option<bool>,
+    /// Safe public detail when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub provider: String,
+}
+
+impl LlmCredentialCheckDto {
+    /// Construct a check result with derived validity.
+    pub fn new(
+        status: LlmCredentialVerifyOutcome,
+        provider: String,
+        reason: Option<String>,
+    ) -> Self {
+        use LlmCredentialVerifyOutcome as Outcome;
+        let valid = match status {
+            Outcome::Ok => Some(true),
+            Outcome::Unauthorized | Outcome::NotFound => Some(false),
+            _ => None,
+        };
+        Self {
+            status,
+            valid,
+            reason,
+            provider,
+        }
+    }
+
+    /// Project the result of Brain's check of the stored credential.
+    #[must_use]
+    pub fn from_verify(outcome: VerifyOutcome, provider: String) -> Self {
+        use LlmCredentialVerifyOutcome as Outcome;
+        let (status, reason) = match outcome {
+            VerifyOutcome::Ok => (Outcome::Ok, None),
+            VerifyOutcome::Unauthorized => (
+                Outcome::Unauthorized,
+                Some("the provider rejected the stored key"),
+            ),
+            VerifyOutcome::NotFound => (
+                Outcome::NotFound,
+                Some("the provider endpoint or stored model was not found"),
+            ),
+            VerifyOutcome::Unreachable => (
+                Outcome::Unreachable,
+                Some("the stored provider could not be reached"),
+            ),
+            VerifyOutcome::RefusedByPolicy => (
+                Outcome::RefusedByPolicy,
+                Some("the stored provider destination is refused by policy"),
+            ),
+            VerifyOutcome::TlsError => (
+                Outcome::TlsError,
+                Some("the provider TLS connection failed"),
+            ),
+            VerifyOutcome::Timeout => (Outcome::Timeout, Some("the provider check timed out")),
+            VerifyOutcome::RateLimited => (
+                Outcome::RateLimited,
+                Some("the provider rate limited the check"),
+            ),
+        };
+        Self::new(status, provider, reason.map(str::to_owned))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,89 +380,5 @@ mod tests {
             "{json}"
         );
         assert!(!json.contains("api_key"), "{json}");
-    }
-}
-
-/// The result of an outbound provider check.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmCredentialVerifyOutcome {
-    Ok,
-    Unauthorized,
-    NotFound,
-    Unreachable,
-    RefusedByPolicy,
-    TlsError,
-    Timeout,
-    RateLimited,
-}
-
-/// Provider check response.
-#[derive(Debug, Serialize)]
-pub struct LlmCredentialCheckDto {
-    pub status: LlmCredentialVerifyOutcome,
-    /// Whether the requested check definitively succeeded or failed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub valid: Option<bool>,
-    /// Safe public detail when available.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub provider: String,
-}
-
-impl LlmCredentialCheckDto {
-    /// Construct a check result with derived validity.
-    pub fn new(
-        status: LlmCredentialVerifyOutcome,
-        provider: String,
-        reason: Option<String>,
-    ) -> Self {
-        use LlmCredentialVerifyOutcome as Outcome;
-        let valid = match status {
-            Outcome::Ok => Some(true),
-            Outcome::Unauthorized | Outcome::NotFound => Some(false),
-            _ => None,
-        };
-        Self {
-            status,
-            valid,
-            reason,
-            provider,
-        }
-    }
-
-    /// Project the result of Brain's check of the stored credential.
-    #[must_use]
-    pub fn from_verify(outcome: VerifyOutcome, provider: String) -> Self {
-        use LlmCredentialVerifyOutcome as Outcome;
-        let (status, reason) = match outcome {
-            VerifyOutcome::Ok => (Outcome::Ok, None),
-            VerifyOutcome::Unauthorized => (
-                Outcome::Unauthorized,
-                Some("the provider rejected the stored key"),
-            ),
-            VerifyOutcome::NotFound => (
-                Outcome::NotFound,
-                Some("the provider endpoint or stored model was not found"),
-            ),
-            VerifyOutcome::Unreachable => (
-                Outcome::Unreachable,
-                Some("the stored provider could not be reached"),
-            ),
-            VerifyOutcome::RefusedByPolicy => (
-                Outcome::RefusedByPolicy,
-                Some("the stored provider destination is refused by policy"),
-            ),
-            VerifyOutcome::TlsError => (
-                Outcome::TlsError,
-                Some("the provider TLS connection failed"),
-            ),
-            VerifyOutcome::Timeout => (Outcome::Timeout, Some("the provider check timed out")),
-            VerifyOutcome::RateLimited => (
-                Outcome::RateLimited,
-                Some("the provider rate limited the check"),
-            ),
-        };
-        Self::new(status, provider, reason.map(str::to_owned))
     }
 }
