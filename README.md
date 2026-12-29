@@ -126,8 +126,9 @@ HTTP 422 (`validation.failed`). On recall, `assertion.time` describes the
 assertion that promoted a hit or exchange turn. A known time includes the
 bounds, precision and approximation, with a span or anchor when available.
 
-Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of` · `supersedes`.
+Edge kinds: `caused` · `followed_by` · `derived_from` · `similar_to` · `contradicts` · `supports` · `references` · `part_of` · `supersedes` · `continued_by`.
 `supersedes` points from the memory stating a newer value of a fact to the memory whose value it displaced; Brain also derives it when a memory's assertions are published.
+`continued_by` points from a memory to the next memory of its thread: the same subject's events, the same fact, or the same relation between the same two entities.
 
 Memory ids are decimal strings (they exceed the JS safe-integer range).
 
@@ -547,14 +548,32 @@ rejected key; terminal on the first failure), `unavailable` (a transient
 provider failure, retried until the stage ends `retry_exhausted`),
 `invalid_output`, `limit_exceeded` or `declined` (the provider served the call but
 the reply held no composition; the memory settles with no facts from that
-window). A compose refusal names its `reason` and the
-candidate `path`; time faults are admission diagnostics (`time_invalid_edtf`,
+window). A compose refusal is `{ reason, path, detail }`: its `reason`, the
+candidate `path`, and `detail`, present on every refusal and `null` for every
+reason but `invalid_reference`. An `invalid_reference` refusal's `detail` is
+`{ kind: "role", relation, slot, label, words, cause }` for a referring role
+whose name or description cannot designate its referent (`cause` `uncited`:
+words spelled nowhere the role may cite them from) or
+`{ kind: "link", relation, cause }` for a fact link naming no fact (`cause`
+`no_window_fact` or `no_prior_fact`); `relation` and `words` are present and
+`null` when the composer gave none. A completed compose stage also carries
+`opened` `{ rows, total, returned }`, at most 64 rows in every receipt form and
+never paged by inspect cursors: each row
+`{ ordinal, path, slot, label, key, words, cause }` is a referring role a decoded
+fact kept open, with `key` `name`, `description` or `null` (kept as its words),
+`words` the key's words else the role's words (`null` when it has none), and
+`cause` `no_agent`, `no_identity`, `contradicted`, `no_referent` or
+`no_members`. Time faults are admission diagnostics (`time_invalid_edtf`,
 `time_precision_mismatch`, `time_duration_mismatch`,
 `time_actual_after_created_at`, `time_unsplit_range`,
 `time_year_from_reference`, `time_invalid_recurrence` for a proposed rule that
 is not RFC 5545, dropped while the time keeps its value, and
 `time_recurring_point` for one calendar day given for a repeating time, dropped
-while the time keeps its rule), not compose refusals. A participant value given
+while the time keeps its rule), not compose refusals. An admit outcome's
+`disposition` is `{ admitted: id }` or `{ dropped: reason }`; the reason
+`self_relation` drops a fact whose two entity-valued roles bind the same entity
+from the same cited words, and it counts in the space's `refused_facts`; a
+reason outside the closed set is refused as an engine error. A participant value given
 without a quote that names nothing the memory or its source says is left out
 with the admission diagnostic `ungrounded_value` at `facts[i].roles[j].value`.
 A fact another affirmed fact links to with `corrects` or `instead_of` is the
@@ -591,9 +610,16 @@ values no source statement denies. The compose refusal `speech_act` at
 `facts[i]` refuses a fact that is only the turn's speech act; it is stored as
 neither statement nor edge. A role that refers to the speaker,
 addressee, reader, speaker group or narrator binds to the agent the source
-context declares; with none declared the role is left out with the admission
-diagnostic `unresolved_reference` at `facts[i].roles[j]`, and it never
-creates an entity.
+context declares; with none declared the role is kept open with `cause`
+`no_agent` in the compose stage's `opened` rows. A role labelled as such an
+agent that also carries a name or a description keeps the fact: the label
+decides who the role is, and the extra field is ignored with the admission
+diagnostic `agent_designation_ignored` at `facts[i].roles[j].name` or
+`facts[i].roles[j].description`. A role's claim that its words name another
+filler of its fact is dropped and the fact kept with the admission diagnostic
+`same_as_malformed` (it names no single filler, or its words are not quoted or
+not name-sized) or `same_as_no_entity` (it names a filler that bound no
+entity), both at `facts[i].roles[j].same_as`.
 
 History entries carry `at` (record time in Unix nanoseconds, a JSON number),
 `change` and, when present, `object_id` (UUID), `by_memory` (decimal memory ID)
@@ -909,7 +935,7 @@ conversation's memories inside it. Space state reads require the caller's own sp
 | `POST` | `/v1/spaces` | — | `{ space, created, created_at_unix_nanos, last_active_unix_nanos, memory_count, session_count }` — idempotent; also creates the caller's namespace when it does not exist yet |
 | `GET` | `/v1/spaces` | `limit?` (1–1000, default 50), `cursor?` | `{ data, meta: { next_cursor?, cross_shard_complete } }` — one cursor page; `cross_shard_complete` is false when a shard did not answer |
 | `GET` | `/v1/spaces/{space}/state` | — | `{ counts, by_kind, stored_bytes, stats_epoch }` — space census and logical storage sizes |
-| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, quiescent, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, links_pending, auto_edges_pending, temporal_edges_pending, consolidation_pending, failed_writes, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `quiescent` is true when every write is settled and no derivation stage has work queued or in flight, consolidation and schema re-derivation included; only work started by a later write or schema change makes it false again. `links_pending` counts memories queued for their similarity and temporal links; `consolidation_pending` counts memories queued for consolidation, including those a running pass holds until it commits. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
+| `GET` | `/v1/spaces/{space}/status` | — | `{ accepted_write_lsn, settled_through_lsn, settled, quiescent, embedding_pending, extraction_pending, entity_resolution_pending, statement_indexing_pending, lexical_publication_pending, statement_vectors_queued, statement_vectors_in_flight, links_pending, auto_edges_pending, temporal_edges_pending, consolidation_pending, failed_writes, open_references, ambiguous_references, unkeyed_references, refused_facts, first_failure, latest_failure, schema_rederivation, processing_lag, processing_lag_budget }` — write settlement and pipeline counters, plus the active schema generation's `schema_rederivation` progress. `quiescent` is true when every write is settled and no derivation stage has work queued or in flight, consolidation and schema re-derivation included; only work started by a later write or schema change makes it false again. `links_pending` counts memories queued for their similarity and temporal links; `consolidation_pending` counts memories queued for consolidation, including those a running pass holds until it commits. `open_references` counts open entities waiting under the identity keys their referring roles carried (each resolves whenever identity arrives for one of its keys), `ambiguous_references` counts open references with a review proposal pending against the confirmed entities holding their key, `unkeyed_references` counts referring roles kept as their words because they carry no key any identity could resolve (they never become entities and close only when the memory is republished without them or forgotten), and `refused_facts` counts facts refused when they were composed, such as a malformed extraction or a fact admission drops as a `self_relation`; none of the four holds back `settled` or `quiescent`, and refused facts are not failed writes. `processing_lag` counts memories queued for embedding and extraction; `processing_lag_budget` is the lag the space may reach before new writes wait for it to drain. LSNs and `schema_rederivation` counters are decimal strings; pipeline counters are JSON numbers |
 | `DELETE` | `/v1/spaces` | — | `{ space, existed, memories_forgotten }` — **erases the caller's own space** — there is no id to pass |
 
 `GET /v1/sessions`, `GET /v1/spaces`, `GET /v1/entity-types` and
@@ -1029,6 +1055,11 @@ malformed filter list is `400 request.malformed`.
 | `live_lagged` | journal cursor already reached | `{ missed }` — live business events the reader lost by falling behind the live feed; the journal lost nothing and the live feed has no replay, so refetch the affected state |
 | `closed` | — | `{ final_cursor, reason }` — the last forwarded journal cursor (or `null`) and `unsubscribed`, `ended` or `error` |
 | unnamed (`message`) | — | `{ event_type, memory_id?, session_id, text, kind, salience, timestamp_unix_nanos, lsn, graph?, edge? }` — a change event |
+
+An event carrying an engine value outside the feed's contract (a statement
+kind, edge kind, edge end kind or edge origin the engine does not define) is
+an engine fault: it is not forwarded, and the feed ends with `closed` reason
+`error`, as when an event cannot be decoded. The value is never sent.
 
 Memory IDs, `session_id`, `lsn`, `position`, `write_lsn`, `attempt`,
 `first_missed`, `last_missed`, `missed` and `superseded_by` are decimal strings. `member` is a JSON number. A lifecycle

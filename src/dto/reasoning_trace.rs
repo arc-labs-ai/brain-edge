@@ -22,7 +22,7 @@ use brain_db_sdk::wire::types::{
 };
 use serde_json::{Value, json};
 
-use super::graph::edge_kind_str;
+use super::edge_kind::EdgeKindName;
 
 /// Which search of a PLAN visited a node: `forward` from the start, `backward`
 /// from the goal, or `unknown`.
@@ -124,7 +124,7 @@ fn reason_trace_edge_candidate_json(e: &ReasonTraceEdgeCandidate) -> Value {
     json!({
         "memory_id": e.memory_id.to_string(),
         "text": e.text,
-        "edge_kind": edge_kind_str(e.edge_kind),
+        "edge_kind": EdgeKindName::of(e.edge_kind),
         "depth": e.depth,
         "from_memory_id": e.from_memory_id.to_string(),
         "raw_score": e.raw_score,

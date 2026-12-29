@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 
-use super::{hex_decode, hex_encode};
+use super::bounds::CountBound;
+use crate::wire_text::Hex;
 
 /// One structured parse-or-validate diagnostic.
 #[derive(Debug, Serialize)]
@@ -559,9 +560,10 @@ impl ListSchemasQuery {
     pub fn to_request(&self, namespace: &str) -> Result<SchemaListRequest, String> {
         Ok(SchemaListRequest {
             namespace: namespace.to_owned(),
-            limit: super::bounded("limit", self.limit, DEFAULT_SCHEMA_PAGE, MAX_SCHEMA_PAGE)?,
+            limit: CountBound::new("limit", DEFAULT_SCHEMA_PAGE, MAX_SCHEMA_PAGE)
+                .resolve(self.limit)?,
             cursor: match self.cursor.as_deref() {
-                Some(c) => hex_decode(c)?,
+                Some(c) => Hex::decode(c)?,
                 None => Vec::new(),
             },
             act_as: None,
@@ -604,7 +606,7 @@ impl ListSchemasResponseDto {
         let next_cursor = frames
             .last()
             .filter(|f| !f.next_cursor.is_empty())
-            .map(|f| hex_encode(&f.next_cursor));
+            .map(|f| Hex::encode(&f.next_cursor));
         Self {
             namespace,
             items: frames

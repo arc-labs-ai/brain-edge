@@ -151,6 +151,13 @@
           "name": "path",
           "serde": {},
           "shape": "string"
+        },
+        {
+          "name": "detail",
+          "serde": {
+            "deserialize_with": "present"
+          },
+          "shape": "opt(RefusalDetail)"
         }
       ],
       "serde": {
@@ -365,6 +372,53 @@
           "shape": "int"
         }
       ]
+    },
+    "OpenedRoleView": {
+      "fields": [
+        {
+          "name": "ordinal",
+          "serde": {},
+          "shape": "int"
+        },
+        {
+          "name": "path",
+          "serde": {},
+          "shape": "string"
+        },
+        {
+          "name": "slot",
+          "serde": {},
+          "shape": "StructuralSlot"
+        },
+        {
+          "name": "label",
+          "serde": {},
+          "shape": "ReferenceLabelView"
+        },
+        {
+          "name": "key",
+          "serde": {
+            "deserialize_with": "present"
+          },
+          "shape": "opt(ReferentKey)"
+        },
+        {
+          "name": "words",
+          "serde": {
+            "deserialize_with": "present"
+          },
+          "shape": "opt(string)"
+        },
+        {
+          "name": "cause",
+          "serde": {},
+          "shape": "PlacementFailure"
+        }
+      ],
+      "serde": {
+        "deny_unknown_fields": true
+      },
+      "source": "assertion"
     },
     "QuantitySpans": {
       "fields": [
@@ -873,13 +927,19 @@
           "name": "ReplacedValueDenied"
         },
         {
-          "name": "UnresolvedReference"
+          "name": "AgentDesignationIgnored"
         },
         {
           "name": "TimeInvalidRecurrence"
         },
         {
           "name": "TimeRecurringPoint"
+        },
+        {
+          "name": "SameAsMalformed"
+        },
+        {
+          "name": "SameAsNoEntity"
         }
       ]
     },
@@ -928,6 +988,9 @@
         },
         {
           "name": "InvalidQuantityReference"
+        },
+        {
+          "name": "SelfRelation"
         }
       ]
     },
@@ -1183,6 +1246,17 @@
         }
       ]
     },
+    "DesignationFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Uncited"
+        }
+      ]
+    },
     "DetectFailure": {
       "serde": {
         "rename_all": "snake_case"
@@ -1366,6 +1440,20 @@
             }
           ],
           "name": "Unknown"
+        }
+      ]
+    },
+    "LinkFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "NoWindowFact"
+        },
+        {
+          "name": "NoPriorFact"
         }
       ]
     },
@@ -1682,6 +1770,29 @@
         },
         {
           "name": "KindMismatch"
+        }
+      ]
+    },
+    "PlacementFailure": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "NoAgent"
+        },
+        {
+          "name": "NoIdentity"
+        },
+        {
+          "name": "Contradicted"
+        },
+        {
+          "name": "NoReferent"
+        },
+        {
+          "name": "NoMembers"
         }
       ]
     },
@@ -2225,6 +2336,81 @@
         },
         {
           "name": "Generic"
+        }
+      ]
+    },
+    "ReferentKey": {
+      "serde": {
+        "rename_all": "snake_case"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "name": "Name"
+        },
+        {
+          "name": "Description"
+        }
+      ]
+    },
+    "RefusalDetail": {
+      "serde": {
+        "deny_unknown_fields": true,
+        "rename_all": "snake_case",
+        "tag": "kind"
+      },
+      "source": "assertion",
+      "variants": [
+        {
+          "fields": [
+            {
+              "name": "relation",
+              "serde": {
+                "deserialize_with": "present"
+              },
+              "shape": "opt(string)"
+            },
+            {
+              "name": "slot",
+              "serde": {},
+              "shape": "StructuralSlot"
+            },
+            {
+              "name": "label",
+              "serde": {},
+              "shape": "ReferenceLabelView"
+            },
+            {
+              "name": "words",
+              "serde": {
+                "deserialize_with": "present"
+              },
+              "shape": "opt(string)"
+            },
+            {
+              "name": "cause",
+              "serde": {},
+              "shape": "DesignationFailure"
+            }
+          ],
+          "name": "Role"
+        },
+        {
+          "fields": [
+            {
+              "name": "relation",
+              "serde": {
+                "deserialize_with": "present"
+              },
+              "shape": "opt(string)"
+            },
+            {
+              "name": "cause",
+              "serde": {},
+              "shape": "LinkFailure"
+            }
+          ],
+          "name": "Link"
         }
       ]
     },

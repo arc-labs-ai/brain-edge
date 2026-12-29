@@ -25,6 +25,7 @@ pub mod port;
 pub mod provider;
 pub mod state;
 pub mod wire_proxy;
+mod wire_text;
 
 pub use config::EdgeConfig;
 pub use error::ApiError;

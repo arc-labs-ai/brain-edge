@@ -17,13 +17,16 @@ use brain_db_sdk::wire::types::{
     LifecycleState, LiveLaggedEvent, Polarity, RestoredEvent, SubscribeRequest, SubscriptionCursor,
     SubscriptionEvent, SubscriptionFilter, SupersededEvent,
 };
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
+use crate::wire_text::{MemoryIdText, UuidText};
 
-use super::graph::edge_kind_str;
+use super::DecimalU64;
+use super::edge_kind::EdgeKindName;
 use super::memory::MemoryKindDto;
-use super::{DecimalU64, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
 
 /// Default inflight budget when the caller does not say. Bounds how far ahead
 /// Brain may run of a slow reader.
@@ -75,8 +78,12 @@ impl SubscribeQuery {
         })
         .map_err(ApiError::bad_request)?;
         let kinds = csv(self.kinds.as_ref(), memory_kind).map_err(ApiError::bad_request)?;
-        let memory_ids =
-            csv(self.memories.as_ref(), parse_memory_id).map_err(ApiError::bad_request)?;
+        let memory_ids = csv(self.memories.as_ref(), |id| {
+            MemoryIdText::parse(id)
+                .map(MemoryIdText::wire)
+                .map_err(String::from)
+        })
+        .map_err(ApiError::bad_request)?;
         let (cursor_field, cursor) = match resume_from {
             Some(value) => ("Last-Event-ID", Some(value)),
             None => ("from_cursor", self.from_cursor.as_deref()),
@@ -118,7 +125,7 @@ fn parse_cursor(value: &str) -> Result<SubscriptionCursor, String> {
         return Err(INVALID.into());
     }
     let cursor = SubscriptionCursor {
-        generation: parse_uuid(generation).map_err(|_| INVALID)?,
+        generation: UuidText::parse(generation).map_err(|_| INVALID)?.bytes(),
         position: position.parse().map_err(|_| INVALID)?,
     };
     if format_cursor(cursor) != value {
@@ -128,8 +135,45 @@ fn parse_cursor(value: &str) -> Result<SubscriptionCursor, String> {
 }
 
 pub fn format_cursor(cursor: SubscriptionCursor) -> String {
-    format!("{}:{}", uuid_string(&cursor.generation), cursor.position)
+    format!(
+        "{}:{}",
+        UuidText::render(&cursor.generation),
+        cursor.position
+    )
 }
+
+/// A change event carried a value outside the set the engine's contract
+/// defines. The event is an engine fault: it is never rendered, and the value
+/// never reaches the subscriber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnrecognisedEngineValue {
+    field: &'static str,
+    raw: u8,
+}
+
+impl UnrecognisedEngineValue {
+    const fn new(field: &'static str, raw: u8) -> Self {
+        Self { field, raw }
+    }
+
+    /// The event field that carried the value.
+    pub const fn field(&self) -> &'static str {
+        self.field
+    }
+
+    /// The value the engine sent, for the operator's log only.
+    pub const fn raw(&self) -> u8 {
+        self.raw
+    }
+}
+
+impl fmt::Display for UnrecognisedEngineValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the engine sent an unrecognised `{}`", self.field)
+    }
+}
+
+impl std::error::Error for UnrecognisedEngineValue {}
 
 /// The snake_case label of a business event type.
 fn event_type_str(t: EventType) -> &'static str {
@@ -252,72 +296,74 @@ pub enum GraphEventDto {
     },
 }
 
-impl From<GraphEventPayload> for GraphEventDto {
-    fn from(p: GraphEventPayload) -> Self {
-        match p {
+impl TryFrom<GraphEventPayload> for GraphEventDto {
+    type Error = UnrecognisedEngineValue;
+
+    fn try_from(p: GraphEventPayload) -> Result<Self, Self::Error> {
+        Ok(match p {
             GraphEventPayload::EntityCreated(e) => Self::EntityCreated {
-                entity_id: uuid_string(&e.entity_id),
+                entity_id: UuidText::render(&e.entity_id),
                 entity_type_id: e.entity_type_id,
                 canonical_name: e.canonical_name,
             },
             GraphEventPayload::EntityUpdated(e) => Self::EntityUpdated {
-                entity_id: uuid_string(&e.entity_id),
+                entity_id: UuidText::render(&e.entity_id),
                 entity_type_id: e.entity_type_id,
                 canonical_name: e.canonical_name,
                 embedding_version_changed: e.embedding_version_changed,
             },
             GraphEventPayload::EntityRenamed(e) => Self::EntityRenamed {
-                entity_id: uuid_string(&e.entity_id),
+                entity_id: UuidText::render(&e.entity_id),
                 old_canonical_name: e.old_canonical_name,
                 new_canonical_name: e.new_canonical_name,
                 old_moved_to_alias: e.old_moved_to_alias,
             },
             GraphEventPayload::EntityMerged(e) => Self::EntityMerged {
-                survivor: uuid_string(&e.survivor),
-                merged: uuid_string(&e.merged),
-                audit_id: uuid_string(&e.audit_id),
+                survivor: UuidText::render(&e.survivor),
+                merged: UuidText::render(&e.merged),
+                audit_id: UuidText::render(&e.audit_id),
                 confidence: e.confidence,
                 statements_rerouted: e.statements_rerouted,
                 relations_rerouted: e.relations_rerouted,
             },
             GraphEventPayload::EntityUnmerged(e) => Self::EntityUnmerged {
-                restored_entity_id: uuid_string(&e.restored_entity_id),
-                from_survivor: uuid_string(&e.from_survivor),
-                audit_id: uuid_string(&e.audit_id),
+                restored_entity_id: UuidText::render(&e.restored_entity_id),
+                from_survivor: UuidText::render(&e.from_survivor),
+                audit_id: UuidText::render(&e.audit_id),
             },
             GraphEventPayload::EntityTombstoned(e) => Self::EntityTombstoned {
-                entity_id: uuid_string(&e.entity_id),
+                entity_id: UuidText::render(&e.entity_id),
                 reason: e.reason,
             },
             GraphEventPayload::StatementCreated(e) => Self::StatementCreated {
-                statement_id: uuid_string(&e.statement_id),
-                kind: statement_kind_name(e.kind),
-                subject: uuid_string(&e.subject),
+                statement_id: UuidText::render(&e.statement_id),
+                kind: statement_kind_name(e.kind)?,
+                subject: UuidText::render(&e.subject),
                 predicate: e.predicate,
                 confidence: e.confidence,
                 polarity: e.polarity,
             },
             GraphEventPayload::StatementSuperseded(e) => Self::StatementSuperseded {
-                old_statement_id: uuid_string(&e.old_statement_id),
-                new_statement_id: uuid_string(&e.new_statement_id),
-                chain_root: uuid_string(&e.chain_root),
+                old_statement_id: UuidText::render(&e.old_statement_id),
+                new_statement_id: UuidText::render(&e.new_statement_id),
+                chain_root: UuidText::render(&e.chain_root),
             },
             GraphEventPayload::StatementTombstoned(e) => Self::StatementTombstoned {
-                statement_id: uuid_string(&e.statement_id),
+                statement_id: UuidText::render(&e.statement_id),
                 reason: e.reason,
             },
             GraphEventPayload::RelationCreated(e) => Self::RelationCreated {
-                relation_id: uuid_string(&e.relation_id),
+                relation_id: UuidText::render(&e.relation_id),
                 relation_type: e.relation_type,
-                from: uuid_string(&e.from),
-                to: uuid_string(&e.to),
+                from: UuidText::render(&e.from),
+                to: UuidText::render(&e.to),
             },
             GraphEventPayload::RelationSuperseded(e) => Self::RelationSuperseded {
-                old_relation_id: uuid_string(&e.old_relation_id),
-                new_relation_id: uuid_string(&e.new_relation_id),
+                old_relation_id: UuidText::render(&e.old_relation_id),
+                new_relation_id: UuidText::render(&e.new_relation_id),
             },
             GraphEventPayload::RelationTombstoned(e) => Self::RelationTombstoned {
-                relation_id: uuid_string(&e.relation_id),
+                relation_id: UuidText::render(&e.relation_id),
                 reason: e.reason,
             },
             GraphEventPayload::SchemaUpdated(e) => Self::SchemaUpdated {
@@ -325,23 +371,24 @@ impl From<GraphEventPayload> for GraphEventDto {
                 from_version: e.from_version,
                 to_version: e.to_version,
             },
-        }
+        })
     }
 }
 
 /// The 1-based statement-kind byte a `statement_created` event carries, named
-/// as a statement read names it.
-fn statement_kind_name(raw: u8) -> &'static str {
-    match raw {
+/// as a statement read names it. Bytes above the built-in kinds are custom
+/// kinds; `0` names no kind and is an engine fault.
+fn statement_kind_name(raw: u8) -> Result<&'static str, UnrecognisedEngineValue> {
+    Ok(match raw {
+        0 => return Err(UnrecognisedEngineValue::new("statement kind", raw)),
         1 => "fact",
         2 => "preference",
         3 => "event",
         4 => "attribute",
         5 => "relation",
         6 => "directive",
-        0 => "unknown",
         _ => "custom",
-    }
+    })
 }
 
 /// What an end of a memory-graph edge is.
@@ -350,16 +397,16 @@ fn statement_kind_name(raw: u8) -> &'static str {
 pub enum EdgeEndKindDto {
     Memory,
     Entity,
-    /// An end this edge does not recognise.
-    Unknown,
 }
 
-impl From<u8> for EdgeEndKindDto {
-    fn from(raw: u8) -> Self {
+impl TryFrom<u8> for EdgeEndKindDto {
+    type Error = UnrecognisedEngineValue;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
         match raw {
-            0 => Self::Memory,
-            1 => Self::Entity,
-            _ => Self::Unknown,
+            0 => Ok(Self::Memory),
+            1 => Ok(Self::Entity),
+            _ => Err(UnrecognisedEngineValue::new("edge end kind", raw)),
         }
     }
 }
@@ -369,8 +416,8 @@ impl EdgeEndKindDto {
     /// entity id a UUID.
     fn id(self, raw: &[u8; 16]) -> String {
         match self {
-            Self::Memory => mem_id_decimal(raw),
-            Self::Entity | Self::Unknown => uuid_string(raw),
+            Self::Memory => MemoryIdText::render(raw),
+            Self::Entity => UuidText::render(raw),
         }
     }
 }
@@ -381,41 +428,43 @@ impl EdgeEndKindDto {
 pub enum EdgeOriginDto {
     Explicit,
     AutoDerived,
-    /// An origin this edge does not recognise.
-    Unknown,
 }
 
-impl From<u8> for EdgeOriginDto {
-    fn from(raw: u8) -> Self {
+impl TryFrom<u8> for EdgeOriginDto {
+    type Error = UnrecognisedEngineValue;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
         match raw {
-            0 => Self::Explicit,
-            1 => Self::AutoDerived,
-            _ => Self::Unknown,
+            0 => Ok(Self::Explicit),
+            1 => Ok(Self::AutoDerived),
+            _ => Err(UnrecognisedEngineValue::new("edge origin", raw)),
         }
     }
 }
 
 /// The name of an edge event's kind: a memory↔memory link name
-/// (`caused` … `supersedes`), `mentions`, or `relation` for a typed relation,
-/// whose type is `relation_type_id`.
-fn edge_event_kind(tag: u8, byte: u8) -> &'static str {
-    match tag {
+/// (`caused` … `continued_by`), `mentions`, or `relation` for a typed relation,
+/// whose type is `relation_type_id`. A tag or link byte outside those is an
+/// engine fault.
+fn edge_event_kind(tag: u8, byte: u8) -> Result<&'static str, UnrecognisedEngineValue> {
+    Ok(match tag {
         0 => match byte {
-            0 => edge_kind_str(EdgeKindWire::Caused),
-            1 => edge_kind_str(EdgeKindWire::FollowedBy),
-            2 => edge_kind_str(EdgeKindWire::DerivedFrom),
-            3 => edge_kind_str(EdgeKindWire::SimilarTo),
-            4 => edge_kind_str(EdgeKindWire::Contradicts),
-            5 => edge_kind_str(EdgeKindWire::Supports),
-            6 => edge_kind_str(EdgeKindWire::References),
-            7 => edge_kind_str(EdgeKindWire::PartOf),
-            8 => edge_kind_str(EdgeKindWire::Supersedes),
-            _ => "unknown",
+            0 => EdgeKindName::of(EdgeKindWire::Caused),
+            1 => EdgeKindName::of(EdgeKindWire::FollowedBy),
+            2 => EdgeKindName::of(EdgeKindWire::DerivedFrom),
+            3 => EdgeKindName::of(EdgeKindWire::SimilarTo),
+            4 => EdgeKindName::of(EdgeKindWire::Contradicts),
+            5 => EdgeKindName::of(EdgeKindWire::Supports),
+            6 => EdgeKindName::of(EdgeKindWire::References),
+            7 => EdgeKindName::of(EdgeKindWire::PartOf),
+            8 => EdgeKindName::of(EdgeKindWire::Supersedes),
+            9 => EdgeKindName::of(EdgeKindWire::ContinuedBy),
+            _ => return Err(UnrecognisedEngineValue::new("edge kind", byte)),
         },
         1 => "mentions",
         2 => "relation",
-        _ => "unknown",
-    }
+        _ => return Err(UnrecognisedEngineValue::new("edge kind tag", tag)),
+    })
 }
 
 /// A memory-graph edge event.
@@ -429,7 +478,7 @@ pub struct EdgeEventDto {
     pub to_id: String,
     /// `caused` | `followed_by` | `derived_from` | `similar_to` |
     /// `contradicts` | `supports` | `references` | `part_of` | `supersedes` |
-    /// `mentions` | `relation` | `unknown`.
+    /// `continued_by` | `mentions` | `relation`.
     pub kind: &'static str,
     pub relation_type_id: Option<u32>,
     pub weight: f32,
@@ -438,22 +487,24 @@ pub struct EdgeEventDto {
     pub origin: EdgeOriginDto,
 }
 
-impl From<EdgeEventPayload> for EdgeEventDto {
-    fn from(e: EdgeEventPayload) -> Self {
-        let from_kind = EdgeEndKindDto::from(e.from_kind);
-        let to_kind = EdgeEndKindDto::from(e.to_kind);
-        Self {
+impl TryFrom<EdgeEventPayload> for EdgeEventDto {
+    type Error = UnrecognisedEngineValue;
+
+    fn try_from(e: EdgeEventPayload) -> Result<Self, Self::Error> {
+        let from_kind = EdgeEndKindDto::try_from(e.from_kind)?;
+        let to_kind = EdgeEndKindDto::try_from(e.to_kind)?;
+        Ok(Self {
             from_kind,
             from_id: from_kind.id(&e.from_id),
             to_kind,
             to_id: to_kind.id(&e.to_id),
-            kind: edge_event_kind(e.edge_kind_tag, e.edge_kind_byte),
+            kind: edge_event_kind(e.edge_kind_tag, e.edge_kind_byte)?,
             relation_type_id: e.relation_type_id,
             weight: e.weight,
-            relation_id: e.relation_id.as_ref().map(uuid_string),
-            superseded_relation_id: e.superseded_relation_id.as_ref().map(uuid_string),
-            origin: EdgeOriginDto::from(e.origin),
-        }
+            relation_id: e.relation_id.as_ref().map(UuidText::render),
+            superseded_relation_id: e.superseded_relation_id.as_ref().map(UuidText::render),
+            origin: EdgeOriginDto::try_from(e.origin)?,
+        })
     }
 }
 
@@ -480,8 +531,12 @@ pub struct SubscriptionEventDto {
 
 impl SubscriptionEventDto {
     /// The feed body of a business event.
-    pub fn from_business(e: SubscriptionEvent) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// The event's graph or edge detail carries a value outside the engine's
+    /// contract; the event is an engine fault and is not rendered.
+    pub fn from_business(e: SubscriptionEvent) -> Result<Self, UnrecognisedEngineValue> {
+        Ok(Self {
             event_type: event_type_str(e.event_type),
             memory_id: e.memory_id.map(|id| id.to_string()),
             session_id: crate::dto::session::row_session_id(e.session_id),
@@ -490,9 +545,9 @@ impl SubscriptionEventDto {
             salience: e.salience,
             timestamp_unix_nanos: e.timestamp_unix_nanos,
             lsn: e.lsn.to_string(),
-            graph: e.graph_payload.map(GraphEventDto::from),
-            edge: e.edge_payload.map(EdgeEventDto::from),
-        }
+            graph: e.graph_payload.map(GraphEventDto::try_from).transpose()?,
+            edge: e.edge_payload.map(EdgeEventDto::try_from).transpose()?,
+        })
     }
 }
 
@@ -620,7 +675,7 @@ impl From<LifecycleObligation> for LifecycleObligationDto {
     fn from(obligation: LifecycleObligation) -> Self {
         Self {
             stage: lifecycle_stage_str(obligation.stage),
-            item: uuid_string(&obligation.item),
+            item: UuidText::render(&obligation.item),
             token: obligation.token.to_string(),
         }
     }
@@ -875,7 +930,7 @@ mod subscribe_tests {
 
     #[test]
     fn feed_ids_and_lsn_are_decimal_strings() {
-        let dto = SubscriptionEventDto::from_business(event(EventType::Encoded));
+        let dto = SubscriptionEventDto::from_business(event(EventType::Encoded)).unwrap();
         assert_eq!(dto.memory_id, Some(u128::MAX.to_string()));
         assert_eq!(dto.event_type, "encoded");
         let json = serde_json::to_value(dto).unwrap();
@@ -923,7 +978,8 @@ mod subscribe_tests {
 
         let mut event = event(EventType::Lagged);
         event.memory_id = None;
-        let json = serde_json::to_value(SubscriptionEventDto::from_business(event)).unwrap();
+        let json =
+            serde_json::to_value(SubscriptionEventDto::from_business(event).unwrap()).unwrap();
         assert!(json.get("memory_id").is_none());
     }
 
@@ -1000,7 +1056,7 @@ mod subscribe_tests {
             entity_type_id: 1,
             canonical_name: "Ada".into(),
         }));
-        let json = serde_json::to_value(SubscriptionEventDto::from_business(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         // Tagged by `type`, with the variant's own fields beside it — a
         // subscriber acts on these ids, so they are mapped rather than
         // handed over as an untyped blob.
@@ -1021,11 +1077,48 @@ mod subscribe_tests {
             confidence: 0.9,
             polarity: Polarity::Negative,
         }));
-        let json = serde_json::to_value(SubscriptionEventDto::from_business(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         assert_eq!(json["graph"]["kind"], "preference");
         assert_eq!(json["graph"]["polarity"], "negative");
-        assert_eq!(statement_kind_name(0), "unknown");
-        assert_eq!(statement_kind_name(9), "custom");
+    }
+
+    #[test]
+    fn every_statement_kind_byte_is_named_and_zero_is_an_engine_fault() {
+        for (raw, name) in [
+            (1, "fact"),
+            (2, "preference"),
+            (3, "event"),
+            (4, "attribute"),
+            (5, "relation"),
+            (6, "directive"),
+            (7, "custom"),
+            (u8::MAX, "custom"),
+        ] {
+            assert_eq!(statement_kind_name(raw), Ok(name), "statement kind {raw}");
+        }
+        assert_eq!(
+            statement_kind_name(0),
+            Err(UnrecognisedEngineValue::new("statement kind", 0))
+        );
+    }
+
+    #[test]
+    fn a_statement_created_event_without_a_kind_is_refused_not_rendered() {
+        let mut e = event(EventType::StatementCreated);
+        e.graph_payload = Some(GraphEventPayload::StatementCreated(StatementCreatedEvent {
+            statement_id: [3u8; 16],
+            kind: 0,
+            subject: [4u8; 16],
+            predicate: "brain:prefers".into(),
+            confidence: 0.9,
+            polarity: Polarity::Positive,
+        }));
+        let fault = SubscriptionEventDto::from_business(e).unwrap_err();
+        assert_eq!(fault.field(), "statement kind");
+        assert!(
+            !fault.to_string().contains('0'),
+            "the subscriber-facing text never carries the engine's value"
+        );
     }
 
     #[test]
@@ -1046,7 +1139,7 @@ mod subscribe_tests {
             superseded_relation_id: None,
             origin: 1,
         });
-        let json = serde_json::to_value(SubscriptionEventDto::from_business(e)).unwrap();
+        let json = serde_json::to_value(SubscriptionEventDto::from_business(e).unwrap()).unwrap();
         let edge = &json["edge"];
         assert_eq!(edge["from_kind"], "memory");
         assert_eq!(edge["from_id"], "42", "a memory end is a decimal memory id");
@@ -1056,20 +1149,116 @@ mod subscribe_tests {
         assert_eq!(edge["origin"], "auto_derived");
         assert!(edge.get("edge_kind_tag").is_none() && edge.get("edge_kind_byte").is_none());
 
-        assert_eq!(edge_event_kind(0, 1), "followed_by");
-        assert_eq!(edge_event_kind(0, 8), "supersedes");
-        assert_eq!(edge_event_kind(2, 9), "relation");
-        assert_eq!(edge_event_kind(0, 99), "unknown");
-        assert_eq!(edge_event_kind(7, 0), "unknown");
-        assert_eq!(EdgeOriginDto::from(0), EdgeOriginDto::Explicit);
-        assert_eq!(EdgeEndKindDto::from(4), EdgeEndKindDto::Unknown);
+        assert_eq!(EdgeOriginDto::try_from(0), Ok(EdgeOriginDto::Explicit));
+        assert_eq!(EdgeOriginDto::try_from(1), Ok(EdgeOriginDto::AutoDerived));
+        assert_eq!(EdgeEndKindDto::try_from(0), Ok(EdgeEndKindDto::Memory));
+        assert_eq!(EdgeEndKindDto::try_from(1), Ok(EdgeEndKindDto::Entity));
+    }
+
+    #[test]
+    fn every_edge_kind_tag_and_link_byte_is_named() {
+        for (byte, name) in [
+            (0, "caused"),
+            (1, "followed_by"),
+            (2, "derived_from"),
+            (3, "similar_to"),
+            (4, "contradicts"),
+            (5, "supports"),
+            (6, "references"),
+            (7, "part_of"),
+            (8, "supersedes"),
+            (9, "continued_by"),
+        ] {
+            assert_eq!(edge_event_kind(0, byte), Ok(name), "link byte {byte}");
+        }
+        assert_eq!(edge_event_kind(1, 0), Ok("mentions"));
+        assert_eq!(edge_event_kind(2, 9), Ok("relation"));
+    }
+
+    #[test]
+    fn an_edge_kind_outside_the_contract_is_an_engine_fault() {
+        for byte in [10, 99, u8::MAX] {
+            assert_eq!(
+                edge_event_kind(0, byte),
+                Err(UnrecognisedEngineValue::new("edge kind", byte)),
+                "link byte {byte}"
+            );
+        }
+        for tag in [3, 7, u8::MAX] {
+            assert_eq!(
+                edge_event_kind(tag, 0),
+                Err(UnrecognisedEngineValue::new("edge kind tag", tag)),
+                "tag {tag}"
+            );
+        }
+        for raw in [2, 4, u8::MAX] {
+            assert_eq!(
+                EdgeEndKindDto::try_from(raw),
+                Err(UnrecognisedEngineValue::new("edge end kind", raw))
+            );
+            assert_eq!(
+                EdgeOriginDto::try_from(raw),
+                Err(UnrecognisedEngineValue::new("edge origin", raw))
+            );
+        }
+    }
+
+    #[test]
+    fn an_edge_event_with_an_unrecognised_value_is_refused_not_rendered() {
+        let edge = EdgeEventPayload {
+            from_kind: 0,
+            from_id: [0u8; 16],
+            to_kind: 1,
+            to_id: [5u8; 16],
+            edge_kind_tag: 0,
+            edge_kind_byte: 0,
+            relation_type_id: None,
+            weight: 1.0,
+            relation_id: None,
+            superseded_relation_id: None,
+            origin: 0,
+        };
+        let cases = [
+            (
+                EdgeEventPayload {
+                    edge_kind_tag: 9,
+                    ..edge
+                },
+                "edge kind tag",
+            ),
+            (
+                EdgeEventPayload {
+                    edge_kind_byte: 10,
+                    ..edge
+                },
+                "edge kind",
+            ),
+            (
+                EdgeEventPayload {
+                    from_kind: 2,
+                    ..edge
+                },
+                "edge end kind",
+            ),
+            (EdgeEventPayload { to_kind: 2, ..edge }, "edge end kind"),
+            (EdgeEventPayload { origin: 2, ..edge }, "edge origin"),
+        ];
+        for (payload, field) in cases {
+            let mut e = event(EventType::EdgeAdded);
+            e.edge_payload = Some(payload);
+            let fault = SubscriptionEventDto::from_business(e).unwrap_err();
+            assert_eq!(fault.field(), field);
+        }
+        let mut e = event(EventType::EdgeAdded);
+        e.edge_payload = Some(edge);
+        assert!(SubscriptionEventDto::from_business(e).is_ok());
     }
 
     #[test]
     fn absent_payloads_are_omitted_not_nulled() {
-        let json = serde_json::to_value(SubscriptionEventDto::from_business(event(
-            EventType::Encoded,
-        )))
+        let json = serde_json::to_value(
+            SubscriptionEventDto::from_business(event(EventType::Encoded)).unwrap(),
+        )
         .unwrap();
         for key in ["graph", "edge"] {
             assert!(

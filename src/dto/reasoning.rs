@@ -15,8 +15,8 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::parse_memory_id;
 use super::reasoning_trace::{plan_trace_string, reason_trace_string};
+use crate::wire_text::MemoryIdText;
 
 /// A plan/reason endpoint: either free `text` or an existing `memory_id`.
 #[derive(Debug, Deserialize)]
@@ -30,7 +30,7 @@ pub struct EndpointSpec {
 impl EndpointSpec {
     fn resolve(&self, field: &str) -> Result<Resolved, String> {
         match (&self.memory_id, &self.text) {
-            (Some(id), _) => Ok(Resolved::Memory(parse_memory_id(id)?)),
+            (Some(id), _) => Ok(Resolved::Memory(MemoryIdText::parse(id)?.wire())),
             (None, Some(t)) if !t.trim().is_empty() => Ok(Resolved::Text(t.clone())),
             _ => Err(format!("{field} needs `text` or `memory_id`")),
         }

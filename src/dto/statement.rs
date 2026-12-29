@@ -25,7 +25,8 @@ use brain_db_sdk::wire::types::{
 use serde::{Deserialize, Serialize};
 
 use super::assertion_time::CitedAssertionTimeDto;
-use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
+use super::bounds::CountBound;
+use crate::wire_text::{Hex, MemoryIdText, UuidText};
 
 /// Default page size for `GET /v1/statements` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -123,7 +124,7 @@ impl From<StatementValueWire> for StatementValueDto {
             StatementValueWire::Bool(b) => Self::Bool { value: b },
             StatementValueWire::UnixNanos(n) => Self::UnixNanos { value: n },
             StatementValueWire::Blob(b) => Self::Blob {
-                value: hex_encode(&b),
+                value: Hex::encode(&b),
             },
             StatementValueWire::Time(t) => Self::Time { value: t },
         }
@@ -157,23 +158,23 @@ impl From<StatementObjectWire> for StatementObjectDto {
     fn from(o: StatementObjectWire) -> Self {
         match o {
             StatementObjectWire::EntityRef(id) => Self::Entity {
-                id: uuid_string(&id),
+                id: UuidText::render(&id),
             },
             StatementObjectWire::Value(v) => Self::Value {
                 value: StatementValueDto::from(v),
             },
-            // `mem_id_decimal`, NOT `uuid_string`. A memory id is 128-bit and
-            // decimal everywhere else in this contract — `parse_memory_id` is
+            // `MemoryIdText::render`, NOT `UuidText::render`. A memory id is 128-bit and
+            // decimal everywhere else in this contract — `MemoryIdText::parse` is
             // what every route that takes one uses — so rendering it here as a
             // UUID produced an id that looked fine and could not be fed back
             // into `GET /v1/memories/{id}/inspect`, `/v1/links`, or
             // `/v1/recall`'s memory refs. It was unusable rather than merely
             // inconsistent.
             StatementObjectWire::MemoryRef(id) => Self::Memory {
-                id: mem_id_decimal(&id),
+                id: MemoryIdText::render(&id),
             },
             StatementObjectWire::StatementRef(id) => Self::Statement {
-                id: uuid_string(&id),
+                id: UuidText::render(&id),
             },
         }
     }
@@ -342,9 +343,9 @@ impl From<StatementView> for StatementDetailDto {
     fn from(v: StatementView) -> Self {
         let EvidenceRefWire::Inline(evidence) = v.evidence;
         Self {
-            statement_id: uuid_string(&v.statement_id),
+            statement_id: UuidText::render(&v.statement_id),
             kind: statement_kind_str(v.kind),
-            subject: uuid_string(&v.subject),
+            subject: UuidText::render(&v.subject),
             subject_name: v.subject_caption.name,
             subject_kind: v.subject_caption.kind,
             predicate: v.predicate,
@@ -352,7 +353,7 @@ impl From<StatementView> for StatementDetailDto {
             object_name: v.object_caption.name,
             object_kind: v.object_caption.kind,
             polarity: v.polarity,
-            evidence: evidence.iter().map(mem_id_decimal).collect(),
+            evidence: evidence.iter().map(MemoryIdText::render).collect(),
             confidence: v.confidence,
             state: claim_state_str(v.state),
             event_at_unix_nanos: v.event_at_unix_nanos,
@@ -368,7 +369,7 @@ impl From<StatementView> for StatementDetailDto {
             version: v.version,
             superseded_by: optional_uuid(&v.superseded_by),
             supersedes: optional_uuid(&v.supersedes),
-            chain_root: uuid_string(&v.chain_root),
+            chain_root: UuidText::render(&v.chain_root),
             extractor_id: v.extractor_id,
             extracted_at_unix_nanos: v.extracted_at_unix_nanos,
             schema_version: v.schema_version,
@@ -381,7 +382,7 @@ impl From<StatementView> for StatementDetailDto {
 /// An all-zero 16-byte id means "unset" on the wire, not "the nil UUID".
 /// Rendering it as `00000000-...` would present absence as a real id.
 fn optional_uuid(b: &[u8; 16]) -> Option<String> {
-    (b != &[0u8; 16]).then(|| uuid_string(b))
+    (b != &[0u8; 16]).then(|| UuidText::render(b))
 }
 
 /// `GET /v1/statements/{id}` query parameters.
@@ -399,7 +400,7 @@ pub fn get_request_from(
     query: &GetStatementQuery,
 ) -> Result<StatementGetRequest, String> {
     Ok(StatementGetRequest {
-        statement_id: parse_uuid(id)?,
+        statement_id: UuidText::parse(id)?.bytes(),
         follow_supersession: query.follow_supersession,
         act_as: None,
     })
@@ -441,14 +442,15 @@ impl ListStatementsQuery {
     /// sentinels (`[0;16]` subject, `0` kind byte).
     pub fn to_request(&self) -> Result<StatementListRequest, String> {
         let subject = match &self.subject {
-            Some(s) if !s.trim().is_empty() => parse_uuid(s)?,
+            Some(s) if !s.trim().is_empty() => UuidText::parse(s)?.bytes(),
             _ => [0u8; 16],
         };
         let kind = match &self.kind {
             Some(k) if !k.trim().is_empty() => kind_list_filter_byte(k)?,
             _ => 0,
         };
-        let limit = super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
+        let limit =
+            CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT).resolve(self.limit)?;
         Ok(StatementListRequest {
             subject,
             predicate: self.predicate.clone(),
@@ -460,7 +462,7 @@ impl ListStatementsQuery {
             include_tombstoned: self.include_tombstoned,
             limit,
             cursor: match self.cursor.as_deref() {
-                Some(c) if !c.is_empty() => hex_decode(c)?,
+                Some(c) if !c.is_empty() => Hex::decode(c)?,
                 _ => Vec::new(),
             },
             act_as: None,
@@ -481,7 +483,7 @@ pub fn split_list_frames(
     let next_cursor = frames
         .last()
         .filter(|f| !f.next_cursor.is_empty())
-        .map(|f| hex_encode(&f.next_cursor));
+        .map(|f| Hex::encode(&f.next_cursor));
     (
         frames.into_iter().flat_map(|f| f.items).collect(),
         next_cursor,
@@ -675,7 +677,7 @@ impl TryFrom<StatementValueDto> for StatementValueWire {
             StatementValueDto::Bool { value } => Self::Bool(value),
             StatementValueDto::UnixNanos { value } => Self::UnixNanos(value),
             StatementValueDto::Blob { value } => {
-                Self::Blob(hex_decode(&value).map_err(|_| "a blob value must be hex".to_owned())?)
+                Self::Blob(Hex::decode(&value).map_err(|_| "a blob value must be hex".to_owned())?)
             }
             StatementValueDto::Time { value } => Self::Time(value),
         })
@@ -690,13 +692,15 @@ impl StatementObjectDto {
     /// (memory).
     pub fn to_wire(self) -> Result<StatementObjectWire, String> {
         Ok(match self {
-            Self::Entity { id } => StatementObjectWire::EntityRef(parse_uuid(&id)?),
+            Self::Entity { id } => StatementObjectWire::EntityRef(UuidText::parse(&id)?.bytes()),
             Self::Value { value } => StatementObjectWire::Value(value.try_into()?),
             // Decimal in, matching what the read hands out.
             Self::Memory { id } => {
-                StatementObjectWire::MemoryRef(parse_memory_id(&id)?.to_be_bytes())
+                StatementObjectWire::MemoryRef(MemoryIdText::parse(&id)?.be_bytes())
             }
-            Self::Statement { id } => StatementObjectWire::StatementRef(parse_uuid(&id)?),
+            Self::Statement { id } => {
+                StatementObjectWire::StatementRef(UuidText::parse(&id)?.bytes())
+            }
         })
     }
 }
@@ -792,12 +796,12 @@ impl CreateStatementBody {
         let evidence = self
             .evidence
             .iter()
-            .map(|id| parse_memory_id(id).map(u128::to_be_bytes))
+            .map(|id| MemoryIdText::parse(id).map(MemoryIdText::be_bytes))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(StatementCreateRequest {
             kind: kind_byte(&self.kind)?,
-            subject: parse_uuid(&self.subject)?,
+            subject: UuidText::parse(&self.subject)?.bytes(),
             predicate,
             object: self.object.to_wire()?,
             confidence: self.confidence,
@@ -835,7 +839,7 @@ impl SupersedeStatementBody {
     /// The old id is not a UUID, or the replacement claim is invalid.
     pub fn to_request(self, old_id: &str) -> Result<StatementSupersedeRequest, String> {
         Ok(StatementSupersedeRequest {
-            old_statement_id: parse_uuid(old_id)?,
+            old_statement_id: UuidText::parse(old_id)?.bytes(),
             new_statement: self.statement.to_request()?,
 
             act_as: None,
@@ -862,7 +866,7 @@ impl StatementRetireQuery {
     /// The id is not a UUID.
     pub fn to_tombstone(&self, id: &str) -> Result<StatementTombstoneRequest, String> {
         Ok(StatementTombstoneRequest {
-            statement_id: parse_uuid(id)?,
+            statement_id: UuidText::parse(id)?.bytes(),
             reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
@@ -876,7 +880,7 @@ impl StatementRetireQuery {
     /// The id is not a UUID.
     pub fn to_retract(&self, id: &str) -> Result<StatementRetractRequest, String> {
         Ok(StatementRetractRequest {
-            statement_id: parse_uuid(id)?,
+            statement_id: UuidText::parse(id)?.bytes(),
             reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
@@ -902,9 +906,9 @@ pub struct CreateStatementResponseDto {
 impl From<StatementCreateResponse> for CreateStatementResponseDto {
     fn from(r: StatementCreateResponse) -> Self {
         Self {
-            statement_id: uuid_string(&r.statement_id),
+            statement_id: UuidText::render(&r.statement_id),
             auto_superseded: optional_uuid(&r.auto_superseded),
-            chain_root: uuid_string(&r.chain_root),
+            chain_root: UuidText::render(&r.chain_root),
         }
     }
 }
@@ -923,8 +927,8 @@ pub struct SupersedeStatementResponseDto {
 impl From<StatementSupersedeResponse> for SupersedeStatementResponseDto {
     fn from(r: StatementSupersedeResponse) -> Self {
         Self {
-            new_statement_id: uuid_string(&r.new_statement_id),
-            chain_root: uuid_string(&r.chain_root),
+            new_statement_id: UuidText::render(&r.new_statement_id),
+            chain_root: UuidText::render(&r.chain_root),
             version: r.version,
         }
     }
@@ -990,11 +994,12 @@ impl StatementHistoryQuery {
     /// The id is not a UUID, or the cursor is not hex.
     pub fn to_request(&self, id: &str) -> Result<StatementHistoryRequest, String> {
         Ok(StatementHistoryRequest {
-            anchor_id: parse_uuid(id)?,
+            anchor_id: UuidText::parse(id)?.bytes(),
             include_tombstoned: self.include_tombstoned,
-            limit: super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?,
+            limit: CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)
+                .resolve(self.limit)?,
             cursor: match self.cursor.as_deref() {
-                Some(c) => hex_decode(c)?,
+                Some(c) => Hex::decode(c)?,
                 None => Vec::new(),
             },
             act_as: None,
@@ -1022,7 +1027,7 @@ impl StatementHistoryResponseDto {
     pub fn from_frames(frames: Vec<StatementHistoryResponseFrame>) -> Self {
         let chain_root = frames
             .first()
-            .map(|f| uuid_string(&f.chain_root))
+            .map(|f| UuidText::render(&f.chain_root))
             .unwrap_or_default();
         let total_versions = frames.first().map_or(0, |f| f.total_versions);
         // The cursor that matters is the LAST frame's: earlier frames carry
@@ -1031,7 +1036,7 @@ impl StatementHistoryResponseDto {
         let next_cursor = frames
             .last()
             .filter(|f| !f.next_cursor.is_empty())
-            .map(|f| hex_encode(&f.next_cursor));
+            .map(|f| Hex::encode(&f.next_cursor));
         Self {
             items: frames
                 .into_iter()

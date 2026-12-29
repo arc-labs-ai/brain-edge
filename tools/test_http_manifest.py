@@ -365,6 +365,11 @@ class CurrentEdgeDeclarations(unittest.TestCase):
             completed = named(self.enums[f"Inspect{stage}ReceiptDto"]["variants"])["Completed"]
             for field in completed["fields"]:
                 page = field["shape"]
+                if stage == "Compose" and field["name"] == "opened":
+                    # The opened referring roles are bounded rows with their
+                    # total and are never paged.
+                    self.assertEqual(page, "ReceiptRows<OpenedRoleView>")
+                    continue
                 self.assertTrue(page.startswith("InspectPageDto<"))
                 pages[page] = page.removeprefix("InspectPageDto<").removesuffix(">")
         for page, row in pages.items():

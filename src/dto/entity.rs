@@ -16,9 +16,10 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::bounds::CountBound;
 use super::relation::RelationIdentityDto;
-use super::{hex_decode, hex_encode, parse_uuid, uuid_string};
 use crate::error::ApiError;
+use crate::wire_text::{Hex, UuidText};
 
 /// Default page size for `GET /v1/entities` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -36,7 +37,7 @@ const MAX_TRAVERSE_NODES: u32 = 1000;
 /// Whether an entity is unmerged: the wire carries an all-zero `merged_into`
 /// sentinel for "not merged".
 fn merged_into_string(id: &[u8; 16]) -> Option<String> {
-    (id != &[0u8; 16]).then(|| uuid_string(id))
+    (id != &[0u8; 16]).then(|| UuidText::render(id))
 }
 
 // --- Resolve ---------------------------------------------------------------
@@ -142,8 +143,8 @@ impl From<EntityResolveResponse> for ResolveEntityResponseDto {
             outcome,
             tier: ResolutionTierDto::from(r.tier),
             confidence: r.confidence,
-            entity_id: bound.then(|| uuid_string(&r.resolved_entity)),
-            candidate_ids: r.candidate_ids.iter().map(uuid_string).collect(),
+            entity_id: bound.then(|| UuidText::render(&r.resolved_entity)),
+            candidate_ids: r.candidate_ids.iter().map(UuidText::render).collect(),
         }
     }
 }
@@ -203,7 +204,7 @@ pub struct CreateEntityResponseDto {
 impl From<EntityCreateResponse> for CreateEntityResponseDto {
     fn from(r: EntityCreateResponse) -> Self {
         Self {
-            entity_id: uuid_string(&r.entity_id),
+            entity_id: UuidText::render(&r.entity_id),
         }
     }
 }
@@ -281,12 +282,12 @@ pub struct EntityDetailDto {
 impl From<EntityView> for EntityDetailDto {
     fn from(v: EntityView) -> Self {
         Self {
-            entity_id: uuid_string(&v.entity_id),
+            entity_id: UuidText::render(&v.entity_id),
             entity_type_id: (v.entity_type_id != 0).then_some(v.entity_type_id),
             kind: v.kind,
             canonical_name: v.canonical_name,
             aliases: v.aliases,
-            attributes: (!v.attributes_blob.is_empty()).then(|| hex_encode(&v.attributes_blob)),
+            attributes: (!v.attributes_blob.is_empty()).then(|| Hex::encode(&v.attributes_blob)),
             mention_count: v.mention_count,
             created_at_unix_nanos: v.created_at_unix_nanos,
             updated_at_unix_nanos: v.updated_at_unix_nanos,
@@ -304,8 +305,12 @@ impl EntityDetailDto {
     /// (`resolved_from`) and the duplicate candidates that a plain
     /// [`EntityView`] does not carry.
     pub fn from_get_response(resp: EntityGetResponse) -> Self {
-        let resolved_from = resp.resolved_from.iter().map(uuid_string).collect();
-        let duplicate_candidates = resp.duplicate_candidates.iter().map(uuid_string).collect();
+        let resolved_from = resp.resolved_from.iter().map(UuidText::render).collect();
+        let duplicate_candidates = resp
+            .duplicate_candidates
+            .iter()
+            .map(UuidText::render)
+            .collect();
         Self {
             resolved_from,
             duplicate_candidates,
@@ -317,7 +322,7 @@ impl EntityDetailDto {
 /// Build a wire `ENTITY_GET` request from a UUID path id.
 pub fn get_request_from_id(id: &str) -> Result<EntityGetRequest, String> {
     Ok(EntityGetRequest {
-        entity_id: parse_uuid(id)?,
+        entity_id: UuidText::parse(id)?.bytes(),
         act_as: None,
     })
 }
@@ -366,7 +371,8 @@ impl ListEntitiesQuery {
     /// # Errors
     /// The cursor is not hex.
     pub fn to_request(&self) -> Result<EntityListRequest, String> {
-        let limit = super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
+        let limit =
+            CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT).resolve(self.limit)?;
         Ok(EntityListRequest {
             entity_type_id: self.type_id,
             name_prefix: self.prefix.clone(),
@@ -376,7 +382,7 @@ impl ListEntitiesQuery {
             include_merged: self.include_merged,
             limit,
             cursor: match self.cursor.as_deref() {
-                Some(c) if !c.is_empty() => hex_decode(c)?,
+                Some(c) if !c.is_empty() => Hex::decode(c)?,
                 _ => Vec::new(),
             },
             act_as: None,
@@ -405,7 +411,7 @@ impl ListEntitiesResponseDto {
         let next_cursor = frames
             .last()
             .filter(|f| !f.next_cursor.is_empty())
-            .map(|f| hex_encode(&f.next_cursor));
+            .map(|f| Hex::encode(&f.next_cursor));
         let entities: Vec<EntityDetailDto> = frames
             .into_iter()
             .flat_map(|f| f.items)
@@ -483,20 +489,12 @@ impl TraverseBody {
     /// The id is not a UUID, a bound is out of range, or the validity
     /// parameters conflict.
     pub fn to_request(&self, id: &str) -> Result<RelationTraverseRequest, String> {
-        let start_entity = parse_uuid(id)?;
+        let start_entity = UuidText::parse(id)?.bytes();
         let direction = traverse_direction_wire(&self.direction)?;
-        let max_depth = super::bounded(
-            "max_depth",
-            self.max_depth,
-            DEFAULT_TRAVERSE_DEPTH,
-            MAX_TRAVERSE_DEPTH,
-        )?;
-        let max_nodes = super::bounded(
-            "max_nodes",
-            self.max_nodes,
-            DEFAULT_TRAVERSE_NODES,
-            MAX_TRAVERSE_NODES,
-        )?;
+        let max_depth = CountBound::new("max_depth", DEFAULT_TRAVERSE_DEPTH, MAX_TRAVERSE_DEPTH)
+            .resolve(self.max_depth)?;
+        let max_nodes = CountBound::new("max_nodes", DEFAULT_TRAVERSE_NODES, MAX_TRAVERSE_NODES)
+            .resolve(self.max_nodes)?;
         Ok(RelationTraverseRequest {
             start_entity,
             relation_types: self.relation_types.clone(),
@@ -574,8 +572,8 @@ impl From<TraversalPathWire> for TraversalPathDto {
                 .into_iter()
                 .map(|s| TraversalStepDto {
                     identity: s.identity.into(),
-                    from: uuid_string(&s.from),
-                    to: uuid_string(&s.to),
+                    from: UuidText::render(&s.from),
+                    to: UuidText::render(&s.to),
                     direction: s.direction.into(),
                     depth: s.depth,
                     polarity: s.polarity,
@@ -602,7 +600,7 @@ pub struct TraversalNodeDto {
 impl From<TraversalNodeWire> for TraversalNodeDto {
     fn from(n: TraversalNodeWire) -> Self {
         Self {
-            entity_id: uuid_string(&n.entity_id),
+            entity_id: UuidText::render(&n.entity_id),
             name: n.name,
             kind: n.kind,
         }
@@ -709,9 +707,12 @@ mod entity_tests {
             duplicate_candidates: Vec::new(),
         };
         let dto = EntityDetailDto::from_get_response(resp);
-        assert_eq!(dto.entity_id, uuid_string(&survivor));
+        assert_eq!(dto.entity_id, UuidText::render(&survivor));
         // The redirect chain is surfaced, oldest-first, as UUID strings.
-        assert_eq!(dto.resolved_from, vec![uuid_string(&a), uuid_string(&b)]);
+        assert_eq!(
+            dto.resolved_from,
+            vec![UuidText::render(&a), UuidText::render(&b)]
+        );
         // A bare view (list/create paths) carries no chain.
         assert_eq!(EntityDetailDto::from(view).resolved_from, [] as [String; 0]);
     }
@@ -746,13 +747,13 @@ mod entity_tests {
         });
         assert_eq!(
             dto.duplicate_candidates,
-            vec![uuid_string(&d1), uuid_string(&d2)]
+            vec![UuidText::render(&d1), UuidText::render(&d2)]
         );
         assert_eq!(dto.resolved_from, [] as [String; 0]);
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(
             json["duplicate_candidates"],
-            serde_json::json!([uuid_string(&d1), uuid_string(&d2)])
+            serde_json::json!([UuidText::render(&d1), UuidText::render(&d2)])
         );
         // List and create responses carry no candidates, and say so with `[]`.
         let bare = serde_json::to_value(EntityDetailDto::from(view)).unwrap();
@@ -1179,11 +1180,11 @@ impl UpdateEntityBody {
             return Err("canonical_name must not be blank".into());
         }
         Ok(EntityUpdateRequest {
-            entity_id: parse_uuid(id)?,
+            entity_id: UuidText::parse(id)?.bytes(),
             canonical_name,
             aliases: self.aliases.clone(),
             attributes_blob: match self.attributes.as_deref() {
-                Some(hex) => hex_decode(hex)?,
+                Some(hex) => Hex::decode(hex)?,
                 None => Vec::new(),
             },
 
@@ -1213,7 +1214,7 @@ impl RenameEntityBody {
             return Err("new_canonical_name must not be blank".into());
         }
         Ok(EntityRenameRequest {
-            entity_id: parse_uuid(id)?,
+            entity_id: UuidText::parse(id)?.bytes(),
             new_canonical_name,
 
             act_as: None,
@@ -1246,8 +1247,8 @@ impl MergeEntityBody {
     /// Either id is not a UUID, they are the same entity, or the confidence
     /// is outside `0.0..=1.0`.
     pub fn to_request(&self, survivor: &str) -> Result<EntityMergeRequest, String> {
-        let survivor_id = parse_uuid(survivor)?;
-        let merged_id = parse_uuid(&self.merged)?;
+        let survivor_id = UuidText::parse(survivor)?.bytes();
+        let merged_id = UuidText::parse(&self.merged)?.bytes();
         if survivor_id == merged_id {
             return Err("an entity cannot be merged into itself".into());
         }
@@ -1271,7 +1272,7 @@ impl MergeEntityBody {
 /// The id is not a UUID.
 pub fn unmerge_request(id: &str) -> Result<EntityUnmergeRequest, String> {
     Ok(EntityUnmergeRequest {
-        merged_entity: parse_uuid(id)?,
+        merged_entity: UuidText::parse(id)?.bytes(),
 
         act_as: None,
     })
@@ -1295,7 +1296,7 @@ pub fn tombstone_request(
     query: &TombstoneEntityQuery,
 ) -> Result<EntityTombstoneRequest, String> {
     Ok(EntityTombstoneRequest {
-        entity_id: parse_uuid(id)?,
+        entity_id: UuidText::parse(id)?.bytes(),
         reason: query.reason.clone().unwrap_or_default(),
 
         act_as: None,
@@ -1314,7 +1315,7 @@ pub struct MergeEntityResponseDto {
 impl From<EntityMergeResponse> for MergeEntityResponseDto {
     fn from(r: EntityMergeResponse) -> Self {
         Self {
-            audit_id: uuid_string(&r.audit_id),
+            audit_id: UuidText::render(&r.audit_id),
             grace_period_seconds: r.grace_period_seconds,
         }
     }
@@ -1330,7 +1331,7 @@ pub struct UnmergeEntityResponseDto {
 impl From<EntityUnmergeResponse> for UnmergeEntityResponseDto {
     fn from(r: EntityUnmergeResponse) -> Self {
         Self {
-            restored_entity_id: uuid_string(&r.restored_entity_id),
+            restored_entity_id: UuidText::render(&r.restored_entity_id),
         }
     }
 }

@@ -17,9 +17,9 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dto::uuid_string;
 use crate::error::ApiError;
 use crate::port::ResolvedCredential;
+use crate::wire_text::UuidText;
 
 /// A memory row's session as JSON: a decimal string, or `null` for a
 /// sessionless memory (Brain's session `0` names no session).
@@ -128,7 +128,7 @@ impl SessionProvisionDto {
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionCreateResponse) -> Self {
         Self {
-            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
+            space_id: ident.public_space_id(&UuidText::render(&r.space_id)),
             session_id: r.session_id.to_string(),
             created: r.created,
             created_at_unix_nanos: r.created_at_unix_nanos,
@@ -193,7 +193,7 @@ impl ListSessionsResponseDto {
     pub fn for_identity(ident: &ResolvedCredential, r: SessionListResponse) -> Self {
         Self {
             meta: ListSessionsMetaDto {
-                space_id: ident.public_space_id(&uuid_string(&r.space_id)),
+                space_id: ident.public_space_id(&UuidText::render(&r.space_id)),
                 next_cursor: super::next_cursor(&r.next_cursor),
             },
             data: r
@@ -228,7 +228,7 @@ impl SessionErasedDto {
     #[must_use]
     pub fn for_identity(ident: &ResolvedCredential, r: SessionDeleteResponse) -> Self {
         Self {
-            space_id: ident.public_space_id(&uuid_string(&r.space_id)),
+            space_id: ident.public_space_id(&UuidText::render(&r.space_id)),
             session_id: r.session_id.to_string(),
             existed: r.existed,
             memories_forgotten: r.memories_forgotten,
@@ -394,7 +394,10 @@ mod session_tests {
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["space_id"], space);
         assert!(json.get("brain_space_id").is_none(), "{json}");
-        assert!(!json.to_string().contains(&uuid_string(&storage)), "{json}");
+        assert!(
+            !json.to_string().contains(&UuidText::render(&storage)),
+            "{json}"
+        );
     }
 
     #[test]

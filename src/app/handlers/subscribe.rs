@@ -18,6 +18,11 @@
 //! `live_lagged` frame reports live business events the reader lost; the live
 //! feed has no replay and the journal lost nothing. A connected reader
 //! receives a `closed` event with the last forwarded journal cursor when the feed ends.
+//!
+//! An event the edge cannot render — the stream fails to decode, or an event
+//! carries an engine value outside the contract — ends the feed with
+//! `closed` reason `error`. The event is not forwarded and the engine's value
+//! never reaches the subscriber.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -39,7 +44,8 @@ use crate::app::telemetry::{call_options, split_answer};
 use crate::dto::receipt::ReceiptDto;
 use crate::dto::subscribe::{
     ForgottenEventDto, LaggedEventDto, LifecycleEventDto, LiveLaggedEventDto, RestoredEventDto,
-    SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto, SupersededEventDto, format_cursor,
+    SubscribeQuery, SubscriptionClosedDto, SubscriptionEventDto, SupersededEventDto,
+    UnrecognisedEngineValue, format_cursor,
 };
 use crate::error::ApiError;
 use crate::state::EdgeState;
@@ -106,13 +112,30 @@ impl OpeningReceipt {
     }
 }
 
+/// Why one subscription event could not become an SSE frame. Either ends the
+/// feed: skipping the event would leave a hole the subscriber cannot see.
+#[derive(Debug)]
+enum FrameFault {
+    /// The event carried an engine value outside the contract.
+    Engine(UnrecognisedEngineValue),
+    /// The rendered DTO did not serialize.
+    Serialize(axum::Error),
+}
+
+impl From<axum::Error> for FrameFault {
+    fn from(error: axum::Error) -> Self {
+        Self::Serialize(error)
+    }
+}
+
 /// The SSE frame for one subscription event.
-fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
+fn event_frame(event: SubscriptionEvent) -> Result<Event, FrameFault> {
     // Journal frames carry their journal position. The event timestamp records notification time.
     let Some(journal) = event.journal else {
-        return Event::default().json_data(SubscriptionEventDto::from_business(event));
+        let body = SubscriptionEventDto::from_business(event).map_err(FrameFault::Engine)?;
+        return Ok(Event::default().json_data(body)?);
     };
-    match *journal {
+    let frame = match *journal {
         SubscriptionJournalEvent::Lifecycle(body) => Event::default()
             .event("lifecycle")
             .id(format_cursor(body.cursor))
@@ -137,6 +160,28 @@ fn event_frame(event: SubscriptionEvent) -> Result<Event, axum::Error> {
             .event("restored")
             .id(format_cursor(body.cursor))
             .json_data(RestoredEventDto::from(body)),
+    };
+    Ok(frame?)
+}
+
+/// The SSE frame for one subscription event, or `None` when the event cannot
+/// be rendered and the feed must end with an error close. The fault is logged
+/// for the operator; the subscriber sees only the close.
+fn forwardable_frame(event: SubscriptionEvent) -> Option<Event> {
+    match event_frame(event) {
+        Ok(frame) => Some(frame),
+        Err(FrameFault::Engine(fault)) => {
+            warn!(
+                field = fault.field(),
+                raw = fault.raw(),
+                "subscription event carried an unrecognised engine value"
+            );
+            None
+        }
+        Err(FrameFault::Serialize(error)) => {
+            warn!(%error, "could not serialize a subscription event");
+            None
+        }
     }
 }
 
@@ -229,16 +274,9 @@ pub async fn subscribe(
                             break;
                         }
                     };
-                    let frame = match event_frame(event) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            // Serializing our own DTO cannot normally fail; treat it
-                            // as fatal for this feed rather than silently skipping an
-                            // event and leaving a hole in the journal.
-                            warn!(error = %e, "could not serialize a subscription event");
-                            reason = "error";
-                            break;
-                        }
+                    let Some(frame) = forwardable_frame(event) else {
+                        reason = "error";
+                        break;
                     };
                     if tx.send(Ok(frame)).await.is_err() {
                         reason = "unsubscribed";

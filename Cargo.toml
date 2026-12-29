@@ -195,4 +195,4 @@ tower = { version = "0.5", features = ["util"] }
 # Native RECALL path-edge evidence and claim assertion times are pinned to
 # the SDK revision that defines them.
 [patch.crates-io]
-brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "09c5f0edeb7cadb90500b8b961e99eb508f01cf5" }
+brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "515188a50c1a161d364a280c4caccd4c4241e1d5" }

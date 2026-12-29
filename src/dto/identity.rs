@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::port::ResolvedCredential;
 
-use super::uuid_string;
+use crate::wire_text::UuidText;
 
 /// `GET /v1/whoami` response — the identity Brain resolved from the credential.
 ///
@@ -88,7 +88,7 @@ impl WhoamiDto {
         connection: &ConnectionInfo,
         slug: Option<String>,
     ) -> Self {
-        let space_id = ident.public_space_id(&uuid_string(&ident.space_id(connection)));
+        let space_id = ident.public_space_id(&UuidText::render(&ident.space_id(connection)));
         let space = slug.unwrap_or_else(|| space_id.clone());
         let (namespace, permissions) = match ident.act_as.as_ref() {
             Some(act_as) => (
@@ -231,7 +231,7 @@ mod identity_tests {
         assert_eq!(dto.space, "notes");
         let json = serde_json::to_string(&dto).unwrap();
         assert!(
-            !json.contains(&uuid_string(&derive_space_id("acme", space))),
+            !json.contains(&UuidText::render(&derive_space_id("acme", space))),
             "Brain's storage id leaked: {json}"
         );
         assert!(!json.contains("brain_space_id"), "{json}");

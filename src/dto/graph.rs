@@ -16,41 +16,11 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::bounds::CountBound;
+use super::edge_kind::EdgeKindName;
 use super::memory::ClaimStateDto;
 use super::relation::RelationIdentityDto;
-use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, uuid_string};
-
-/// Parse an edge-kind name to its wire variant; only the exact snake_case
-/// names are accepted.
-fn parse_edge_kind(s: &str) -> Result<EdgeKindWire, String> {
-    Ok(match s {
-        "caused" => EdgeKindWire::Caused,
-        "followed_by" => EdgeKindWire::FollowedBy,
-        "derived_from" => EdgeKindWire::DerivedFrom,
-        "similar_to" => EdgeKindWire::SimilarTo,
-        "contradicts" => EdgeKindWire::Contradicts,
-        "supports" => EdgeKindWire::Supports,
-        "references" => EdgeKindWire::References,
-        "part_of" => EdgeKindWire::PartOf,
-        "supersedes" => EdgeKindWire::Supersedes,
-        other => return Err(format!("unknown edge kind `{other}`")),
-    })
-}
-
-/// Render an edge kind as its snake-case name.
-pub(crate) fn edge_kind_str(k: EdgeKindWire) -> &'static str {
-    match k {
-        EdgeKindWire::Caused => "caused",
-        EdgeKindWire::FollowedBy => "followed_by",
-        EdgeKindWire::DerivedFrom => "derived_from",
-        EdgeKindWire::SimilarTo => "similar_to",
-        EdgeKindWire::Contradicts => "contradicts",
-        EdgeKindWire::Supports => "supports",
-        EdgeKindWire::References => "references",
-        EdgeKindWire::PartOf => "part_of",
-        EdgeKindWire::Supersedes => "supersedes",
-    }
-}
+use crate::wire_text::{Hex, MemoryIdText, UuidText};
 
 /// `POST /v1/links` body — create/overwrite a directed edge between two memories.
 #[derive(Debug, Deserialize)]
@@ -71,9 +41,9 @@ impl LinkBody {
     /// Parse into `(source, target, kind, weight)`.
     pub fn parts(&self) -> Result<(WireMemoryId, WireMemoryId, EdgeKindWire, f32), String> {
         Ok((
-            parse_memory_id(&self.source)?,
-            parse_memory_id(&self.target)?,
-            parse_edge_kind(&self.kind)?,
+            MemoryIdText::parse(&self.source)?.wire(),
+            MemoryIdText::parse(&self.target)?.wire(),
+            EdgeKindName::parse(&self.kind)?.wire(),
             self.weight,
         ))
     }
@@ -95,7 +65,7 @@ impl From<LinkResponse> for LinkResponseDto {
         Self {
             source: r.source.to_string(),
             target: r.target.to_string(),
-            kind: edge_kind_str(r.kind),
+            kind: EdgeKindName::of(r.kind),
             weight: r.weight,
             created_at_unix_nanos: r.created_at_unix_nanos,
             already_existed: r.already_existed,
@@ -115,9 +85,9 @@ impl UnlinkBody {
     /// Parse into `(source, target, kind)`.
     pub fn parts(&self) -> Result<(WireMemoryId, WireMemoryId, EdgeKindWire), String> {
         Ok((
-            parse_memory_id(&self.source)?,
-            parse_memory_id(&self.target)?,
-            parse_edge_kind(&self.kind)?,
+            MemoryIdText::parse(&self.source)?.wire(),
+            MemoryIdText::parse(&self.target)?.wire(),
+            EdgeKindName::parse(&self.kind)?.wire(),
         ))
     }
 }
@@ -136,7 +106,7 @@ impl From<UnlinkResponse> for UnlinkResponseDto {
         Self {
             source: r.source.to_string(),
             target: r.target.to_string(),
-            kind: edge_kind_str(r.kind),
+            kind: EdgeKindName::of(r.kind),
             removed: r.removed,
         }
     }
@@ -152,9 +122,9 @@ const GRAPH_MAX_LIMIT: u32 = 500;
 /// (matching `/v1/memories` + `/v1/recall`); entity/statement ids are UUIDs.
 fn node_id_str(id: &[u8; 16], kind: GraphNodeKindWire) -> String {
     if kind == GraphNodeKindWire::Memory {
-        mem_id_decimal(id)
+        MemoryIdText::render(id)
     } else {
-        uuid_string(id)
+        UuidText::render(id)
     }
 }
 
@@ -200,9 +170,10 @@ pub struct GraphFetchQuery {
 
 impl GraphFetchQuery {
     pub fn to_request(&self) -> Result<GraphFetchRequest, String> {
-        let limit = super::bounded("limit", self.limit, GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT)?;
+        let limit =
+            CountBound::new("limit", GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT).resolve(self.limit)?;
         let cursor = match &self.cursor {
-            Some(c) if !c.is_empty() => hex_decode(c)?,
+            Some(c) if !c.is_empty() => Hex::decode(c)?,
             _ => Vec::new(),
         };
         let include_memories = self.include_memories.unwrap_or(false);
@@ -270,10 +241,10 @@ impl From<GraphNode> for GraphNodeDto {
 }
 
 /// One graph edge. `kind` is `relation` | `fact` | `has_statement` |
-/// `mentions` for the typed-graph projections, or one of the nine
+/// `mentions` for the typed-graph projections, or one of the ten
 /// memory↔memory link names (`caused` | `followed_by` | `derived_from` |
 /// `similar_to` | `contradicts` | `supports` | `references` | `part_of` |
-/// `supersedes`).
+/// `supersedes` | `continued_by`).
 #[derive(Debug, Serialize)]
 pub struct GraphEdgeDto {
     pub from_id: String,
@@ -311,7 +282,7 @@ pub struct GraphStatementDto {
 impl From<GraphStatementRef> for GraphStatementDto {
     fn from(s: GraphStatementRef) -> Self {
         Self {
-            statement_id: uuid_string(&s.statement_id),
+            statement_id: UuidText::render(&s.statement_id),
             predicate: s.predicate,
             state: s.state.into(),
             polarity: s.polarity,
@@ -336,15 +307,16 @@ impl From<GraphEdge> for GraphEdgeDto {
             Edge::Fact => ("fact", Entity, Entity),
             Edge::HasStatement => ("has_statement", Entity, Statement),
             Edge::Mentions => ("mentions", Memory, Entity),
-            Edge::Caused => (edge_kind_str(EdgeKindWire::Caused), Memory, Memory),
-            Edge::FollowedBy => (edge_kind_str(EdgeKindWire::FollowedBy), Memory, Memory),
-            Edge::DerivedFrom => (edge_kind_str(EdgeKindWire::DerivedFrom), Memory, Memory),
-            Edge::SimilarTo => (edge_kind_str(EdgeKindWire::SimilarTo), Memory, Memory),
-            Edge::Contradicts => (edge_kind_str(EdgeKindWire::Contradicts), Memory, Memory),
-            Edge::Supports => (edge_kind_str(EdgeKindWire::Supports), Memory, Memory),
-            Edge::References => (edge_kind_str(EdgeKindWire::References), Memory, Memory),
-            Edge::PartOf => (edge_kind_str(EdgeKindWire::PartOf), Memory, Memory),
-            Edge::Supersedes => (edge_kind_str(EdgeKindWire::Supersedes), Memory, Memory),
+            Edge::Caused => (EdgeKindName::of(EdgeKindWire::Caused), Memory, Memory),
+            Edge::FollowedBy => (EdgeKindName::of(EdgeKindWire::FollowedBy), Memory, Memory),
+            Edge::DerivedFrom => (EdgeKindName::of(EdgeKindWire::DerivedFrom), Memory, Memory),
+            Edge::SimilarTo => (EdgeKindName::of(EdgeKindWire::SimilarTo), Memory, Memory),
+            Edge::Contradicts => (EdgeKindName::of(EdgeKindWire::Contradicts), Memory, Memory),
+            Edge::Supports => (EdgeKindName::of(EdgeKindWire::Supports), Memory, Memory),
+            Edge::References => (EdgeKindName::of(EdgeKindWire::References), Memory, Memory),
+            Edge::PartOf => (EdgeKindName::of(EdgeKindWire::PartOf), Memory, Memory),
+            Edge::Supersedes => (EdgeKindName::of(EdgeKindWire::Supersedes), Memory, Memory),
+            Edge::ContinuedBy => (EdgeKindName::of(EdgeKindWire::ContinuedBy), Memory, Memory),
         };
         Self {
             from_id: node_id_str(&e.from_id, from_kind),
@@ -380,7 +352,7 @@ impl GraphPageDto {
             .last()
             .map(|f| f.next_cursor.clone())
             .filter(|c| !c.is_empty())
-            .map(|c| hex_encode(&c));
+            .map(|c| Hex::encode(&c));
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         for f in frames {
@@ -460,7 +432,7 @@ mod graph_tests {
     }
 
     /// Every memory↔memory kind a link names round-trips through its name,
-    /// `supersedes` included.
+    /// `supersedes` and `continued_by` included.
     #[test]
     fn link_kind_names_round_trip_through_the_wire_kinds() {
         for kind in [
@@ -473,11 +445,17 @@ mod graph_tests {
             EdgeKindWire::References,
             EdgeKindWire::PartOf,
             EdgeKindWire::Supersedes,
+            EdgeKindWire::ContinuedBy,
         ] {
-            assert_eq!(parse_edge_kind(edge_kind_str(kind)), Ok(kind));
+            assert_eq!(
+                EdgeKindName::parse(EdgeKindName::of(kind)).map(EdgeKindName::wire),
+                Ok(kind)
+            );
         }
-        assert_eq!(edge_kind_str(EdgeKindWire::Supersedes), "supersedes");
-        assert!(parse_edge_kind("superseded_by").is_err());
+        assert_eq!(EdgeKindName::of(EdgeKindWire::Supersedes), "supersedes");
+        assert_eq!(EdgeKindName::of(EdgeKindWire::ContinuedBy), "continued_by");
+        assert!(EdgeKindName::parse("continues").is_err());
+        assert!(EdgeKindName::parse("superseded_by").is_err());
     }
 
     #[test]
@@ -496,6 +474,7 @@ mod graph_tests {
             (GraphEdgeKindWire::References, "references"),
             (GraphEdgeKindWire::PartOf, "part_of"),
             (GraphEdgeKindWire::Supersedes, "supersedes"),
+            (GraphEdgeKindWire::ContinuedBy, "continued_by"),
         ];
         for (kind, name) in expected {
             let e = GraphEdgeDto::from(GraphEdge {

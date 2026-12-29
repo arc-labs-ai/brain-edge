@@ -18,14 +18,14 @@ use brain_db_sdk::wire::types::{
     AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitFailure, AdmitReceiptRowView,
     AdmitReceiptView, AssertionId, ComposeFailure, ComposeReceiptRowView, ComposeReceiptView,
     DerivationReceiptView, DetectFailure, DetectReceiptView, DetectedSpanView, ErrorCodeWire,
-    InspectPage, InspectReceiptView, ReceiptRows, SlotDowngradeView,
+    InspectPage, InspectReceiptView, OpenedRoleView, ReceiptRows, SlotDowngradeView,
 };
 use brain_db_sdk::{BrainError, Receipt};
 use serde::de::value::{Error as DecodeError, U16Deserializer};
 use serde::{Deserialize, Serialize};
 
-use super::hex_encode;
 use crate::error::engine_code_slug;
+use crate::wire_text::Hex;
 
 /// Receipt stage names, indexed by Brain's stage code.
 const STAGES: [&str; 12] = [
@@ -307,7 +307,7 @@ pub struct DerivationReceiptDto {
 impl From<DerivationReceiptView> for DerivationReceiptDto {
     fn from(receipt: DerivationReceiptView) -> Self {
         Self {
-            schema_generation_id: hex_encode(&receipt.schema_generation_id),
+            schema_generation_id: Hex::encode(&receipt.schema_generation_id),
             detect: receipt.detect.into(),
             compose: receipt.compose.into(),
             admit: receipt.admit.into(),
@@ -344,6 +344,9 @@ pub enum ComposeReceiptDto {
         used: ReceiptRows<u32>,
         unused: ReceiptRows<u32>,
         outcomes: ReceiptRows<ComposeReceiptRowView>,
+        /// The referring roles decoded facts kept open: at most 64 rows and
+        /// their total.
+        opened: ReceiptRows<OpenedRoleView>,
     },
 }
 
@@ -356,10 +359,12 @@ impl From<ComposeReceiptView> for ComposeReceiptDto {
                 used,
                 unused,
                 outcomes,
+                opened,
             } => Self::Completed {
                 used,
                 unused,
                 outcomes,
+                opened,
             },
         }
     }
@@ -452,6 +457,9 @@ pub enum InspectComposeReceiptDto {
         used: InspectPageDto<u32>,
         unused: InspectPageDto<u32>,
         outcomes: InspectPageDto<ComposeReceiptRowView>,
+        /// The referring roles decoded facts kept open: at most 64 rows and
+        /// their total, never paged.
+        opened: ReceiptRows<OpenedRoleView>,
     },
 }
 
@@ -470,7 +478,7 @@ pub enum InspectAdmitReceiptDto {
 impl From<InspectReceiptView> for InspectReceiptDto {
     fn from(receipt: InspectReceiptView) -> Self {
         Self {
-            schema_generation_id: hex_encode(&receipt.schema_generation_id),
+            schema_generation_id: Hex::encode(&receipt.schema_generation_id),
             detect: match receipt.detect {
                 DetectReceiptView::NotRun => InspectDetectReceiptDto::NotRun,
                 DetectReceiptView::Failed(reason) => InspectDetectReceiptDto::Failed(reason),
@@ -485,10 +493,12 @@ impl From<InspectReceiptView> for InspectReceiptDto {
                     used,
                     unused,
                     outcomes,
+                    opened,
                 } => InspectComposeReceiptDto::Completed {
                     used: InspectPageDto::from_page(used, std::convert::identity),
                     unused: InspectPageDto::from_page(unused, std::convert::identity),
                     outcomes: InspectPageDto::from_page(outcomes, std::convert::identity),
+                    opened,
                 },
             },
             admit: match receipt.admit {
@@ -623,6 +633,93 @@ mod receipt_tests {
         assert_eq!(json["op"], "unknown");
         assert_eq!(json["stages_us"], serde_json::json!({"unknown": 1}));
         assert_eq!(json["schema_decl"]["kind"], "unknown");
+    }
+
+    /// A completed compose stage keeps each refusal's `detail` (present and
+    /// `null` for a reason that records none) and the referring roles decoded
+    /// facts kept open, with every nullable field present.
+    #[test]
+    fn a_compose_receipt_keeps_refusal_details_and_opened_roles() {
+        use brain_db_sdk::wire::types::{
+            ComposeDisposition, ComposeReason, ComposeRefusal, DesignationFailure,
+            ReferenceLabelView, RefusalDetail, RefusalWords, StructuralSlot,
+        };
+
+        let refused = |ordinal, refusal| ComposeReceiptRowView {
+            ordinal,
+            outcome: ComposeDisposition::Rejected(refusal),
+        };
+        let receipt = ComposeReceiptView::Completed {
+            used: ReceiptRows::new(vec![0], 1).unwrap(),
+            unused: ReceiptRows::new(Vec::new(), 0).unwrap(),
+            outcomes: ReceiptRows::new(
+                vec![
+                    refused(
+                        0,
+                        ComposeRefusal::new(
+                            ComposeReason::QuoteNotFound,
+                            "facts[0].quote".parse().unwrap(),
+                        )
+                        .unwrap(),
+                    ),
+                    refused(
+                        1,
+                        ComposeRefusal::unresolved(
+                            "facts[1].roles[2]".parse().unwrap(),
+                            RefusalDetail::Role {
+                                relation: None,
+                                slot: StructuralSlot::Qualifiers,
+                                label: ReferenceLabelView::Described,
+                                words: Some(RefusalWords::exact("the valve").unwrap()),
+                                cause: DesignationFailure::Uncited,
+                            },
+                        ),
+                    ),
+                ],
+                2,
+            )
+            .unwrap(),
+            opened: ReceiptRows::new(
+                vec![
+                    OpenedRoleView::new(
+                        2,
+                        "facts[2].roles[0]".parse().unwrap(),
+                        StructuralSlot::Subject,
+                        ReferenceLabelView::Speaker,
+                        None,
+                        None,
+                        brain_db_sdk::wire::types::PlacementFailure::NoAgent,
+                    )
+                    .unwrap(),
+                ],
+                1,
+            )
+            .unwrap(),
+        };
+        let json = serde_json::to_value(ComposeReceiptDto::from(receipt)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"completed": {
+                "used": {"rows": [0], "total": 1, "returned": 1},
+                "unused": {"rows": [], "total": 0, "returned": 0},
+                "outcomes": {"rows": [
+                    {"ordinal": 0, "outcome": {"rejected": {
+                        "reason": "quote_not_found", "path": "facts[0].quote", "detail": null
+                    }}},
+                    {"ordinal": 1, "outcome": {"rejected": {
+                        "reason": "invalid_reference", "path": "facts[1].roles[2]",
+                        "detail": {
+                            "kind": "role", "relation": null, "slot": "qualifiers",
+                            "label": "described", "words": "the valve", "cause": "uncited"
+                        }
+                    }}}
+                ], "total": 2, "returned": 2},
+                "opened": {"rows": [
+                    {"ordinal": 2, "path": "facts[2].roles[0]", "slot": "subject",
+                     "label": "speaker", "key": null, "words": null, "cause": "no_agent"}
+                ], "total": 1, "returned": 1}
+            }})
+        );
     }
 
     #[test]

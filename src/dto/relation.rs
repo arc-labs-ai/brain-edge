@@ -17,9 +17,10 @@ use brain_db_sdk::wire::types::{
 use serde::{Deserialize, Serialize};
 
 use super::assertion_time::CitedAssertionTimeDto;
+use super::bounds::CountBound;
 use super::receipt::AssertionIdDto;
 use super::statement::RetireReasonDto;
-use super::{hex_decode, hex_encode, parse_memory_id, parse_uuid, uuid_string};
+use crate::wire_text::{Hex, MemoryIdText, UuidText};
 
 /// Default page size for the list endpoint when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -136,7 +137,7 @@ impl From<RelationEvidence> for RelationEvidenceDto {
 impl From<RelationIdentity> for RelationIdentityDto {
     fn from(identity: RelationIdentity) -> Self {
         Self {
-            relation_id: uuid_string(&identity.relation_id),
+            relation_id: UuidText::render(&identity.relation_id),
             relation_type: identity.relation_type,
             open_label: identity.open_label.map(OpenRelationLabelDto::from),
             symmetric: identity.symmetric,
@@ -218,10 +219,10 @@ impl From<RelationView> for RelationDetailDto {
             polarity: v.polarity,
             modality: v.modality,
             recurrence: v.recurrence,
-            from_entity: uuid_string(&v.from_entity),
+            from_entity: UuidText::render(&v.from_entity),
             from_name: v.from_caption.name,
             from_kind: v.from_caption.kind,
-            to_entity: uuid_string(&v.to_entity),
+            to_entity: UuidText::render(&v.to_entity),
             to_name: v.to_caption.name,
             to_kind: v.to_caption.kind,
             record: RelationRecordDto {
@@ -229,11 +230,12 @@ impl From<RelationView> for RelationDetailDto {
                 valid_from_unix_nanos: v.valid_from_unix_nanos,
                 valid_to_unix_nanos: v.valid_to_unix_nanos,
                 tombstoned: v.tombstoned,
-                properties: (!v.properties_blob.is_empty()).then(|| hex_encode(&v.properties_blob)),
+                properties: (!v.properties_blob.is_empty())
+                    .then(|| Hex::encode(&v.properties_blob)),
                 version: v.version,
                 superseded_by: optional_uuid(&v.superseded_by),
                 supersedes: optional_uuid(&v.supersedes),
-                chain_root: uuid_string(&v.chain_root),
+                chain_root: UuidText::render(&v.chain_root),
                 extractor_id: v.extractor_id,
                 extracted_at_unix_nanos: v.extracted_at_unix_nanos,
                 tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
@@ -244,7 +246,7 @@ impl From<RelationView> for RelationDetailDto {
 
 /// An all-zero 16-byte id means "unset" on the wire, not the nil UUID.
 fn optional_uuid(b: &[u8; 16]) -> Option<String> {
-    (b != &[0u8; 16]).then(|| uuid_string(b))
+    (b != &[0u8; 16]).then(|| UuidText::render(b))
 }
 
 /// `GET /v1/relations/{id}` query parameters.
@@ -258,7 +260,7 @@ pub struct GetRelationQuery {
 /// Build a wire `RELATION_GET` request from the path id and query.
 pub fn get_request_from(id: &str, query: &GetRelationQuery) -> Result<RelationGetRequest, String> {
     Ok(RelationGetRequest {
-        relation_id: parse_uuid(id)?,
+        relation_id: UuidText::parse(id)?.bytes(),
         follow_supersession: query.follow_supersession,
         act_as: None,
     })
@@ -329,13 +331,15 @@ impl ListRelationsQuery {
     }
 
     fn limit(&self) -> Result<u32, String> {
-        super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)
+        CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)
+            .resolve(self.limit)
+            .map_err(String::from)
     }
 
     /// The decoded cursor bytes; an absent or empty cursor starts at the top.
     fn cursor(&self) -> Result<Vec<u8>, String> {
         match self.cursor.as_deref() {
-            Some(c) if !c.is_empty() => hex_decode(c),
+            Some(c) if !c.is_empty() => Hex::decode(c).map_err(String::from),
             _ => Ok(Vec::new()),
         }
     }
@@ -355,7 +359,7 @@ impl ListRelationsQuery {
     /// parameters conflict.
     pub fn to_from_request(&self, id: &str) -> Result<RelationListFromRequest, String> {
         Ok(RelationListFromRequest {
-            from_entity: parse_uuid(id)?,
+            from_entity: UuidText::parse(id)?.bytes(),
             relation_type_filter: self.relation_type.clone(),
             label_filter: self.label.clone(),
             validity: self.validity()?,
@@ -373,7 +377,7 @@ impl ListRelationsQuery {
     /// As [`Self::to_from_request`].
     pub fn to_to_request(&self, id: &str) -> Result<RelationListToRequest, String> {
         Ok(RelationListToRequest {
-            to_entity: parse_uuid(id)?,
+            to_entity: UuidText::parse(id)?.bytes(),
             relation_type_filter: self.relation_type.clone(),
             label_filter: self.label.clone(),
             validity: self.validity()?,
@@ -391,7 +395,7 @@ impl ListRelationsQuery {
 /// carry intermediate positions, and resuming from one of those would replay
 /// rows this page already returned.
 fn tail_cursor(last: Option<&[u8]>) -> Option<String> {
-    last.filter(|c| !c.is_empty()).map(hex_encode)
+    last.filter(|c| !c.is_empty()).map(Hex::encode)
 }
 
 /// `GET /v1/entities/{id}/relations` response: a page of relations plus its
@@ -842,8 +846,8 @@ impl CreateRelationBody {
         if relation_type.is_empty() {
             return Err("relation_type must not be blank".into());
         }
-        let from_entity = parse_uuid(&self.from_entity)?;
-        let to_entity = parse_uuid(&self.to_entity)?;
+        let from_entity = UuidText::parse(&self.from_entity)?.bytes();
+        let to_entity = UuidText::parse(&self.to_entity)?.bytes();
         if from_entity == to_entity {
             return Err("from_entity and to_entity must differ".into());
         }
@@ -858,7 +862,7 @@ impl CreateRelationBody {
         let evidence = self
             .evidence
             .iter()
-            .map(|id| parse_memory_id(id).map(u128::to_be_bytes))
+            .map(|id| MemoryIdText::parse(id).map(MemoryIdText::be_bytes))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(RelationCreateRequest {
@@ -867,7 +871,7 @@ impl CreateRelationBody {
             from_entity,
             to_entity,
             properties_blob: match self.properties.as_deref() {
-                Some(hex) => hex_decode(hex)?,
+                Some(hex) => Hex::decode(hex)?,
                 None => Vec::new(),
             },
             evidence: EvidenceRefWire::Inline(evidence),
@@ -898,7 +902,7 @@ impl SupersedeRelationBody {
     /// The old id is not a UUID, or the replacement edge is invalid.
     pub fn to_request(&self, old_id: &str) -> Result<RelationSupersedeRequest, String> {
         Ok(RelationSupersedeRequest {
-            old_relation_id: parse_uuid(old_id)?,
+            old_relation_id: UuidText::parse(old_id)?.bytes(),
             new_relation: self.relation.to_request()?,
 
             act_as: None,
@@ -928,7 +932,7 @@ impl TombstoneRelationQuery {
     /// The id is not a UUID.
     pub fn to_request(&self, id: &str) -> Result<RelationTombstoneRequest, String> {
         Ok(RelationTombstoneRequest {
-            relation_id: parse_uuid(id)?,
+            relation_id: UuidText::parse(id)?.bytes(),
             reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
 
@@ -947,7 +951,7 @@ pub struct CreateRelationResponseDto {
 impl From<RelationCreateResponse> for CreateRelationResponseDto {
     fn from(r: RelationCreateResponse) -> Self {
         Self {
-            relation_id: uuid_string(&r.relation_id),
+            relation_id: UuidText::render(&r.relation_id),
         }
     }
 }
@@ -964,7 +968,7 @@ pub struct SupersedeRelationResponseDto {
 impl From<RelationSupersedeResponse> for SupersedeRelationResponseDto {
     fn from(r: RelationSupersedeResponse) -> Self {
         Self {
-            new_relation_id: uuid_string(&r.new_relation_id),
+            new_relation_id: UuidText::render(&r.new_relation_id),
             version: r.version,
         }
     }

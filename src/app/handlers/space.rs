@@ -20,6 +20,7 @@ use crate::dto::space::{
 use crate::error::ApiError;
 use crate::port::ResolvedCredential;
 use crate::state::EdgeState;
+use crate::wire_text::UuidText;
 
 /// `POST /v1/spaces` — provision the caller's space (`SPACE_CREATE`).
 ///
@@ -143,7 +144,7 @@ async fn resolve_addressed_space(
 ) -> Result<(ResolvedCredential, Arc<BrainClient>), ApiError> {
     let identity = edge.resolve(headers).await?;
     let client = edge.client_for(&identity.credential).await?;
-    let storage_id = crate::dto::uuid_string(&identity.space_id(client.connection()));
+    let storage_id = UuidText::render(&identity.space_id(client.connection()));
     if space != identity.public_space_id(&storage_id)
         && edge.space_slug(&identity).await?.as_deref() != Some(space)
     {

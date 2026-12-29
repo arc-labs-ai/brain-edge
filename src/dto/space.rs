@@ -31,8 +31,8 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::hex_encode;
 use crate::error::ApiError;
+use crate::wire_text::Hex;
 
 /// Default page size for `GET /v1/spaces` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -675,6 +675,23 @@ pub struct SpaceStatusDto {
     /// holds until it commits.
     pub consolidation_pending: u64,
     pub failed_writes: u64,
+    /// Open entities waiting under the identity keys their referring roles
+    /// carried. Each resolves whenever identity arrives for one of its keys;
+    /// neither `settled` nor `quiescent` waits for them.
+    pub open_references: u64,
+    /// Open references with a review proposal pending against the confirmed
+    /// entities holding their key. Neither `settled` nor `quiescent` waits
+    /// for them.
+    pub ambiguous_references: u64,
+    /// Referring roles the space's current publications keep as their words
+    /// because they carry no key any identity could resolve. They never
+    /// become entities and close only when the memory publishes again
+    /// without them or is forgotten; neither `settled` nor `quiescent` waits
+    /// for them.
+    pub unkeyed_references: u64,
+    /// Facts refused when they were composed, such as a malformed extraction.
+    /// They are not failed writes.
+    pub refused_facts: u64,
     pub first_failure: Option<SpaceStatusFailureDto>,
     pub latest_failure: Option<SpaceStatusFailureDto>,
     pub schema_rederivation: SchemaRederivationStatusDto,
@@ -704,6 +721,10 @@ impl From<SpaceStatusResponse> for SpaceStatusDto {
             temporal_edges_pending: value.temporal_edges_pending,
             consolidation_pending: value.consolidation_pending,
             failed_writes: value.failed_writes,
+            open_references: value.open_references,
+            ambiguous_references: value.ambiguous_references,
+            unkeyed_references: value.unkeyed_references,
+            refused_facts: value.refused_facts,
             first_failure: value.first_failure.map(Into::into),
             latest_failure: value.latest_failure.map(Into::into),
             schema_rederivation: value.schema_rederivation.into(),
@@ -729,7 +750,7 @@ pub struct SchemaRederivationStatusDto {
 impl From<SchemaRederivationStatus> for SchemaRederivationStatusDto {
     fn from(value: SchemaRederivationStatus) -> Self {
         Self {
-            schema_generation_id: hex_encode(&value.schema_generation_id),
+            schema_generation_id: Hex::encode(&value.schema_generation_id),
             state: value.state,
             scan_complete: value.scan_complete,
             examined: value.examined.to_string(),

@@ -2,8 +2,8 @@
 
 use brain_db_sdk::ConnectionInfo;
 
-use crate::dto::uuid_string;
 use crate::port::ResolvedCredential;
+use crate::wire_text::UuidText;
 
 /// Maps the request's storage space ID to its public ID. Other storage
 /// IDs have no public name in the response.
@@ -29,7 +29,7 @@ impl SpaceNames {
     #[must_use]
     pub fn of(ident: &ResolvedCredential, connection: &ConnectionInfo) -> Self {
         let storage = ident.space_id(connection);
-        Self::own(storage, ident.public_space_id(&uuid_string(&storage)))
+        Self::own(storage, ident.public_space_id(&UuidText::render(&storage)))
     }
 
     /// The public id of the space whose storage id is `storage_id`.

@@ -15,6 +15,7 @@ use brain_db_sdk::wire::types::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
+use crate::wire_text::{MemoryIdText, UuidText};
 
 /// `POST /v1/memories/feedback` body: 1 to 64 verdicts, each on a distinct
 /// memory.
@@ -97,7 +98,11 @@ impl MemoryFeedbackItemDto {
     fn into_wire(self, index: usize) -> Result<MemoryFeedbackItem, ApiError> {
         let memory_id = (!self.memory_id.is_empty()
             && self.memory_id.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| super::parse_memory_id(&self.memory_id).ok())
+        .then(|| {
+            MemoryIdText::parse(&self.memory_id)
+                .ok()
+                .map(MemoryIdText::wire)
+        })
         .flatten()
         .ok_or_else(|| {
             ApiError::invalid_field(
@@ -108,7 +113,7 @@ impl MemoryFeedbackItemDto {
         let statement_id = self
             .statement_id
             .as_deref()
-            .map(super::parse_uuid)
+            .map(|text| UuidText::parse(text).map(UuidText::bytes))
             .transpose()
             .map_err(|_| {
                 ApiError::invalid_field(&format!("items[{index}].statement_id"), "must be a UUID")
@@ -143,7 +148,7 @@ impl From<MemoryFeedbackResponse> for MemoryFeedbackResponseDto {
             wrong_claims: response
                 .wrong_claims()
                 .iter()
-                .map(super::uuid_string)
+                .map(UuidText::render)
                 .collect(),
             recorded_at_unix_nanos: response.recorded_at_unix_nanos(),
         }
@@ -190,9 +195,7 @@ mod tests {
         assert_eq!(items[2].memory_id, u128::MAX);
         assert_eq!(items[2].verdict, FeedbackVerdictWire::Wrong);
         assert_eq!(
-            items[2]
-                .statement_id
-                .map(|id| super::super::uuid_string(&id)),
+            items[2].statement_id.map(|id| UuidText::render(&id)),
             Some("019faf38-50f1-7202-a06f-fc1813453d61".to_owned())
         );
     }

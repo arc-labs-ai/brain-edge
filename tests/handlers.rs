@@ -168,6 +168,9 @@ const INSPECT_MEMORY_ID: u128 = u128::MAX << 16;
 const EMPTY_INSPECT_MEMORY_ID: u128 = INSPECT_MEMORY_ID - (1 << 16);
 const UNRESOLVED_MEMORY_ID: u128 = EMPTY_INSPECT_MEMORY_ID - (1 << 16);
 const CAPPED_INSPECT_MEMORY_ID: u128 = UNRESOLVED_MEMORY_ID - (1 << 16);
+/// A traced inspection whose engine reply names an admission drop reason
+/// outside the closed set.
+const UNKNOWN_DROP_REASON_MEMORY_ID: u128 = CAPPED_INSPECT_MEMORY_ID - (1 << 16);
 const DERIVATION_GENERATION: u64 = 9_007_199_254_740_993;
 const ASSERTION_INGESTED_AT: u64 = 9_007_199_254_740_995;
 const SCHEMA_GENERATION: [u8; 32] = [0xab; 32];
@@ -772,6 +775,9 @@ struct Script {
 enum SettlementFeed {
     Finite,
     Idle,
+    /// An edge event whose kind tag is outside the engine contract, then a
+    /// journal frame the edge must never reach.
+    UnrecognisedEdge,
 }
 
 impl Script {
@@ -1357,19 +1363,110 @@ fn capped_assertions(
     }
 }
 
+/// A completed compose stage: a quote refusal, a role and a link
+/// `invalid_reference` refusal, and the referring roles decoded facts kept open.
+fn traced_compose(
+    empty: bool,
+    returned: u32,
+    total: u32,
+) -> brain_db_sdk::wire::types::ComposeReceiptView<
+    brain_db_sdk::wire::types::InspectPage<u32>,
+    brain_db_sdk::wire::types::InspectPage<brain_db_sdk::wire::types::ComposeReceiptRowView>,
+> {
+    use brain_db_sdk::wire::types::{
+        ComposeDisposition, ComposeReason, ComposeReceiptRowView, ComposeReceiptView,
+        ComposeRefusal, DesignationFailure, InspectPage, LinkFailure, OpenedRoleView,
+        PlacementFailure, ReceiptRows, ReferenceLabelView, ReferentKey, RefusalDetail,
+        RefusalWords, StructuralSlot,
+    };
+
+    let words = |text: &str| RefusalWords::exact(text).expect("kept refusal words");
+    ComposeReceiptView::Completed {
+        used: empty_inspect_page(),
+        unused: empty_inspect_page(),
+        outcomes: InspectPage::new(
+            (0..returned)
+                .map(|ordinal| ComposeReceiptRowView {
+                    ordinal,
+                    outcome: match ordinal {
+                        2 => ComposeDisposition::Rejected(
+                            ComposeRefusal::new(
+                                ComposeReason::NounPhraseDecomposition,
+                                "facts[1].roles[0].quote".parse().unwrap(),
+                            )
+                            .unwrap(),
+                        ),
+                        4 => ComposeDisposition::Rejected(ComposeRefusal::unresolved(
+                            "facts[3].roles[0]".parse().unwrap(),
+                            RefusalDetail::Role {
+                                relation: Some(words("object")),
+                                slot: StructuralSlot::Subject,
+                                label: ReferenceLabelView::Named,
+                                words: None,
+                                cause: DesignationFailure::Uncited,
+                            },
+                        )),
+                        5 => ComposeDisposition::Rejected(ComposeRefusal::unresolved(
+                            "facts[4].links".parse().unwrap(),
+                            RefusalDetail::Link {
+                                relation: None,
+                                cause: LinkFailure::NoWindowFact,
+                            },
+                        )),
+                        _ => ComposeDisposition::Decoded,
+                    },
+                })
+                .collect(),
+            total,
+            (!empty).then_some(InspectCursor::new([2; 52])),
+        )
+        .expect("valid compose outcomes"),
+        opened: if empty {
+            ReceiptRows::new(Vec::new(), 0).expect("no opened roles")
+        } else {
+            ReceiptRows::new(
+                vec![
+                    OpenedRoleView::new(
+                        0,
+                        "facts[0].roles[0]".parse().unwrap(),
+                        StructuralSlot::Subject,
+                        ReferenceLabelView::Described,
+                        Some(ReferentKey::Description),
+                        Some(words("standby generator")),
+                        PlacementFailure::NoIdentity,
+                    )
+                    .expect("a keyed opened role"),
+                    OpenedRoleView::new(
+                        1,
+                        "facts[1].roles[0]".parse().unwrap(),
+                        StructuralSlot::Subject,
+                        ReferenceLabelView::ProForm,
+                        None,
+                        Some(words("They")),
+                        PlacementFailure::NoReferent,
+                    )
+                    .expect("an unkeyed opened role"),
+                ],
+                3,
+            )
+            .expect("bounded opened roles")
+        },
+    }
+}
+
 fn traced_assertions(
     memory_id: u128,
     empty: bool,
     request: &MemoryInspectRequest,
 ) -> brain_db_sdk::wire::types::AssertionInspectView {
     use brain_db_sdk::wire::types::AdmissionDiagnosticKind::{
-        ReplacedValueDenied, StringifiedFieldRepaired, TimeInvalidEdtf, UnresolvedTimeAnchor,
+        AgentDesignationIgnored, ReplacedValueDenied, SameAsMalformed, SameAsNoEntity,
+        StringifiedFieldRepaired, TimeInvalidEdtf, UnresolvedTimeAnchor,
     };
     use brain_db_sdk::wire::types::{
         AdmissionDiagnostic, AdmissionDisposition, AdmissionReason, AdmitReceiptRowView,
-        AdmitReceiptView, AssertionInspectView, ComposeDisposition, ComposeReason,
-        ComposeReceiptRowView, ComposeReceiptView, ComposeRefusal, DetectFailure,
-        DetectReceiptView, InspectPage, InspectReceiptView,
+        AdmitReceiptView, AssertionInspectView, ComposeReason, DetectFailure, DetectReceiptView,
+        InspectPage, InspectReceiptView,
     };
 
     if memory_id == CAPPED_INSPECT_MEMORY_ID {
@@ -1389,28 +1486,7 @@ fn traced_assertions(
     let receipt = InspectReceiptView {
         schema_generation_id: SCHEMA_GENERATION,
         detect: DetectReceiptView::Failed(DetectFailure::Deferred),
-        compose: ComposeReceiptView::Completed {
-            used: empty_inspect_page(),
-            unused: empty_inspect_page(),
-            outcomes: InspectPage::new(
-                (0..returned)
-                    .map(|ordinal| ComposeReceiptRowView {
-                        ordinal,
-                        outcome: if ordinal == 2 {
-                            ComposeDisposition::Rejected(ComposeRefusal {
-                                reason: ComposeReason::NounPhraseDecomposition,
-                                path: "facts[1].roles[0].quote".parse().unwrap(),
-                            })
-                        } else {
-                            ComposeDisposition::Decoded
-                        },
-                    })
-                    .collect(),
-                total,
-                (!empty).then_some(InspectCursor::new([2; 52])),
-            )
-            .expect("valid compose outcomes"),
-        },
+        compose: traced_compose(empty, returned, total),
         admit: AdmitReceiptView::Completed {
             outcomes: InspectPage::new(
                 (0..returned)
@@ -1420,6 +1496,12 @@ fn traced_assertions(
                             AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
                                 ComposeReason::NounPhraseDecomposition,
                             ))
+                        } else if matches!(ordinal, 4 | 5) {
+                            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                                ComposeReason::InvalidReference,
+                            ))
+                        } else if ordinal == 3 {
+                            AdmissionDisposition::Dropped(AdmissionReason::SelfRelation)
                         } else {
                             assertions.get(ordinal as usize).map_or(
                                 AdmissionDisposition::Dropped(AdmissionReason::InvalidRoleShape),
@@ -1440,6 +1522,9 @@ fn traced_assertions(
                             0 | 1 => (2, StringifiedFieldRepaired, Some("facts[1].time")),
                             2 => (2, TimeInvalidEdtf, Some("facts[1].time.value")),
                             3 => (3, ReplacedValueDenied, Some("facts[0].polarity")),
+                            4 => (1, AgentDesignationIgnored, Some("facts[1].roles[0].name")),
+                            5 => (1, SameAsMalformed, Some("facts[0].roles[1].same_as")),
+                            6 => (2, SameAsNoEntity, Some("facts[1].roles[2].same_as")),
                             _ => (ordinal, UnresolvedTimeAnchor, None),
                         };
                         AdmissionDiagnostic::new(fact, kind, path.map(|p| p.parse().unwrap()))
@@ -2271,7 +2356,10 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
     let mut response = inspect_fixture(&request);
     let has_assertions = matches!(
         request.memory_id,
-        INSPECT_MEMORY_ID | EMPTY_INSPECT_MEMORY_ID | CAPPED_INSPECT_MEMORY_ID
+        INSPECT_MEMORY_ID
+            | EMPTY_INSPECT_MEMORY_ID
+            | CAPPED_INSPECT_MEMORY_ID
+            | UNKNOWN_DROP_REASON_MEMORY_ID
     );
     if has_assertions {
         response.text = ASSERTION_UTTERANCE.into();
@@ -2283,6 +2371,26 @@ async fn dispatch_memory_inspect(sock: &mut TcpStream, f: &Frame) {
                 &request,
             )
         });
+    }
+    if request.memory_id == UNKNOWN_DROP_REASON_MEMORY_ID {
+        // The fact refused as a self relation is renamed to a same-length
+        // reason no engine names, so the reply stays well-formed CBOR.
+        let mut body = to_cbor_bytes(&response);
+        let known = b"self_relation";
+        let at = body
+            .windows(known.len())
+            .position(|window| window == known)
+            .expect("the fixture drops a self relation");
+        body[at..at + known.len()].copy_from_slice(b"self_relatiox");
+        let payload = answered_payload(f.opcode, f.stream_id, ReceiptOutcome::Ok, &body);
+        let reply = Frame::new(
+            Opcode::MemoryInspectResp.as_u16(),
+            FLAG_EOS,
+            f.stream_id,
+            payload,
+        );
+        write_frame(sock, &reply).await.expect("write inspect");
+        return;
     }
     send_frame(sock, Opcode::MemoryInspectResp, f.stream_id, &response).await;
 }
@@ -2483,6 +2591,8 @@ async fn dispatch_reasoning_ops(sock: &mut TcpStream, f: &Frame) {
         )
         .await;
     } else if op == Opcode::LinkReq.as_u16() {
+        let link: brain_db_sdk::wire::types::LinkRequest =
+            from_cbor_bytes(request_body(f)).expect("decode link");
         send_frame(
             sock,
             Opcode::LinkResp,
@@ -2490,7 +2600,7 @@ async fn dispatch_reasoning_ops(sock: &mut TcpStream, f: &Frame) {
             &LinkResponse {
                 source: 100,
                 target: 200,
-                kind: EdgeKindWire::Caused,
+                kind: link.kind,
                 weight: 1.0,
                 created_at_unix_nanos: 1_700_000_000,
                 already_existed: false,
@@ -4982,7 +5092,7 @@ async fn assert_recalled_assertions(
 }
 
 #[tokio::test]
-async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
+async fn inspect_receipt_keeps_refusal_details_opened_roles_repeated_repairs_and_total() {
     let (addr, _) = spawn_scripted_mock(Script::default()).await;
     let (status, inspected) = send(
         mock_state_for(addr),
@@ -4996,12 +5106,54 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     assert_eq!(
         receipt["compose"]["completed"]["outcomes"]["rows"][2],
         json!({"ordinal": 2, "outcome": {"rejected": {
-            "reason": "noun_phrase_decomposition", "path": "facts[1].roles[0].quote"
+            "reason": "noun_phrase_decomposition", "path": "facts[1].roles[0].quote",
+            "detail": null
         }}})
+    );
+    assert_eq!(
+        receipt["compose"]["completed"]["outcomes"]["rows"][4],
+        json!({"ordinal": 4, "outcome": {"rejected": {
+            "reason": "invalid_reference", "path": "facts[3].roles[0]",
+            "detail": {
+                "kind": "role", "relation": "object", "slot": "subject", "label": "named",
+                "words": null, "cause": "uncited"
+            }
+        }}})
+    );
+    assert_eq!(
+        receipt["compose"]["completed"]["outcomes"]["rows"][5],
+        json!({"ordinal": 5, "outcome": {"rejected": {
+            "reason": "invalid_reference", "path": "facts[4].links",
+            "detail": {"kind": "link", "relation": null, "cause": "no_window_fact"}
+        }}})
+    );
+    assert_eq!(
+        receipt["compose"]["completed"]["opened"],
+        json!({
+            "rows": [
+                {"ordinal": 0, "path": "facts[0].roles[0]", "slot": "subject",
+                 "label": "described", "key": "description", "words": "standby generator",
+                 "cause": "no_identity"},
+                {"ordinal": 1, "path": "facts[1].roles[0]", "slot": "subject",
+                 "label": "pro_form", "key": null, "words": "They", "cause": "no_referent"}
+            ],
+            "total": 3,
+            "returned": 2
+        }),
+        "opened roles are one bounded slice, never paged"
+    );
+    assert_eq!(
+        receipt["admit"]["completed"]["outcomes"]["rows"][4],
+        json!({"ordinal": 4, "disposition": {"dropped": {"compose_rejected": "invalid_reference"}}})
     );
     assert_eq!(
         receipt["admit"]["completed"]["outcomes"]["rows"][2],
         json!({"ordinal": 2, "disposition": {"dropped": {"compose_rejected": "noun_phrase_decomposition"}}})
+    );
+    assert_eq!(
+        receipt["admit"]["completed"]["outcomes"]["rows"][3],
+        json!({"ordinal": 3, "disposition": {"dropped": "self_relation"}}),
+        "a fact relating a mention to itself is dropped as a self relation"
     );
     let diagnostics = &receipt["admit"]["completed"]["diagnostics"];
     let repaired =
@@ -5016,6 +5168,18 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
         diagnostics["rows"][3],
         json!({"ordinal": 3, "kind": "replaced_value_denied", "path": "facts[0].polarity"})
     );
+    assert_eq!(
+        diagnostics["rows"][4],
+        json!({"ordinal": 1, "kind": "agent_designation_ignored", "path": "facts[1].roles[0].name"})
+    );
+    assert_eq!(
+        diagnostics["rows"][5],
+        json!({"ordinal": 1, "kind": "same_as_malformed", "path": "facts[0].roles[1].same_as"})
+    );
+    assert_eq!(
+        diagnostics["rows"][6],
+        json!({"ordinal": 2, "kind": "same_as_no_entity", "path": "facts[1].roles[2].same_as"})
+    );
     assert_eq!(diagnostics["total"], 65);
     assert!(diagnostics["next"].is_string());
     assert_eq!(
@@ -5028,6 +5192,24 @@ async fn inspect_receipt_keeps_refusal_paths_repeated_repairs_and_total() {
     assert_eq!(
         diagnostics["rows"][63],
         json!({"ordinal": 63, "kind": "unresolved_time_anchor", "path": null})
+    );
+}
+
+#[tokio::test]
+async fn inspect_refuses_an_engine_reply_naming_an_unknown_admission_drop_reason() {
+    let (addr, _) = spawn_scripted_mock(Script::default()).await;
+    let (status, body) = send(
+        mock_state_for(addr),
+        "GET",
+        &format!("/v1/memories/{UNKNOWN_DROP_REASON_MEMORY_ID}/inspect?trace=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], "engine.error", "{body}");
+    assert!(
+        !body.to_string().contains("self_relatiox"),
+        "the undecodable reply never reaches the caller: {body}"
     );
 }
 
@@ -5777,6 +5959,58 @@ async fn link_creates_directed_edge() {
     assert_eq!(body["target"], "200");
     assert_eq!(body["kind"], "caused");
     assert_eq!(body["already_existed"], false);
+}
+
+#[tokio::test]
+async fn link_create_accepts_continued_by_and_refuses_other_spellings() {
+    let state = mock_state().await;
+    let (status, body) = send(
+        state,
+        "POST",
+        "/v1/links",
+        Some(r#"{"source":"100","target":"200","kind":"continued_by"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["kind"], "continued_by",
+        "Brain was asked for ContinuedBy"
+    );
+
+    for spelling in [
+        "ContinuedBy",
+        "continuedBy",
+        "continued-by",
+        "continues",
+        "CONTINUED_BY",
+    ] {
+        let state = mock_state().await;
+        let request = format!(r#"{{"source":"100","target":"200","kind":"{spelling}"}}"#);
+        let (status, body) = send(state, "POST", "/v1/links", Some(&request)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{spelling}: {body}");
+        assert_eq!(body["code"], "request.malformed", "{spelling}: {body}");
+        assert_eq!(
+            body["detail"],
+            format!("unknown edge kind `{spelling}`"),
+            "{spelling}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_filter_past_1024_sessions_is_refused_over_http() {
+    let sessions = |n: usize| serde_json::to_string(&vec!["1"; n]).expect("session list");
+    let state = mock_state().await;
+    let request = format!(r#"{{"sessions":{}}}"#, sessions(1025));
+    let (status, body) = send(state, "POST", "/v1/procedural/materialize", Some(&request)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("at most 1024 sessions, got 1025"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -9582,7 +9816,7 @@ fn sample_encode_trace() -> brain_db_sdk::wire::types::EncodeTrace {
     }
 }
 
-const SPACE_STATUS_COUNTS: [(&str, u64); 14] = [
+const SPACE_STATUS_COUNTS: [(&str, u64); 18] = [
     ("embedding_pending", 9),
     ("extraction_pending", 1),
     ("entity_resolution_pending", 2),
@@ -9595,6 +9829,10 @@ const SPACE_STATUS_COUNTS: [(&str, u64); 14] = [
     ("temporal_edges_pending", 8),
     ("consolidation_pending", 12),
     ("failed_writes", 0),
+    ("open_references", 13),
+    ("ambiguous_references", 14),
+    ("unkeyed_references", 16),
+    ("refused_facts", 15),
     ("processing_lag", 10),
     ("processing_lag_budget", 1_000_000),
 ];
@@ -9617,6 +9855,10 @@ fn settlement_snapshot() -> brain_db_sdk::wire::types::SpaceStatusResponse {
         temporal_edges_pending: 8,
         consolidation_pending: 12,
         failed_writes: 0,
+        open_references: 13,
+        ambiguous_references: 14,
+        unkeyed_references: 16,
+        refused_facts: 15,
         first_failure: None,
         latest_failure: None,
         schema_rederivation: SchemaRederivationStatus {
@@ -9752,6 +9994,54 @@ async fn space_status_reports_quiescence_when_no_stage_has_work() {
     assert_eq!(body["quiescent"], true);
     assert_eq!(body["links_pending"].as_u64(), Some(0));
     assert_eq!(body["consolidation_pending"].as_u64(), Some(0));
+}
+
+/// Open and ambiguous references and refused facts are reported beside the
+/// verdicts, never folded into them: a quiescent space may still hold all
+/// three, and none of them counts as a failed write.
+#[tokio::test]
+async fn space_status_reports_open_references_and_refused_facts_beside_quiescence() {
+    let (addr, _) = spawn_scripted_mock(Script {
+        space_status: Some(SpaceStatusResponse {
+            settled_through_lsn: u64::MAX,
+            settled: true,
+            quiescent: true,
+            embedding_pending: 0,
+            extraction_pending: 0,
+            entity_resolution_pending: 0,
+            statement_indexing_pending: 0,
+            lexical_publication_pending: 0,
+            statement_vectors_queued: 0,
+            statement_vectors_in_flight: 0,
+            links_pending: 0,
+            auto_edges_pending: 0,
+            temporal_edges_pending: 0,
+            consolidation_pending: 0,
+            failed_writes: 0,
+            open_references: 4,
+            ambiguous_references: 2,
+            unkeyed_references: 1 << 33,
+            refused_facts: u64::from(u32::MAX) + 1,
+            processing_lag: 0,
+            ..settlement_snapshot()
+        }),
+        ..Script::default()
+    })
+    .await;
+    let state = EdgeState::with_resolver(config(addr), Arc::new(SluggedResolver));
+    let (status, body) = send(state, "GET", "/v1/spaces/notes/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settled"], true);
+    assert_eq!(body["quiescent"], true);
+    assert_eq!(body["failed_writes"].as_u64(), Some(0));
+    assert_eq!(body["open_references"].as_u64(), Some(4));
+    assert_eq!(body["ambiguous_references"].as_u64(), Some(2));
+    assert_eq!(body["unkeyed_references"].as_u64(), Some(1 << 33));
+    assert_eq!(
+        body["refused_facts"].as_u64(),
+        Some(u64::from(u32::MAX) + 1),
+        "pipeline counters are JSON numbers"
+    );
 }
 
 #[tokio::test]
@@ -10123,6 +10413,55 @@ fn settlement_journal_frames() -> [(
     ]
 }
 
+/// An edge event whose kind tag is outside the engine contract, then a
+/// settled journal frame that ends the stream.
+async fn send_unrecognised_edge_feed(sock: &mut TcpStream, stream_id: u32) {
+    use brain_db_sdk::wire::types::{EventType, SubscriptionEvent};
+
+    let push = Opcode::SubscribeEvent.as_u16();
+    let edge = SubscriptionEvent {
+        event_type: EventType::EdgeAdded,
+        memory_id: None,
+        session_id: 0,
+        text: String::new(),
+        kind: MemoryKindWire::Episodic,
+        salience: 0.0,
+        timestamp_unix_nanos: 0,
+        lsn: 1,
+        graph_payload: None,
+        edge_payload: Some(brain_db_sdk::wire::types::EdgeEventPayload {
+            from_kind: 0,
+            from_id: [0; 16],
+            to_kind: 1,
+            to_id: [5; 16],
+            edge_kind_tag: 9,
+            edge_kind_byte: 0,
+            relation_type_id: None,
+            weight: 1.0,
+            relation_id: None,
+            superseded_relation_id: None,
+            origin: 0,
+        }),
+        journal: None,
+    };
+    let [.., (event_type, settled, _)] = settlement_journal_frames();
+    let after = SubscriptionEvent {
+        journal: Some(Box::new(settled)),
+        event_type,
+        memory_id: None,
+        edge_payload: None,
+        ..edge.clone()
+    };
+    for (event, flags) in [(edge, 0), (after, FLAG_EOS)] {
+        write_frame(
+            sock,
+            &Frame::new(push, flags, stream_id, to_cbor_bytes(&event)),
+        )
+        .await
+        .expect("subscription event");
+    }
+}
+
 async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: SettlementFeed) {
     use brain_db_sdk::wire::types::{
         EventType, SubscriptionEvent, UnsubscribeRequest, UnsubscribeResponse,
@@ -10159,6 +10498,10 @@ async fn reply_to_settlement_feed(sock: &mut TcpStream, request: &Frame, feed: S
         .await
         .expect("subscription opening");
     if matches!(feed, SettlementFeed::Idle) {
+        return;
+    }
+    if matches!(feed, SettlementFeed::UnrecognisedEdge) {
+        send_unrecognised_edge_feed(sock, request.stream_id).await;
         return;
     }
 
@@ -10388,6 +10731,29 @@ async fn memories_subscribe_projects_and_resumes_lifecycle_events() {
     })
     .await
     .expect("finite subscription deadline");
+}
+
+#[tokio::test]
+async fn an_unrecognised_engine_value_ends_the_feed_with_an_error_close_and_no_event() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut body, script) = open_settlement_feed(SettlementFeed::UnrecognisedEdge).await;
+        assert_eq!(
+            next_settlement_sse(&mut body).await.expect("receipt").0,
+            "receipt"
+        );
+        let (name, id, data) = next_settlement_sse(&mut body).await.expect("closing frame");
+        assert_eq!((name.as_str(), id), ("closed", None));
+        assert_eq!(data["reason"], "error");
+        assert_eq!(
+            data.as_object().map(serde_json::Map::len),
+            Some(2),
+            "the close carries only final_cursor and reason, never the engine's value"
+        );
+        assert_eq!(next_settlement_sse(&mut body).await, None);
+        assert_managed_unsubscribe(&script);
+    })
+    .await
+    .expect("engine-fault subscription deadline");
 }
 
 #[tokio::test]

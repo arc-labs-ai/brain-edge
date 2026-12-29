@@ -12,6 +12,7 @@ use serde::Serialize;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::dto::receipt::ReceiptDto;
+use crate::wire_text::{Hex, UuidText};
 use crate::{ApiError, ResolvedCredential};
 
 /// Resolve transport headers against the effective Brain identity.
@@ -38,7 +39,7 @@ pub fn call_options_with_client_request_id(
         let key = key
             .to_str()
             .map_err(|_| ApiError::invalid_idempotency_key())?;
-        let storage_id = crate::dto::uuid_string(&identity.space_id(connection));
+        let storage_id = UuidText::render(&identity.space_id(connection));
         Some(brain_db_sdk::idempotency::native_key(
             identity.namespace(connection),
             identity.space_name().unwrap_or(&storage_id),
@@ -218,7 +219,7 @@ impl<T: Serialize> IntoResponse for ReceiptJson<T> {
         let mut response = Json(Body {
             value: self.value,
             receipt,
-            trace_id: self.metadata.trace_id.map(|id| crate::dto::hex_encode(&id)),
+            trace_id: self.metadata.trace_id.map(|id| Hex::encode(&id)),
         })
         .into_response();
         self.metadata.apply_headers(response.headers_mut());

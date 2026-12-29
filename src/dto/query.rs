@@ -24,7 +24,8 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::parse_uuid;
+use super::bounds::SessionFilter;
+use crate::wire_text::UuidText;
 
 /// Default row budget when the caller does not say.
 const DEFAULT_LIMIT: u32 = 50;
@@ -75,7 +76,7 @@ pub struct QueryBody {
     #[serde(default)]
     pub predicates: Vec<String>,
     /// Session IDs as canonical decimal strings. `"0"` = the default session.
-    /// At most `MAX_SESSION_FILTER` (1024) of them —
+    /// At most `SessionFilter::MAX_SESSIONS` (1024) of them —
     /// Brain refuses a longer list, so a caller that wants a wider read drops
     /// the filter rather than enumerating every session.
     #[serde(default)]
@@ -140,7 +141,7 @@ impl QueryBody {
     ///
     /// # Errors
     /// An anchor that is not a UUID, an unknown kind or retriever, or a session list past
-    /// `MAX_SESSION_FILTER`.
+    /// `SessionFilter::MAX_SESSIONS`.
     pub fn to_request(self) -> Result<QueryRequest, String> {
         // Empty or an explicit "auto" both mean let Brain route; anything else
         // pins the list.
@@ -158,16 +159,21 @@ impl QueryBody {
 
         Ok(QueryRequest {
             text: self.text,
-            entity_anchor: self.entity_anchor.as_deref().map(parse_uuid).transpose()?,
+            entity_anchor: self
+                .entity_anchor
+                .as_deref()
+                .map(|text| UuidText::parse(text).map(UuidText::bytes))
+                .transpose()?,
             kind_filter: self
                 .kinds
                 .iter()
                 .map(|k| kind_byte(k))
                 .collect::<Result<Vec<_>, _>>()?,
             predicate_filter: self.predicates,
-            session_filter: super::session_filter(
+            session_filter: SessionFilter::new(
                 self.sessions.into_iter().map(DecimalU64::get).collect(),
-            )?,
+            )?
+            .into_wire(),
             time_filter: self.time_range.map(|t| TimeRangeWire {
                 from_unix_ms: t.from_unix_ms,
                 to_unix_ms: t.to_unix_ms,
@@ -269,18 +275,19 @@ mod query_tests {
 
     #[test]
     fn a_session_filter_past_the_cap_is_refused_before_the_round_trip() {
-        use super::super::MAX_SESSION_FILTER;
-
         let req = QueryBody {
-            sessions: vec![DecimalU64::from(1); MAX_SESSION_FILTER],
+            sessions: vec![DecimalU64::from(1); SessionFilter::MAX_SESSIONS],
             ..body("who works at Arc")
         }
         .to_request()
         .expect("a list at the cap is accepted");
-        assert_eq!(req.session_filter.unwrap().len(), MAX_SESSION_FILTER);
+        assert_eq!(
+            req.session_filter.unwrap().len(),
+            SessionFilter::MAX_SESSIONS
+        );
 
         let err = QueryBody {
-            sessions: vec![DecimalU64::from(1); MAX_SESSION_FILTER + 1],
+            sessions: vec![DecimalU64::from(1); SessionFilter::MAX_SESSIONS + 1],
             ..body("who works at Arc")
         }
         .to_request()

@@ -76,13 +76,16 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 
+use super::DecimalU64;
 use super::assertion_time::{
     AssertionTimeBoundDto, CitedAssertionTimeDto, ProjectedAssertionTimeDto, TimePointDto,
     TimePrecisionDto,
 };
+use super::bounds::{CountBound, SessionFilter};
+use super::edge_kind::EdgeKindName;
 use super::receipt::{AssertionIdDto, DerivationReceiptDto, InspectPageDto, InspectReceiptDto};
 use super::statement::StatementObjectDto;
-use super::{DecimalU64, hex_decode, hex_encode, parse_memory_id, uuid_string};
+use crate::wire_text::{Hex, MemoryIdText, UuidText};
 use brain_db_sdk::wire::types::{
     InspectEntityWire, InspectIndexHoldsWire, InspectIndexNameWire, InspectIndexWire,
     InspectKeywordWire, InspectQuestionWire, InspectRelationStateWire, InspectRelationWire,
@@ -425,8 +428,8 @@ impl From<PremiseWire> for RecallPremiseDto {
     fn from(premise: PremiseWire) -> Self {
         Self {
             state: premise.state.into(),
-            asked: premise.asked.iter().map(uuid_string).collect(),
-            found: premise.found.iter().map(uuid_string).collect(),
+            asked: premise.asked.iter().map(UuidText::render).collect(),
+            found: premise.found.iter().map(UuidText::render).collect(),
             contradiction: premise.contradiction.map(Into::into),
             unknown: premise.unknown.map(Into::into),
             claims: premise.claims.into_iter().map(Into::into).collect(),
@@ -547,9 +550,9 @@ pub struct RecallPremiseClaimDto {
 impl From<PremiseClaimWire> for RecallPremiseClaimDto {
     fn from(claim: PremiseClaimWire) -> Self {
         Self {
-            statement: uuid_string(&claim.statement),
+            statement: UuidText::render(&claim.statement),
             memory: claim.memory.to_string(),
-            subject: uuid_string(&claim.subject),
+            subject: UuidText::render(&claim.subject),
             basis: claim.basis,
         }
     }
@@ -1201,7 +1204,7 @@ impl EncodeResponseDto {
             space_id,
             session_id: super::session::row_session_id(r.session_id),
             edges_out_count: r.edges_out_count,
-            embedding_model_fp: hex_encode(&r.embedding_model_fp),
+            embedding_model_fp: Hex::encode(&r.embedding_model_fp),
             pending_stages: r.pending_stages.into_iter().map(Into::into).collect(),
             has_active_schema: r.has_active_schema,
             trace: r.trace.map(EncodeTraceDto::from),
@@ -1302,7 +1305,7 @@ impl RecallBody {
     pub fn claims_cursor(&self) -> Result<Vec<u8>, String> {
         match self.claims_cursor.as_deref() {
             None | Some("") => Ok(Vec::new()),
-            Some(hex) => hex_decode(hex),
+            Some(hex) => Hex::decode(hex).map_err(String::from),
         }
     }
 
@@ -1450,7 +1453,7 @@ pub struct RecallEntityRefDto {
 impl From<EntityRefWire> for RecallEntityRefDto {
     fn from(entity: EntityRefWire) -> Self {
         Self {
-            id: uuid_string(&entity.id),
+            id: UuidText::render(&entity.id),
             name: entity.name,
             kind: entity.kind,
         }
@@ -2003,7 +2006,7 @@ impl From<PathEdgeEvidenceWire> for RecallPathEdgeEvidenceDto {
     fn from(evidence: PathEdgeEvidenceWire) -> Self {
         match evidence {
             PathEdgeEvidenceWire::Claim { statement_id } => Self::Claim {
-                statement_id: uuid_string(&statement_id),
+                statement_id: UuidText::render(&statement_id),
             },
             PathEdgeEvidenceWire::AssertionRelation(edge) => {
                 Self::AssertionRelation(Box::new((*edge).into()))
@@ -2026,7 +2029,7 @@ pub struct RecallAssertionPathEdgeDto {
 impl From<AssertionPathEdgeWire> for RecallAssertionPathEdgeDto {
     fn from(edge: AssertionPathEdgeWire) -> Self {
         Self {
-            relation_id: uuid_string(&edge.relation_id),
+            relation_id: UuidText::render(&edge.relation_id),
             from_role: edge.from_role,
             to_role: edge.to_role,
             time: edge.time.into(),
@@ -2180,7 +2183,7 @@ impl From<EdgeView> for RecallEdgeDto {
     fn from(edge: EdgeView) -> Self {
         Self {
             target: edge.target.to_string(),
-            kind: super::graph::edge_kind_str(edge.kind),
+            kind: EdgeKindName::of(edge.kind),
             weight: edge.weight,
         }
     }
@@ -2198,7 +2201,7 @@ impl TryFrom<RecallCellDto> for ResolvedCell {
 
     fn try_from(cell: RecallCellDto) -> Result<Self, Self::Error> {
         Ok(Self {
-            subject: super::parse_uuid(&cell.subject)?,
+            subject: UuidText::parse(&cell.subject)?.bytes(),
             predicate: cell.predicate,
         })
     }
@@ -2207,7 +2210,7 @@ impl TryFrom<RecallCellDto> for ResolvedCell {
 impl From<ResolvedCell> for RecallCellDto {
     fn from(cell: ResolvedCell) -> Self {
         Self {
-            subject: uuid_string(&cell.subject),
+            subject: UuidText::render(&cell.subject),
             predicate: cell.predicate,
         }
     }
@@ -2239,9 +2242,9 @@ pub struct RecallClaimDto {
 impl From<ClaimView> for RecallClaimDto {
     fn from(claim: ClaimView) -> Self {
         Self {
-            statement_id: uuid_string(&claim.statement_id),
+            statement_id: UuidText::render(&claim.statement_id),
             object_label: claim.object_label,
-            object_entity_id: claim.object_entity_id.as_ref().map(uuid_string),
+            object_entity_id: claim.object_entity_id.as_ref().map(UuidText::render),
             object_value: claim.object_value.map(Into::into),
             state: claim.state.into(),
             polarity: claim.polarity,
@@ -2308,7 +2311,7 @@ pub struct RecallEntityDto {
 impl From<WireEnrichedEntity> for RecallEntityDto {
     fn from(e: WireEnrichedEntity) -> Self {
         Self {
-            id: uuid_string(&e.id),
+            id: UuidText::render(&e.id),
             name: e.name,
             type_qname: e.type_qname,
         }
@@ -2344,11 +2347,11 @@ pub struct RecallStatementDto {
 impl From<WireEnrichedStatement> for RecallStatementDto {
     fn from(s: WireEnrichedStatement) -> Self {
         Self {
-            id: uuid_string(&s.id),
+            id: UuidText::render(&s.id),
             subject_name: s.subject_name,
             predicate: s.predicate,
             object_label: s.object_label,
-            object_entity_id: s.object_entity_id.as_ref().map(uuid_string),
+            object_entity_id: s.object_entity_id.as_ref().map(UuidText::render),
             confidence: s.confidence,
             polarity: s.polarity,
             event_at_unix_nanos: s.event_at_unix_nanos,
@@ -2649,7 +2652,7 @@ impl RecallResponseDto {
                 .claims
                 .extend(frame.claims.into_iter().map(RecallClaimDto::from));
             response.claims_next_cursor = (!frame.claims_next_cursor.is_empty())
-                .then(|| hex_encode(&frame.claims_next_cursor));
+                .then(|| Hex::encode(&frame.claims_next_cursor));
             response.is_final = frame.is_final;
             response.cumulative_count = frame.cumulative_count;
             response.estimated_remaining = frame.estimated_remaining;
@@ -2699,7 +2702,9 @@ pub struct ForgetBody {
 impl ForgetBody {
     /// Parse the decimal id string to a wire id.
     pub fn parse_id(&self) -> Result<WireMemoryId, String> {
-        parse_memory_id(&self.memory_id)
+        MemoryIdText::parse(&self.memory_id)
+            .map(MemoryIdText::wire)
+            .map_err(String::from)
     }
 }
 
@@ -2804,13 +2809,9 @@ type InvalidListField = (&'static str, &'static str);
 
 impl MemoryListQuery {
     pub fn into_request(self) -> Result<MemoryListRequest, InvalidListField> {
-        let limit = super::bounded(
-            "limit",
-            list_number(self.limit.as_deref(), "limit")?,
-            50,
-            100,
-        )
-        .map_err(|_| ("limit", "must be in 1..=100"))?;
+        let limit = CountBound::new("limit", 50, 100)
+            .resolve(list_number(self.limit.as_deref(), "limit")?)
+            .map_err(|_| ("limit", "must be in 1..=100"))?;
         let dir = match self.dir.as_deref() {
             None | Some("desc") => MemoryListDirWire::Desc,
             Some("asc") => MemoryListDirWire::Asc,
@@ -2866,7 +2867,7 @@ fn list_cursor(raw: &str) -> Result<Vec<u8>, InvalidListField> {
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(invalid);
     }
-    hex_decode(raw).map_err(|_| invalid)
+    Hex::decode(raw).map_err(|_| invalid)
 }
 
 fn list_entity(raw: &str) -> Result<[u8; 16], InvalidListField> {
@@ -2883,7 +2884,9 @@ fn list_entity(raw: &str) -> Result<[u8; 16], InvalidListField> {
     if !(canonical || compact) {
         return Err(invalid);
     }
-    super::parse_uuid(raw).map_err(|_| invalid)
+    UuidText::parse(raw)
+        .map(UuidText::bytes)
+        .map_err(|_| invalid)
 }
 
 fn list_number<T: std::str::FromStr>(
@@ -2920,8 +2923,9 @@ fn list_ids(raw: &str) -> Result<Vec<WireMemoryId>, InvalidListField> {
             return Err(("ids", "must contain comma-separated decimal memory IDs"));
         }
         ids.push(
-            super::parse_memory_id(id)
-                .map_err(|_| ("ids", "contains an out-of-range memory ID"))?,
+            MemoryIdText::parse(id)
+                .map_err(|_| ("ids", "contains an out-of-range memory ID"))?
+                .wire(),
         );
     }
     Ok(ids)
@@ -2974,7 +2978,7 @@ impl From<MemorySourceWire> for MemorySourceDto {
     fn from(source: MemorySourceWire) -> Self {
         Self {
             client_request_id: source.client_request_id.map(|id| id.as_str().to_owned()),
-            key_id: source.key_id.as_ref().map(uuid_string),
+            key_id: source.key_id.as_ref().map(UuidText::render),
         }
     }
 }
@@ -3058,7 +3062,7 @@ impl MemoryListPageDto {
                 .map(|item| MemoryListItemDto::new(item, space_id.to_owned()))
                 .collect(),
             meta: MemoryListMetaDto {
-                next_cursor: (!page.next_cursor.is_empty()).then(|| hex_encode(&page.next_cursor)),
+                next_cursor: (!page.next_cursor.is_empty()).then(|| Hex::encode(&page.next_cursor)),
                 total: page.total,
                 scanned_through: page.scanned_through,
             },
@@ -3079,11 +3083,13 @@ impl MemoryHistoryQuery {
         if !id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
         }
-        let memory_id = super::parse_memory_id(id)
-            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let memory_id = MemoryIdText::parse(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?
+            .wire();
         let supplied = list_number(self.limit.as_deref(), "limit")
             .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
-        let limit = super::bounded("limit", supplied, 50, 100)
+        let limit = CountBound::new("limit", 50, 100)
+            .resolve(supplied)
             .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
         let cursor = self
             .cursor
@@ -3176,9 +3182,9 @@ impl From<MemoryHistoryEntry> for MemoryHistoryEntryDto {
         Self {
             at: entry.at,
             change: entry.change.into(),
-            object_id: entry.object_id.as_ref().map(uuid_string),
+            object_id: entry.object_id.as_ref().map(UuidText::render),
             by_memory: entry.by_memory.map(|id| id.to_string()),
-            actor: entry.actor.as_ref().map(uuid_string),
+            actor: entry.actor.as_ref().map(UuidText::render),
             actor_kind: entry.actor_kind.map(Into::into),
         }
     }
@@ -3204,7 +3210,7 @@ impl From<MemoryHistoryResponse> for MemoryHistoryPageDto {
         Self {
             data: page.items.into_iter().map(Into::into).collect(),
             meta: MemoryHistoryMetaDto {
-                next_cursor: (!page.next_cursor.is_empty()).then(|| hex_encode(&page.next_cursor)),
+                next_cursor: (!page.next_cursor.is_empty()).then(|| Hex::encode(&page.next_cursor)),
                 truncated_before: page.truncated_before,
             },
         }
@@ -3226,11 +3232,13 @@ impl MemorySimilarQuery {
         if !id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
         }
-        let memory_id = super::parse_memory_id(id)
-            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let memory_id = MemoryIdText::parse(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?
+            .wire();
         let supplied = list_number(self.limit.as_deref(), "limit")
             .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
-        let limit = super::bounded("limit", supplied, 10, 100)
+        let limit = CountBound::new("limit", 10, 100)
+            .resolve(supplied)
             .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
         if self
             .min_score
@@ -3304,11 +3312,13 @@ impl MemoryRelatedQuery {
         if !id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
         }
-        let memory_id = super::parse_memory_id(id)
-            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+        let memory_id = MemoryIdText::parse(id)
+            .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?
+            .wire();
         let supplied = list_number(self.limit.as_deref(), "limit")
             .map_err(|(field, message)| ApiError::invalid_field(field, message))?;
-        let limit = super::bounded("limit", supplied, 5, 100)
+        let limit = CountBound::new("limit", 5, 100)
+            .resolve(supplied)
             .map_err(|_| ApiError::invalid_field("limit", "must be in 1..=100"))?;
         if self.cursor.is_some() && self.group.is_none() {
             return Err(ApiError::invalid_field("cursor", "requires group"));
@@ -3386,11 +3396,11 @@ impl MemoryRelatedPageDto {
                         .into_iter()
                         .map(|item| MemoryRelatedItemDto {
                             memory: MemoryListItemDto::new(item.memory, space_id.to_owned()),
-                            via: item.via.iter().map(uuid_string).collect(),
+                            via: item.via.iter().map(UuidText::render).collect(),
                         })
                         .collect(),
                     next_cursor: (!group.next_cursor.is_empty())
-                        .then(|| hex_encode(&group.next_cursor)),
+                        .then(|| Hex::encode(&group.next_cursor)),
                 })
                 .collect(),
             meta: MemoryRelatedMetaDto {},
@@ -3690,8 +3700,8 @@ impl From<InspectStatementWire> for InspectStatementDto {
             StatementKindWire::Custom(_) => "custom",
         };
         Self {
-            id: uuid_string(&row.id),
-            subject: uuid_string(&row.subject),
+            id: UuidText::render(&row.id),
+            subject: UuidText::render(&row.subject),
             predicate: row.predicate,
             object: row.object.into(),
             polarity: row.polarity,
@@ -3701,7 +3711,7 @@ impl From<InspectStatementWire> for InspectStatementDto {
             valid_from: row.valid_from,
             valid_to: row.valid_to,
             assertion_times: row.assertion_times.into_iter().map(Into::into).collect(),
-            superseded_by: row.superseded_by.as_ref().map(uuid_string),
+            superseded_by: row.superseded_by.as_ref().map(UuidText::render),
             templated_questions: row.templated_questions,
         }
     }
@@ -3721,7 +3731,7 @@ pub struct InspectEntityDto {
 impl From<InspectEntityWire> for InspectEntityDto {
     fn from(row: InspectEntityWire) -> Self {
         Self {
-            id: uuid_string(&row.id),
+            id: UuidText::render(&row.id),
             name: row.name,
             type_qname: row.type_qname,
             kind: row.kind,
@@ -3753,10 +3763,10 @@ pub struct InspectRelationDto {
 impl From<InspectRelationWire> for InspectRelationDto {
     fn from(row: InspectRelationWire) -> Self {
         Self {
-            id: uuid_string(&row.id),
-            subject: uuid_string(&row.subject),
+            id: UuidText::render(&row.id),
+            subject: UuidText::render(&row.subject),
             predicate: row.predicate,
-            object: uuid_string(&row.object),
+            object: UuidText::render(&row.object),
             valid_from: row.valid_from,
             valid_to: row.valid_to,
             assertion_times: row.assertion_times.into_iter().map(Into::into).collect(),
@@ -3845,7 +3855,7 @@ pub struct MemoryEdgeDto {
 impl From<MemoryEdgeWire> for MemoryEdgeDto {
     fn from(e: MemoryEdgeWire) -> Self {
         Self {
-            kind: super::graph::edge_kind_str(e.kind),
+            kind: EdgeKindName::of(e.kind),
             direction: match e.direction {
                 EdgeDirectionWire::Outgoing => "outgoing",
                 EdgeDirectionWire::Incoming => "incoming",
@@ -3989,7 +3999,7 @@ impl From<&AssertionInspectRow> for AssertionInspectRowDto {
     fn from(row: &AssertionInspectRow) -> Self {
         Self {
             assertion_id: row.assertion_id.into(),
-            schema_generation_id: hex_encode(&row.schema_generation_id),
+            schema_generation_id: Hex::encode(&row.schema_generation_id),
             text: row.text.clone(),
             span: row.span,
             kind: row.kind,
@@ -4061,7 +4071,7 @@ impl From<AssertionValueView> for AssertionValueDto {
     fn from(value: AssertionValueView) -> Self {
         match value {
             AssertionValueView::Entity { id, text } => Self::Entity {
-                id: uuid_string(&id),
+                id: UuidText::render(&id),
                 text,
             },
             AssertionValueView::Literal(text) => Self::Literal(text),
@@ -4111,7 +4121,7 @@ enum QuantityOfDto {
 impl From<QuantityOfView> for QuantityOfDto {
     fn from(of: QuantityOfView) -> Self {
         match of {
-            QuantityOfView::Entity(id) => Self::Entity(uuid_string(&id)),
+            QuantityOfView::Entity(id) => Self::Entity(UuidText::render(&id)),
             QuantityOfView::Role(role) => Self::Role(role),
         }
     }
@@ -4257,7 +4267,7 @@ impl From<AttributionAgent> for AttributionAgentDto {
             AttributionAgent::Audience => Self::Audience,
             AttributionAgent::Source => Self::Source,
             AttributionAgent::SegmentCreator => Self::SegmentCreator,
-            AttributionAgent::Entity(id) => Self::Entity(uuid_string(&id)),
+            AttributionAgent::Entity(id) => Self::Entity(UuidText::render(&id)),
             AttributionAgent::Literal(text) => Self::Literal(text),
         }
     }
@@ -4387,7 +4397,7 @@ pub struct StageGraphNodeDto {
 impl From<EncodeGraphNode> for StageGraphNodeDto {
     fn from(n: EncodeGraphNode) -> Self {
         Self {
-            id: uuid_string(&n.id),
+            id: UuidText::render(&n.id),
             name: n.name,
             kind: n.kind,
             type_qname: n.type_qname,
@@ -4421,8 +4431,8 @@ impl From<EncodeGraphEdge> for StageGraphEdgeDto {
     fn from(e: EncodeGraphEdge) -> Self {
         let (modality, recurrence) = e.modality.map(TraceModality::qualification).unzip();
         Self {
-            source: uuid_string(&e.source),
-            target: uuid_string(&e.target),
+            source: UuidText::render(&e.source),
+            target: UuidText::render(&e.target),
             predicate: e.predicate,
             kind: e.kind,
             confidence: e.confidence,
@@ -4520,7 +4530,7 @@ impl From<EncodeTraceArtifacts> for EncodeTraceArtifactsDto {
                 .entities
                 .into_iter()
                 .map(|e| EncodeTraceEntityDto {
-                    id: uuid_string(&e.id),
+                    id: UuidText::render(&e.id),
                     name: e.name,
                     type_qname: e.type_qname,
                 })
@@ -4529,7 +4539,7 @@ impl From<EncodeTraceArtifacts> for EncodeTraceArtifactsDto {
                 .statements
                 .into_iter()
                 .map(|s| EncodeTraceStatementDto {
-                    id: uuid_string(&s.id),
+                    id: UuidText::render(&s.id),
                     subject_name: s.subject_name,
                     predicate: s.predicate,
                     object_name: s.object_name,
@@ -4653,7 +4663,7 @@ impl TraceItemKindDto {
     fn render(self, id: u128) -> String {
         match self {
             Self::Memory => id.to_string(),
-            Self::Statement | Self::Entity | Self::Relation => uuid_string(&id.to_be_bytes()),
+            Self::Statement | Self::Entity | Self::Relation => UuidText::render(&id.to_be_bytes()),
         }
     }
 }
@@ -4903,9 +4913,9 @@ impl From<RecallTraceIdentity> for RecallTraceIdentityDto {
         Self {
             build_id: identity.build_id,
             query_id: identity.query_id.to_string(),
-            namespace_id: uuid_string(&identity.namespace_id),
-            space_id: uuid_string(&identity.space_id),
-            generation_id: uuid_string(&identity.generation_id),
+            namespace_id: UuidText::render(&identity.namespace_id),
+            space_id: UuidText::render(&identity.space_id),
+            generation_id: UuidText::render(&identity.generation_id),
             records_frontier: identity.records_frontier,
             overlay: identity.overlay.map(Into::into),
         }
@@ -4921,7 +4931,7 @@ struct RecallTraceOverlayDto {
 impl From<RecallTraceOverlay> for RecallTraceOverlayDto {
     fn from(overlay: RecallTraceOverlay) -> Self {
         Self {
-            transaction_id: uuid_string(&overlay.transaction_id),
+            transaction_id: UuidText::render(&overlay.transaction_id),
             frontier: overlay.frontier,
         }
     }
@@ -4961,7 +4971,7 @@ impl From<RecallTraceSlot> for RecallTraceSlotDto {
                 operand,
                 direction,
                 resolution: RecallTraceSlotResolutionDto::project(resolution, |entity| {
-                    uuid_string(&entity.0)
+                    UuidText::render(&entity.0)
                 }),
             },
             RecallTraceSlot::Relation { resolution } => Self::Relation {
@@ -5034,7 +5044,7 @@ impl From<RecallTraceDisposition> for RecallTraceDispositionDto {
             admission: row.admission,
             count: row.count,
             source_memory_id: row.source_memory_id.map(|id| id.to_string()),
-            document_id: row.document_id.map(|id| uuid_string(&id)),
+            document_id: row.document_id.map(|id| UuidText::render(&id)),
             document_kind: row.document_kind,
             evidence: row.evidence.map(Into::into),
         }
@@ -5054,9 +5064,9 @@ impl From<TraceEvidenceId> for TraceEvidenceIdDto {
     fn from(evidence: TraceEvidenceId) -> Self {
         match evidence {
             TraceEvidenceId::Memory(id) => Self::Memory(id.to_string()),
-            TraceEvidenceId::Fact(id) => Self::Fact(uuid_string(&id)),
-            TraceEvidenceId::Event(id) => Self::Event(uuid_string(&id)),
-            TraceEvidenceId::Episode(id) => Self::Episode(uuid_string(&id)),
+            TraceEvidenceId::Fact(id) => Self::Fact(UuidText::render(&id)),
+            TraceEvidenceId::Event(id) => Self::Event(UuidText::render(&id)),
+            TraceEvidenceId::Episode(id) => Self::Episode(UuidText::render(&id)),
         }
     }
 }
@@ -5257,9 +5267,9 @@ impl From<brain_db_sdk::wire::types::RecallTraceOccurrence> for RecallTraceOccur
                     .into_iter()
                     .map(|p| RecallTraceHopPathDto {
                         seed: p.seed.to_string(),
-                        r1: p.r1.as_ref().map(uuid_string),
-                        entity: uuid_string(&p.entity),
-                        r2: p.r2.as_ref().map(uuid_string),
+                        r1: p.r1.as_ref().map(UuidText::render),
+                        entity: UuidText::render(&p.entity),
+                        r2: p.r2.as_ref().map(UuidText::render),
                         target: p.target.to_string(),
                         path_score: p.path_score,
                         depth: p.depth,
@@ -5439,7 +5449,7 @@ impl From<RecallTraceAssembly> for RecallTraceAssemblyDto {
                 .into_iter()
                 .map(|s| RecallTraceStatementSourceDto {
                     memory_id: s.memory_id.to_string(),
-                    statement_id: uuid_string(&s.statement_id),
+                    statement_id: UuidText::render(&s.statement_id),
                     fused_rank: s.fused_rank,
                     fused_score: s.fused_score,
                 })
@@ -7257,7 +7267,7 @@ impl EncodeVectorBody {
     /// # Errors
     /// A malformed fingerprint or an unknown memory kind.
     pub fn to_request(self) -> Result<EncodeVectorDirectRequest, String> {
-        let fp = hex_decode(&self.model_fingerprint)?;
+        let fp = Hex::decode(&self.model_fingerprint)?;
         let model_fingerprint: [u8; 16] = fp
             .try_into()
             .map_err(|_| "model_fingerprint must be 16 bytes (32 hex characters)".to_string())?;
@@ -7290,7 +7300,7 @@ impl EncodeVectorBody {
 #[derive(Debug, Default, Deserialize)]
 pub struct MaterializeProceduralBody {
     /// Only directives from these sessions, given as canonical decimal strings.
-    /// At most `MAX_SESSION_FILTER`
+    /// At most `SessionFilter::MAX_SESSIONS`
     /// (1024) of them — Brain refuses a longer list, so a caller wanting a
     /// wider read drops the filter rather than enumerating every session.
     #[serde(default)]
@@ -7312,16 +7322,17 @@ impl MaterializeProceduralBody {
     ///
     /// # Errors
     /// A confidence floor outside `[0,1]`, or a session list past
-    /// `MAX_SESSION_FILTER`.
+    /// `SessionFilter::MAX_SESSIONS`.
     pub fn to_request(self) -> Result<MaterializeProceduralRequest, String> {
         if !(0.0..=1.0).contains(&self.min_confidence) {
             return Err("min_confidence must be between 0.0 and 1.0".into());
         }
         Ok(MaterializeProceduralRequest {
             space_id: [0u8; 16],
-            session_filter: super::session_filter(
+            session_filter: SessionFilter::new(
                 self.sessions.into_iter().map(DecimalU64::get).collect(),
-            )?,
+            )?
+            .into_wire(),
             top_k: self.top_k,
             min_confidence: self.min_confidence,
             categories: self.categories,
@@ -7350,7 +7361,7 @@ impl From<MaterializeProceduralResponse> for MaterializeProceduralResponseDto {
     fn from(r: MaterializeProceduralResponse) -> Self {
         Self {
             system_block: r.system_block,
-            statement_ids: r.statement_ids.iter().map(uuid_string).collect(),
+            statement_ids: r.statement_ids.iter().map(UuidText::render).collect(),
             total_candidates: r.total_candidates,
             trimmed_by_budget: r.trimmed_by_budget,
         }
@@ -7646,18 +7657,19 @@ mod memory_extras_tests {
 
     #[test]
     fn a_materialize_session_filter_past_the_cap_is_refused_here() {
-        use super::super::MAX_SESSION_FILTER;
-
         let req = MaterializeProceduralBody {
-            sessions: vec![1_u64.into(); MAX_SESSION_FILTER],
+            sessions: vec![1_u64.into(); SessionFilter::MAX_SESSIONS],
             ..MaterializeProceduralBody::default()
         }
         .to_request()
         .expect("a list at the cap is accepted");
-        assert_eq!(req.session_filter.unwrap().len(), MAX_SESSION_FILTER);
+        assert_eq!(
+            req.session_filter.unwrap().len(),
+            SessionFilter::MAX_SESSIONS
+        );
 
         let err = MaterializeProceduralBody {
-            sessions: vec![1_u64.into(); MAX_SESSION_FILTER + 1],
+            sessions: vec![1_u64.into(); SessionFilter::MAX_SESSIONS + 1],
             ..MaterializeProceduralBody::default()
         }
         .to_request()

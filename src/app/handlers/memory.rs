@@ -26,11 +26,11 @@ use crate::dto::memory::{
     MemorySupersedeBody, MemorySupersedeResponseDto, RecallBody, RecallResponseDto,
     SourceContextDto,
 };
-use crate::dto::parse_memory_id;
 use crate::dto::speaker::{MemorySpeakersPageDto, MemorySpeakersQuery};
 use crate::error::ApiError;
 use crate::port::space_names::SpaceNames;
 use crate::state::EdgeState;
+use crate::wire_text::MemoryIdText;
 
 const MAX_RECALL_RESULTS: u32 = 1_000;
 
@@ -105,7 +105,9 @@ pub async fn supersede(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<MemorySupersedeBody>,
 ) -> Result<Response, ApiError> {
-    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let memory_id = MemoryIdText::parse(&id)
+        .map_err(ApiError::bad_request)?
+        .wire();
     let ident = state.resolve(&headers).await?;
     ident.require_encode_subject()?;
     let client_request_id = write_client_request_id(&state, &headers, body.client_request_id)?;
@@ -143,7 +145,9 @@ pub async fn restore(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let memory_id = MemoryIdText::parse(&id)
+        .map_err(ApiError::bad_request)?
+        .wire();
     let ident = state.resolve(&headers).await?;
     ident.require_encode_subject()?;
     let mut request = RestoreRequest {
@@ -166,7 +170,9 @@ pub async fn reextract(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let memory_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let memory_id = MemoryIdText::parse(&id)
+        .map_err(ApiError::bad_request)?
+        .wire();
     let ident = state.resolve(&headers).await?;
     ident.require_encode_subject()?;
     let mut request = ReextractRequest::new(memory_id);
@@ -316,8 +322,9 @@ pub async fn detail(
     if !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ApiError::invalid_field("id", "must be a decimal memory id"));
     }
-    let memory_id = parse_memory_id(&id)
-        .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?;
+    let memory_id = MemoryIdText::parse(&id)
+        .map_err(|_| ApiError::invalid_field("id", "memory id is out of range"))?
+        .wire();
     let ident = state.resolve(&headers).await?;
     let mut req = MemoryGetRequest {
         memory_id,
@@ -398,7 +405,9 @@ pub async fn inspect(
     Path(id): Path<String>,
     ApiQuery(query): ApiQuery<MemoryInspectQuery>,
 ) -> Result<ReceiptJson<MemoryInspectDto>, ApiError> {
-    let wire_id = parse_memory_id(&id).map_err(ApiError::bad_request)?;
+    let wire_id = MemoryIdText::parse(&id)
+        .map_err(ApiError::bad_request)?
+        .wire();
     let mut req = query.into_request(wire_id)?;
     let include_vector = req.include.contains(&MemoryInspectInclude::Vector);
     let ident = state.resolve(&headers).await?;
