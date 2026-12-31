@@ -69,7 +69,7 @@ async-trait = "0.1"
 arc-swap = "1"
 
 # The Brain SDK owns native framing, authentication, and typed payload decoding.
-brain-db-sdk = "0.4.5"
+brain-db-sdk = "0.4.6"
 
 # ---------------------------------------------------------------------------
 # Lints.
@@ -191,8 +191,3 @@ tempfile = "3"
 # exercise the real routing + extractor stack without binding a socket.
 # Already in the lock graph via axum/tower-http, so this adds no download.
 tower = { version = "0.5", features = ["util"] }
-
-# Native RECALL path-edge evidence and claim assertion times are pinned to
-# the SDK revision that defines them.
-[patch.crates-io]
-brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk.git", rev = "515188a50c1a161d364a280c4caccd4c4241e1d5" }
