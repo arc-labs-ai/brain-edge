@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.4.4](https://github.com/arc-labs-ai/brain-edge/compare/v0.4.3...v0.4.4) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **http:** one JSON contract — names for enums, hex for bytes, no Brain space ids
+* **http:** a request that sends a body to a bodyless route — among them `DELETE /v1/llm-credential` and `DELETE /v1/spaces` — is now refused with 400 instead of having the body ignored.
+* **http:** a request that sends a body to a bodyless route — among them `DELETE /v1/llm-credential` and `DELETE /v1/spaces` — is now refused with 400 instead of having the body ignored.
+
+### Fixes
+
+* **deps:** clear cargo audit advisories ([8bfbb4e](https://github.com/arc-labs-ai/brain-edge/commit/8bfbb4e3b062d85ff243c28aabf970459fcf9caa))
+* **edge:** a failed credential store answers llm_credential.store_failed on PUT ([0bd3a36](https://github.com/arc-labs-ai/brain-edge/commit/0bd3a3671d7ba209a09f1509ad6743bce062e9cf))
+* **edge:** engine resource ceilings answer 429 resource.exhausted; quota.exceeded is the monthly allowance only ([e2458c4](https://github.com/arc-labs-ai/brain-edge/commit/e2458c420a7d918cb10aa164dbd33a18b7076f5c))
+* **edge:** reconcile the 183 error contract with the problem responses after rebase ([c429951](https://github.com/arc-labs-ai/brain-edge/commit/c4299519f2e2d859968b5025868191a1ad2cff03))
+* **encode:** deduplicate a vector encode by default ([bd19c7d](https://github.com/arc-labs-ai/brain-edge/commit/bd19c7d2a65b546049fd08dcc8fec12c3bc9cc6e))
+* **encode:** deduplicate a vector encode by default ([dcf5bdf](https://github.com/arc-labs-ai/brain-edge/commit/dcf5bdf4eeb4cd1b00118e4ed3034583fef56535))
+* **identity:** a key bound by name reports the space name delegation uses ([2c37655](https://github.com/arc-labs-ai/brain-edge/commit/2c37655dbac6f563052bc172561122626c7073fa))
+* **relations:** one row shape for typed and assertion-projected relations ([ee7b73b](https://github.com/arc-labs-ai/brain-edge/commit/ee7b73bc6e042411dd6958e18e1cd471da50ff82))
+
+
+### Features
+
+* **edge:** monthly quota refusals carry resets_at and Retry-After when the reset is known ([740575a](https://github.com/arc-labs-ai/brain-edge/commit/740575aa9785c6bb532bb0c49ec99d9a30175b46))
+* **edge:** pass endpoint names and kinds through statement and relation rows; refuse unknown statement query params ([3e6011b](https://github.com/arc-labs-ai/brain-edge/commit/3e6011b188b9367a848f5b3c5229a2279ebf6ded))
+* exchanges, write-time organization, occurrence model, speaker, contract sync ([79a7e8c](https://github.com/arc-labs-ai/brain-edge/commit/79a7e8cb81ddb7f7ba3d57e36b367b218a266a72))
+* fixed rearchuetcure of it ([344131b](https://github.com/arc-labs-ai/brain-edge/commit/344131b40a8331e2cdbead405eeea3a01e87b9be))
+* **http:** name the end user a request acts for, and refuse a body no route reads ([916a9ac](https://github.com/arc-labs-ai/brain-edge/commit/916a9aca7e6114140252014f0798aeab671ffc8d))
+* **http:** name the end user a request acts for, and refuse a body no route reads ([c9e07a7](https://github.com/arc-labs-ai/brain-edge/commit/c9e07a7de9cb13816ab4efd00e59bcb22839d599))
+* **http:** one JSON contract — names for enums, hex for bytes, no Brain space ids ([a5782d3](https://github.com/arc-labs-ai/brain-edge/commit/a5782d33ac81630daa182a551a3e6b26b37ccb09))
+* **http:** report the query-embed hedge on the recall trace ([4831fc1](https://github.com/arc-labs-ai/brain-edge/commit/4831fc100e0a0a83cc95575bab2f6726b72abbcf))
+* memory routes for the Memories page ([146ff46](https://github.com/arc-labs-ai/brain-edge/commit/146ff4612a0d686c4d405991a6f36ae9532e7078))
+
+
+### Chores
+
+* release 0.4.4 ([8bd2b70](https://github.com/arc-labs-ai/brain-edge/commit/8bd2b700ae5fa2df43611f464decda2ab877a243))
+
 ## [0.4.3](https://github.com/arc-labs-ai/brain-edge/compare/v0.4.2...v0.4.3) (2026-11-20)
 
 
