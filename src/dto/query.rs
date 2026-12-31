@@ -17,18 +17,18 @@
 // Field names are the API; see `dto/space.rs` for the manifest note.
 #![allow(missing_docs)]
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, StatementKindWire, TimeRangeWire,
 };
 use serde::{Deserialize, Serialize};
 
-use super::parse_uuid;
+use super::bounds::SessionFilter;
+use crate::wire_text::UuidText;
 
 /// Default row budget when the caller does not say.
 const DEFAULT_LIMIT: u32 = 50;
-/// Ceiling on that budget.
-const MAX_LIMIT: u32 = 1000;
 
 /// Per-query fusion weights.
 #[derive(Debug, Deserialize, Serialize)]
@@ -75,11 +75,12 @@ pub struct QueryBody {
     /// Only these predicates.
     #[serde(default)]
     pub predicates: Vec<String>,
-    /// Only these sessions. At most `MAX_SESSION_FILTER` (1024) of them —
+    /// Session IDs as canonical decimal strings. `"0"` = the default session.
+    /// At most `SessionFilter::MAX_SESSIONS` (1024) of them —
     /// Brain refuses a longer list, so a caller that wants a wider read drops
     /// the filter rather than enumerating every session.
     #[serde(default)]
-    pub sessions: Vec<u64>,
+    pub sessions: Vec<DecimalU64>,
     /// Restrict to a time window.
     #[serde(default)]
     pub time_range: Option<TimeRangeDto>,
@@ -111,25 +112,10 @@ pub struct QueryBody {
     pub fusion: Option<FusionConfigDto>,
 }
 
-/// The storage byte for a statement kind name, as the SDK defines it.
-///
-/// OFF BY ONE UNTIL NOW, and silently: this held its own table reading
-/// `fact => 1, preference => 2, …`, which is the LIST route's filter byte —
-/// a different encoding, where `0` means "no filter" and every kind is
-/// therefore shifted up by one. `QueryRequest.kind_filter` is a LIST, so an
-/// empty vec already means "no filter" and the bytes in it are plain storage
-/// bytes: `Fact = 0`.
-///
-/// The cost was a query that filtered for the wrong kind and said nothing
-/// about it. Asking for `fact` planned `kind in [Preference]`; asking for
-/// `directive` sent byte 6, which is not a kind at all. Confirmed against the
-/// live engine, whose own plan text printed the kind it had actually been
-/// given.
-///
-/// Derived from `StatementKindWire` rather than written out again, so the two
-/// cannot drift apart a second time.
+/// The storage byte for a statement kind name. `QueryRequest.kind_filter` is
+/// a list of plain storage bytes (`fact` = 0), and an empty list is no filter.
 fn kind_byte(raw: &str) -> Result<u8, String> {
-    let kind = match raw.trim().to_ascii_lowercase().as_str() {
+    let kind = match raw {
         "fact" => StatementKindWire::Fact,
         "preference" => StatementKindWire::Preference,
         "event" => StatementKindWire::Event,
@@ -142,7 +128,7 @@ fn kind_byte(raw: &str) -> Result<u8, String> {
 }
 
 fn retriever(raw: &str) -> Result<RetrieverWire, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "semantic" => RetrieverWire::Semantic,
         "lexical" => RetrieverWire::Lexical,
         "graph" => RetrieverWire::Graph,
@@ -154,48 +140,40 @@ impl QueryBody {
     /// Build the wire query.
     ///
     /// # Errors
-    /// Blank text, an anchor that is not a UUID, an unknown kind or
-    /// retriever, a confidence floor outside `[0,1]`, or a session list past
-    /// `MAX_SESSION_FILTER`.
+    /// An anchor that is not a UUID, an unknown kind or retriever, or a session list past
+    /// `SessionFilter::MAX_SESSIONS`.
     pub fn to_request(self) -> Result<QueryRequest, String> {
-        let text = self.text.trim().to_owned();
-        if text.is_empty() {
-            return Err("text must not be blank".into());
-        }
-        if self
-            .confidence_min
-            .is_some_and(|c| !(0.0..=1.0).contains(&c))
-        {
-            return Err("confidence_min must be between 0.0 and 1.0".into());
-        }
         // Empty or an explicit "auto" both mean let Brain route; anything else
         // pins the list.
-        let retrievers = if self.retrievers.is_empty()
-            || self
-                .retrievers
-                .iter()
-                .any(|r| r.trim().eq_ignore_ascii_case("auto"))
-        {
-            RetrieverSelectionWire::Auto
-        } else {
-            RetrieverSelectionWire::Explicit(
-                self.retrievers
-                    .iter()
-                    .map(|r| retriever(r))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-        };
+        let retrievers =
+            if self.retrievers.is_empty() || self.retrievers.iter().any(|r| r == "auto") {
+                RetrieverSelectionWire::Auto
+            } else {
+                RetrieverSelectionWire::Explicit(
+                    self.retrievers
+                        .iter()
+                        .map(|r| retriever(r))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
 
         Ok(QueryRequest {
-            text,
-            entity_anchor: self.entity_anchor.as_deref().map(parse_uuid).transpose()?,
+            text: self.text,
+            entity_anchor: self
+                .entity_anchor
+                .as_deref()
+                .map(|text| UuidText::parse(text).map(UuidText::bytes))
+                .transpose()?,
             kind_filter: self
                 .kinds
                 .iter()
                 .map(|k| kind_byte(k))
                 .collect::<Result<Vec<_>, _>>()?,
             predicate_filter: self.predicates,
-            session_filter: super::session_filter(self.sessions)?,
+            session_filter: SessionFilter::new(
+                self.sessions.into_iter().map(DecimalU64::get).collect(),
+            )?
+            .into_wire(),
             time_filter: self.time_range.map(|t| TimeRangeWire {
                 from_unix_ms: t.from_unix_ms,
                 to_unix_ms: t.to_unix_ms,
@@ -204,13 +182,9 @@ impl QueryBody {
             confidence_min: self.confidence_min,
             include_tombstoned: self.include_tombstoned,
             include_superseded: self.include_superseded,
-            limit: self
-                .limit
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_LIMIT, |n| n.min(MAX_LIMIT)),
+            limit: self.limit.unwrap_or(DEFAULT_LIMIT),
             retrievers,
             fusion_config: self.fusion.map(Into::into),
-            request_id: brain_db_sdk::new_id(),
         })
     }
 
@@ -286,19 +260,34 @@ mod query_tests {
     }
 
     #[test]
-    fn a_session_filter_past_the_cap_is_refused_before_the_round_trip() {
-        use super::super::MAX_SESSION_FILTER;
+    fn query_maps_decimal_session_ids() {
+        let body: QueryBody = serde_json::from_str(r#"{"text":"query","sessions":["8"]}"#).unwrap();
+        assert_eq!(body.to_request().unwrap().session_filter, Some(vec![8]));
+    }
 
+    #[test]
+    fn query_refuses_invalid_session_ids() {
+        for sessions in ["[8]", r#"["08"]"#] {
+            let json = format!(r#"{{"text":"query","sessions":{sessions}}}"#);
+            assert!(serde_json::from_str::<QueryBody>(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_session_filter_past_the_cap_is_refused_before_the_round_trip() {
         let req = QueryBody {
-            sessions: vec![1; MAX_SESSION_FILTER],
+            sessions: vec![DecimalU64::from(1); SessionFilter::MAX_SESSIONS],
             ..body("who works at Arc")
         }
         .to_request()
         .expect("a list at the cap is accepted");
-        assert_eq!(req.session_filter.unwrap().len(), MAX_SESSION_FILTER);
+        assert_eq!(
+            req.session_filter.unwrap().len(),
+            SessionFilter::MAX_SESSIONS
+        );
 
         let err = QueryBody {
-            sessions: vec![1; MAX_SESSION_FILTER + 1],
+            sessions: vec![DecimalU64::from(1); SessionFilter::MAX_SESSIONS + 1],
             ..body("who works at Arc")
         }
         .to_request()
@@ -410,8 +399,8 @@ mod query_tests {
     }
 
     #[test]
-    fn blank_text_unknown_names_and_bad_confidence_are_rejected() {
-        assert!(body("   ").to_request().is_err(), "blank text");
+    fn native_values_are_forwarded_and_malformed_names_and_anchors_refused() {
+        assert_eq!(body("   ").to_request().unwrap().text, "   ");
         assert!(
             QueryBody {
                 kinds: vec!["nonsense".into()],
@@ -430,14 +419,15 @@ mod query_tests {
             .is_err(),
             "unknown retriever"
         );
-        assert!(
+        assert_eq!(
             QueryBody {
                 confidence_min: Some(1.5),
                 ..body("x")
             }
             .to_request()
-            .is_err(),
-            "confidence above 1.0"
+            .unwrap()
+            .confidence_min,
+            Some(1.5)
         );
         assert!(
             QueryBody {
@@ -451,7 +441,7 @@ mod query_tests {
     }
 
     #[test]
-    fn limit_defaults_and_clamps() {
+    fn limit_defaults_and_is_forwarded() {
         assert_eq!(body("x").to_request().unwrap().limit, DEFAULT_LIMIT);
         assert_eq!(
             QueryBody {
@@ -461,7 +451,7 @@ mod query_tests {
             .to_request()
             .unwrap()
             .limit,
-            DEFAULT_LIMIT
+            0
         );
         assert_eq!(
             QueryBody {
@@ -471,7 +461,7 @@ mod query_tests {
             .to_request()
             .unwrap()
             .limit,
-            MAX_LIMIT
+            99_999
         );
     }
 

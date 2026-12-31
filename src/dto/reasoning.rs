@@ -8,7 +8,6 @@
 // one written below.
 #![allow(missing_docs)]
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     InferenceKind, InferenceStep, ObservationInput, PlanBudget, PlanRequest, PlanResponseFrame,
     PlanState, PlanStatus, PlanStep, PlanStrategy, ReasonRequest, ReasonResponseFrame,
@@ -16,8 +15,8 @@ use brain_db_sdk::wire::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::parse_memory_id;
 use super::reasoning_trace::{plan_trace_string, reason_trace_string};
+use crate::wire_text::MemoryIdText;
 
 /// A plan/reason endpoint: either free `text` or an existing `memory_id`.
 #[derive(Debug, Deserialize)]
@@ -31,7 +30,7 @@ pub struct EndpointSpec {
 impl EndpointSpec {
     fn resolve(&self, field: &str) -> Result<Resolved, String> {
         match (&self.memory_id, &self.text) {
-            (Some(id), _) => Ok(Resolved::Memory(parse_memory_id(id)?)),
+            (Some(id), _) => Ok(Resolved::Memory(MemoryIdText::parse(id)?.wire())),
             (None, Some(t)) if !t.trim().is_empty() => Ok(Resolved::Text(t.clone())),
             _ => Err(format!("{field} needs `text` or `memory_id`")),
         }
@@ -58,11 +57,11 @@ enum Resolved {
 }
 
 fn parse_strategy(s: &str) -> Result<PlanStrategy, String> {
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
+    Ok(match s {
         "auto" => PlanStrategy::Auto,
-        "astar" | "a_star" | "a*" => PlanStrategy::AStar,
+        "a_star" => PlanStrategy::AStar,
         "mcts" => PlanStrategy::Mcts,
-        "attractor_rollout" | "attractor" => PlanStrategy::AttractorRollout,
+        "attractor_rollout" => PlanStrategy::AttractorRollout,
         other => return Err(format!("unknown plan strategy `{other}`")),
     })
 }
@@ -102,7 +101,7 @@ fn default_branches() -> u32 {
 }
 
 impl PlanBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     pub fn to_request(&self) -> Result<PlanRequest, String> {
         let strategy_hint = match &self.strategy {
             Some(s) => Some(parse_strategy(s)?),
@@ -118,7 +117,7 @@ impl PlanBody {
             },
             strategy_hint,
             session_filter: None,
-            request_id: Some(new_id()),
+
             txn_id: None,
             trace: self.include_trace.unwrap_or(false),
             act_as: None,
@@ -210,8 +209,6 @@ fn plan_status_str(s: PlanStatus) -> &'static str {
         PlanStatus::BudgetExhausted => "budget_exhausted",
         PlanStatus::NoPathFound => "no_path_found",
         PlanStatus::Cancelled => "cancelled",
-        // A newer terminal status is not evidence of any known reason.
-        PlanStatus::Unknown => "unknown",
     }
 }
 
@@ -259,7 +256,7 @@ fn default_max_inferences() -> u32 {
 }
 
 impl ReasonBody {
-    /// Build the wire request (mints a fresh `request_id`).
+    /// Build the wire request.
     pub fn to_request(&self) -> Result<ReasonRequest, String> {
         Ok(ReasonRequest {
             observation: self.observation.observation("observation")?,
@@ -268,7 +265,7 @@ impl ReasonBody {
             session_filter: None,
             max_inferences: self.max_inferences,
             budget_wall_time_ms: self.budget_wall_time_ms,
-            request_id: Some(new_id()),
+
             txn_id: None,
             trace: self.include_trace.unwrap_or(false),
             act_as: None,
@@ -359,8 +356,6 @@ fn reason_status_str(s: ReasonStatus) -> &'static str {
         ReasonStatus::BudgetExhausted => "budget_exhausted",
         ReasonStatus::DepthLimitReached => "depth_limit_reached",
         ReasonStatus::Cancelled => "cancelled",
-        // A newer terminal status is not evidence of any known reason.
-        ReasonStatus::Unknown => "unknown",
     }
 }
 
@@ -395,7 +390,7 @@ mod reasoning_tests {
             max_steps: 12,
             max_wall_time_ms: 2_000,
             max_branches: 16,
-            strategy: Some(" A* ".into()),
+            strategy: Some("a_star".into()),
             include_trace: Some(true),
         };
         let req = body.to_request().unwrap();
@@ -406,7 +401,9 @@ mod reasoning_tests {
         assert_eq!(req.budget.max_wall_time_ms, 2_000);
         assert_eq!(req.budget.max_branches_explored, 16);
         assert!(req.trace, "include_trace must reach the wire request");
-        assert!(req.request_id.is_some());
+        for other in ["A*", "astar", "attractor", "AUTO"] {
+            assert!(parse_strategy(other).is_err(), "{other}");
+        }
     }
 
     #[test]
@@ -521,7 +518,6 @@ mod reasoning_tests {
         assert_eq!(req.confidence_threshold.to_bits(), 0.6f32.to_bits());
         assert_eq!(req.max_inferences, 7);
         assert_eq!(req.budget_wall_time_ms, 3_000);
-        assert!(req.request_id.is_some());
 
         assert!(
             ReasonBody {

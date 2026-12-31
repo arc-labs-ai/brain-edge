@@ -1,29 +1,96 @@
-//! The two seams that let one edge serve two deployments.
-//!
-//! `brain-edge` ships a self-host default: forward the caller's bearer token to
-//! Brain (which resolves the identity itself) and meter nothing. The hosted Arc
-//! gateway injects its own [`CredentialResolver`] (API key → tenant identity)
-//! and [`MeteringSink`] (usage analytics) without forking the translation layer.
-//!
-//! Both ports are trait objects held in [`crate::EdgeState`], so the router and
-//! handlers stay non-generic and the host app plugs in behavior at construction.
+//! Credential resolution and trusted request scope.
 
 pub mod op;
 pub mod scoped;
+pub mod space_names;
 
 pub use op::Op;
 pub use scoped::Scoped;
 
-use std::time::Duration;
+use std::sync::Arc;
 
-use axum::http::{HeaderMap, header};
-use brain_db_sdk::wire::types::ActAs;
+use axum::http::{HeaderMap, HeaderName, header};
+use brain_db_sdk::wire::types::{ActAs, ClientRequestId};
 use brain_db_sdk::{ConnectionInfo, derive_space_id};
 
 use crate::error::ApiError;
 
-/// The Brain wire credential the edge authenticates with, plus optional resolved
-/// metadata for metering and logging.
+/// The header naming the end user a request acts for.
+///
+/// The tenant's own application sets it; it is the only way a subject enters
+/// the edge, because every other route into `act_as` is overwritten by the
+/// resolver (see [`scoped`]).
+///
+/// A subject is a **data-partitioning claim, not an authority claim**. It says
+/// whose rows the op reads and writes inside the `(namespace, space)` the
+/// credential already names, and widens no capability — the `act_as` grant
+/// still bounds what the op may do. Brain seals each subject's rows under that
+/// subject's own data key, so erasing a subject destroys the key and with it
+/// every row sealed under it.
+///
+/// Because a subject is interpreted only inside the credential's own namespace
+/// and space, one tenant's subject string can never name another tenant's.
+///
+/// Distinct from the `subject` field of a `POST /v1/recall` body, which names
+/// an entity in the graph and anchors a fact-shaped lookup. A request may
+/// carry both and neither affects the other.
+pub const SUBJECT_HEADER: HeaderName = HeaderName::from_static("x-brain-subject");
+
+/// The longest subject a caller may name, in bytes.
+///
+/// Brain derives a fixed-width id from the string, so length past an
+/// identifier's buys nothing. A longer value is refused, never truncated: a
+/// truncated subject names a different end user, and the rows it seals would
+/// be unreachable under the name the caller used and unerasable by it.
+pub const SUBJECT_MAX_BYTES: usize = 256;
+
+/// Read the end user this request acts for from [`SUBJECT_HEADER`].
+///
+/// An absent header yields the empty string for subjectless operations.
+/// Delegated memory creation requires a subject.
+///
+/// The value is returned exactly as sent — never trimmed, truncated or
+/// case-folded. A subject that does not survive unchanged is a different
+/// subject.
+///
+/// # Errors
+/// `400` when the header is present and empty, longer than
+/// [`SUBJECT_MAX_BYTES`], or carries any byte outside visible ASCII.
+pub fn subject_from_headers(headers: &HeaderMap) -> Result<String, ApiError> {
+    let header = SUBJECT_HEADER;
+    let name = header.as_str();
+    let Some(raw) = headers.get(&header) else {
+        return Ok(String::new());
+    };
+    let bytes = raw.as_bytes();
+
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` was sent empty: it must name the end user this request \
+             acts for."
+        )));
+    }
+    if bytes.len() > SUBJECT_MAX_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` is {} bytes: a subject may be at most {SUBJECT_MAX_BYTES}. \
+             It is refused rather than truncated, because a truncated subject \
+             names a different end user.",
+            bytes.len()
+        )));
+    }
+    if let Some(offset) = bytes.iter().position(|b| !b.is_ascii_graphic()) {
+        return Err(ApiError::bad_request(format!(
+            "`{name}` carries a byte that is not visible ASCII at offset \
+             {offset}: a subject must be printable ASCII (0x21..=0x7E), with no \
+             spaces and no control characters. Encode anything else — a \
+             subject is matched byte for byte, so it is not reshaped to fit."
+        )));
+    }
+
+    Ok(bytes.iter().copied().map(char::from).collect())
+}
+
+/// The Brain wire credential the edge authenticates with, plus optional resolved scope.
 #[derive(Clone, Debug)]
 pub struct ResolvedCredential {
     /// Opaque token: the connection-pool cache key and — in the self-host
@@ -42,10 +109,37 @@ pub struct ResolvedCredential {
     /// the API key's scope and Brain resolves the effective namespace and
     /// space from it instead. See [`scoped`] for why only the resolver may set
     /// this.
+    ///
+    /// Namespace, space and grant come from the credential; the `subject`
+    /// comes from [`SUBJECT_HEADER`] on the request, read with
+    /// [`subject_from_headers`]. A resolver that leaves this `None` has no
+    /// place to carry a subject, so the end user it names is Brain's view of
+    /// the connection itself.
     pub act_as: Option<ActAs>,
+    /// The name the credential's own key binds its space by, when the
+    /// connection is the tenant (`act_as` is `None`) and its key binds the
+    /// space by name.
+    ///
+    /// A resolver leaves this `None`; [`crate::EdgeState::resolve`] fills it
+    /// from the connection's `AUTH_OK`. It is the same string a delegating
+    /// deployment sends as `act_as.space` for that space, so one key names its
+    /// space identically through either deployment.
+    pub key_space: Option<Arc<str>>,
 }
 
 impl ResolvedCredential {
+    /// Require the end user for delegated ENCODE.
+    pub fn require_encode_subject(&self) -> Result<(), ApiError> {
+        if self
+            .act_as
+            .as_ref()
+            .is_some_and(|actor| actor.subject.is_empty())
+        {
+            return Err(ApiError::missing_subject_header());
+        }
+        Ok(())
+    }
+
     /// Stamp this identity onto a request, replacing whatever `act_as` it
     /// carried.
     ///
@@ -67,6 +161,31 @@ impl ResolvedCredential {
         self.act_as
             .as_ref()
             .map_or(connection.namespace.as_str(), |a| a.namespace.as_str())
+    }
+
+    /// The name the deployment gives this request's space: the string Brain
+    /// derives its storage id from (see [`Self::space_id`]) — the `act_as`
+    /// space string under delegation, otherwise the name the credential's own
+    /// key binds.
+    ///
+    /// `None` when the request names the principal's own space, or its key
+    /// binds the space by storage id alone; Brain's storage id is then the
+    /// space's only name.
+    #[must_use]
+    pub fn space_name(&self) -> Option<&str> {
+        match &self.act_as {
+            Some(a) => Some(a.space.as_str()).filter(|space| !space.is_empty()),
+            None => self.key_space.as_deref(),
+        }
+    }
+
+    /// The id the deployment names this request's space by, given Brain's
+    /// storage id for it: [`Self::space_name`] whenever the space has one.
+    /// Only a key minted by storage id has no name, and its storage id is the
+    /// id it was minted with rather than one Brain derived.
+    #[must_use]
+    pub fn public_space_id(&self, brain_space_id: &str) -> String {
+        self.space_name().unwrap_or(brain_space_id).to_owned()
     }
 
     /// The effective space id this request runs in.
@@ -93,135 +212,34 @@ impl ResolvedCredential {
 pub trait CredentialResolver: Send + Sync + 'static {
     /// Map request headers to a [`ResolvedCredential`], or a `401`/`403` error.
     async fn resolve(&self, headers: &HeaderMap) -> Result<ResolvedCredential, ApiError>;
-}
 
-/// The outcome of one data-plane operation, for metering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// The operation completed successfully.
-    Ok,
-    /// The operation failed (transport, engine, or validation).
-    Err,
-}
-
-impl Outcome {
-    /// Classify a verb `Result` without inspecting its payload.
-    #[must_use]
-    pub fn of<T, E>(result: &Result<T, E>) -> Self {
-        if result.is_ok() { Self::Ok } else { Self::Err }
-    }
-}
-
-/// Signals a RECALL carried back, for a sink that reports answer quality
-/// rather than just call counts.
-///
-/// Separate from the universal fields because only one verb produces them and
-/// a sink that does not care should not pay for an `Option` on every op.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RecallSignals {
-    /// Memories returned.
-    pub returned_n: u32,
-    /// Confidence of the top answer.
-    pub confidence: f32,
-    /// Whether the answer was grounded in retrieved memories.
-    pub grounded: bool,
-    /// Candidates the semantic lane contributed before fusion.
-    pub semantic_candidates: u32,
-    /// Candidates the lexical lane contributed before fusion.
-    pub lexical_candidates: u32,
-    /// Candidates the graph lane contributed before fusion.
-    pub graph_candidates: u32,
-    /// Candidates dropped for being stale — a suppressed wrong answer, which
-    /// is the one signal here that reports something that did *not* happen.
-    pub stale_prevented: u32,
-}
-
-/// One metered event: who ran which op, how it went, and how long it took.
-///
-/// Deliberately does **not** carry [`ResolvedCredential::credential`]. That is
-/// the Brain wire token; a usage sink has no business seeing it, and passing
-/// the whole credential would hand it to every implementation by default.
-#[derive(Debug)]
-pub struct MeterEvent<'a> {
-    /// The resolved tenant label, if the resolver knew it.
-    pub tenant: Option<&'a str>,
-    /// The identity the op ran as, for a deployment that carries one. Gives a
-    /// sink the effective namespace and space; `None` means the op ran as the
-    /// connection itself, which the sink already knows.
-    pub act_as: Option<&'a ActAs>,
-    /// The verb's label, from [`Op::as_str`].
+    /// The slug the deployment names `ident`'s space by, reported by
+    /// `GET /v1/whoami` beside the space id.
     ///
-    /// A string rather than an [`Op`] because the wire proxy also reports
-    /// through this sink, and it labels opcodes it never decodes. [`Op::ALL`]
-    /// is the HTTP surface's complete set, which is what a sink that bills per
-    /// op should walk.
-    pub op: &'a str,
-    /// Success or failure.
-    pub outcome: Outcome,
-    /// Engine round-trip time — the Brain call only, not the HTTP request.
-    /// A host that wants end-to-end latency measures that at its own edge.
+    /// `None`, the default, for a deployment that names spaces by id only.
     ///
-    /// `None` where there is nothing to time: an op answered without touching
-    /// Brain, or the wire proxy, which splices frames without pairing request
-    /// to response. Deliberately not `Duration::ZERO` — a sink averaging these
-    /// would silently pull its own numbers down.
-    pub latency: Option<Duration>,
-    /// Set only for RECALL.
-    pub recall: Option<RecallSignals>,
-    /// RECALL's read-pipeline trace, serialized, when one was fetched.
-    ///
-    /// Borrowed: a sink that does not keep traces pays nothing for this. A
-    /// host that runs a trace explorer is the reason the blob is here at all —
-    /// [`RecallSignals`] is the derived summary, this is the detail behind it.
-    pub trace: Option<&'a str>,
-}
-
-/// Record usage. Called once per data-plane op; implementations must not block
-/// the response path (fire-and-forget).
-#[async_trait::async_trait]
-pub trait MeteringSink: Send + Sync + 'static {
-    /// Record one operation's outcome.
-    fn record(&self, event: &MeterEvent<'_>);
-
-    /// Decide whether an op may run, *before* it runs.
-    ///
-    /// [`Self::record`] reports what happened; this is the other half — the
-    /// chance to refuse. A host that bills by usage needs somewhere to say
-    /// "this tenant is over its plan", and the only place that knows both the
-    /// op and the caller before any work happens is here: the router sees a
-    /// path, not a verb, and the engine sees a request with no notion of a
-    /// plan.
-    ///
-    /// Called for every op, so an implementation that bills only some of them
-    /// should return early on the rest rather than pay for a lookup. The
-    /// default admits everything, which is what self-host wants: there is no
-    /// plan to be over.
-    ///
-    /// Returning `Err` fails the request with that error and nothing runs.
-    async fn admit(&self, op: &str, ident: &ResolvedCredential) -> Result<(), ApiError> {
-        let _ = (op, ident);
-        Ok(())
+    /// # Errors
+    /// `503` when the store that holds slugs cannot answer.
+    async fn space_slug(&self, ident: &ResolvedCredential) -> Result<Option<String>, ApiError> {
+        let _ = ident;
+        Ok(None)
     }
 
-    /// Whether RECALL should ask Brain for its read-pipeline trace even when
-    /// the caller did not.
+    /// Supply the host's request ID for an encode or supersede write.
     ///
-    /// The trace is what [`MeterEvent::recall`]'s candidate and
-    /// stale-prevented counts are derived from, so a sink that reports answer
-    /// quality needs it on every call rather than only when a client opts in.
-    /// It is not free — Brain computes it and it rides the wire — so this is
-    /// off by default and self-host pays nothing. A hosted deployment that
-    /// feeds an analytics pipeline turns it on.
-    ///
-    /// Turning it on does not put the trace in the HTTP response; that still
-    /// follows the request's own `include_trace`.
-    fn wants_recall_trace(&self) -> bool {
-        false
+    /// After body validation, `Some` replaces any body `client_request_id`.
+    /// With `None`, the body's value is forwarded.
+    fn client_request_id(&self, _headers: &HeaderMap) -> Option<ClientRequestId> {
+        None
     }
 }
 
 /// The self-host default resolver: forward `Authorization: Bearer <key>` (or
 /// `X-API-Key`) to Brain, which resolves the identity itself.
+///
+/// The caller's own credential is the subject here, so [`SUBJECT_HEADER`] has
+/// nothing to add and is not read: a self-host deployment partitions by key,
+/// and erasing a subject means destroying that key's data set.
 #[derive(Debug)]
 pub struct BearerResolver;
 
@@ -234,16 +252,9 @@ impl CredentialResolver for BearerResolver {
             // The forwarded token IS the tenant: Brain reads the identity off
             // the connection, so there is nothing to act as.
             act_as: None,
+            key_space: None,
         })
     }
-}
-
-/// The self-host default sink: record nothing.
-#[derive(Debug)]
-pub struct NoopMeter;
-
-impl MeteringSink for NoopMeter {
-    fn record(&self, _event: &MeterEvent<'_>) {}
 }
 
 /// Read the API key from `Authorization: Bearer …` or `X-API-Key`.
@@ -271,7 +282,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
             return Ok(tok.to_string());
         }
     }
-    Err(ApiError::unauthorized(
+    Err(ApiError::missing_key(
         "missing API key — send `Authorization: Bearer <key>` or `X-API-Key`",
     ))
 }

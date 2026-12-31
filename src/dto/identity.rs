@@ -14,13 +14,24 @@ use serde::Serialize;
 
 use crate::port::ResolvedCredential;
 
-use super::uuid_string;
+use crate::wire_text::UuidText;
 
 /// `GET /v1/whoami` response — the identity Brain resolved from the credential.
+///
+/// A space is reported only by the names the deployment addresses it with;
+/// Brain's own storage id for it never appears on this surface.
 #[derive(Debug, Serialize)]
 pub struct WhoamiDto {
     pub namespace: String,
+    /// The id the deployment names the caller's space by; a request may send
+    /// it back to address the same space. On the hosted gateway it is the
+    /// control-plane space id; on a self-host edge it is the name the key
+    /// binds its space by.
     pub space_id: String,
+    /// The space's human-readable name, which addresses it as well: the slug
+    /// on the hosted gateway. A self-host deployment has no slugs, so there
+    /// the space's name is its id and `space` equals `space_id`. Never null.
+    pub space: String,
     pub permissions: PermissionsDto,
 }
 
@@ -33,54 +44,67 @@ pub struct PermissionsDto {
     pub can_reason: bool,
     pub can_forget: bool,
     pub can_admin: bool,
+    /// Authorizes the operations that move a claim's currency — on this
+    /// surface, `POST /v1/statements/{id}/retract`.
+    ///
+    /// Necessary and not sufficient: each such operation also requires the
+    /// acting identity's trust tier to be at least the highest tier present
+    /// in the contest, which a connection-level flag cannot express. A caller
+    /// holding it can still be refused a particular statement.
+    pub can_resolve: bool,
+}
+
+impl From<SpacePermissions> for PermissionsDto {
+    fn from(p: SpacePermissions) -> Self {
+        Self {
+            can_encode: p.can_encode,
+            can_recall: p.can_recall,
+            can_plan: p.can_plan,
+            can_reason: p.can_reason,
+            can_forget: p.can_forget,
+            can_admin: p.can_admin,
+            can_resolve: p.can_resolve,
+        }
+    }
 }
 
 impl WhoamiDto {
     /// Who the caller turned out to be, for the deployment that is serving
     /// them.
     ///
-    /// Self-host answers straight from the connection, which *is* the tenant.
-    /// The hosted gateway multiplexes every tenant over one service principal,
-    /// so answering from the connection there would tell a tenant it is the
-    /// gateway — wrong namespace, wrong space, and a permission set far wider
-    /// than it holds. Under `act_as` the identity is the delegated one and the
-    /// permissions are what Brain will actually enforce for it.
+    /// Self-host answers from the connection, which *is* the tenant, naming
+    /// its space as its key does. The hosted gateway multiplexes every tenant
+    /// over one service principal, so answering from the connection there
+    /// would tell a tenant it is the gateway — wrong namespace, wrong space,
+    /// and a permission set far wider than it holds. Under `act_as` the
+    /// identity is the delegated one and the permissions are what Brain will
+    /// actually enforce for it.
+    ///
+    /// `slug` is the name the resolver gives the space, if the deployment has
+    /// one; otherwise the space is named by its id.
     #[must_use]
-    pub fn for_identity(ident: &ResolvedCredential, connection: &ConnectionInfo) -> Self {
-        let Some(act_as) = ident.act_as.as_ref() else {
-            return Self::from(connection);
+    pub fn for_identity(
+        ident: &ResolvedCredential,
+        connection: &ConnectionInfo,
+        slug: Option<String>,
+    ) -> Self {
+        let space_id = ident.public_space_id(&UuidText::render(&ident.space_id(connection)));
+        let space = slug.unwrap_or_else(|| space_id.clone());
+        let (namespace, permissions) = match ident.act_as.as_ref() {
+            Some(act_as) => (
+                act_as.namespace.clone(),
+                SpacePermissions::from_bits(permissions::delegated(
+                    connection.permissions.to_bits(),
+                    act_as.grant,
+                )),
+            ),
+            None => (connection.namespace.clone(), connection.permissions),
         };
-        let bits = permissions::delegated(connection.permissions.to_bits(), act_as.grant);
-        let p = SpacePermissions::from_bits(bits);
         Self {
-            namespace: act_as.namespace.clone(),
-            space_id: uuid_string(&ident.space_id(connection)),
-            permissions: PermissionsDto {
-                can_encode: p.can_encode,
-                can_recall: p.can_recall,
-                can_plan: p.can_plan,
-                can_reason: p.can_reason,
-                can_forget: p.can_forget,
-                can_admin: p.can_admin,
-            },
-        }
-    }
-}
-
-impl From<&ConnectionInfo> for WhoamiDto {
-    fn from(s: &ConnectionInfo) -> Self {
-        let p = &s.permissions;
-        Self {
-            namespace: s.namespace.clone(),
-            space_id: uuid_string(&s.space_id),
-            permissions: PermissionsDto {
-                can_encode: p.can_encode,
-                can_recall: p.can_recall,
-                can_plan: p.can_plan,
-                can_reason: p.can_reason,
-                can_forget: p.can_forget,
-                can_admin: p.can_admin,
-            },
+            namespace,
+            space_id,
+            space,
+            permissions: PermissionsDto::from(permissions),
         }
     }
 }
@@ -119,7 +143,6 @@ mod identity_tests {
         ConnectionInfo {
             space_id,
             server_id: "mock-brain".into(),
-            chosen_version: 1,
             connection_id: [0xAB; 16],
             bound_shard_id: 0,
             permissions: SpacePermissions {
@@ -130,8 +153,10 @@ mod identity_tests {
                 can_forget: true,
                 can_admin: false,
                 can_act_as: false,
+                can_resolve: false,
             },
             namespace: "acme".into(),
+            space_name: None,
             server_features: ServerFeatures {
                 max_payload_size: 1 << 20,
                 max_concurrent_streams: 64,
@@ -141,18 +166,41 @@ mod identity_tests {
         }
     }
 
+    fn own_key(key_space: Option<&str>) -> ResolvedCredential {
+        ResolvedCredential {
+            credential: "brain_tenant_key".into(),
+            tenant: None,
+            act_as: None,
+            key_space: key_space.map(Into::into),
+        }
+    }
+
+    fn delegated(space: &str) -> ResolvedCredential {
+        ResolvedCredential {
+            credential: "service-principal".into(),
+            tenant: None,
+            act_as: Some(brain_db_sdk::wire::types::ActAs {
+                namespace: "acme".into(),
+                space: space.into(),
+                subject: String::new(),
+                grant: permissions::STANDARD_SPACE,
+            }),
+            key_space: None,
+        }
+    }
+
+    /// A key bound by storage id alone has no other name: its id names the
+    /// space, and the key's own permissions are reported.
     #[test]
-    fn whoami_renders_space_id_as_uuid_and_maps_permissions() {
+    fn a_key_bound_by_storage_id_is_named_by_that_id() {
         let mut space_id = [0u8; 16];
         space_id[0] = 0x11;
         space_id[15] = 0x2a;
-        let dto = WhoamiDto::from(&sample_connection(space_id));
+        let dto = WhoamiDto::for_identity(&own_key(None), &sample_connection(space_id), None);
 
         assert_eq!(dto.namespace, "acme");
-        // The connection's 16-byte `space_id` is surfaced as a UUID string under
-        // the `space_id` JSON field (the historical agent_id -> space_id rename).
-        assert_eq!(dto.space_id, uuid_string(&space_id));
         assert_eq!(dto.space_id, "11000000-0000-0000-0000-00000000002a");
+        assert_eq!(dto.space, dto.space_id);
 
         assert!(dto.permissions.can_encode);
         assert!(dto.permissions.can_recall);
@@ -160,6 +208,56 @@ mod identity_tests {
         assert!(!dto.permissions.can_reason);
         assert!(dto.permissions.can_forget);
         assert!(!dto.permissions.can_admin);
+        // RESOLVE is in no permission bundle, so an ordinary writing key does
+        // not carry it and `POST /v1/statements/{id}/retract` is refused.
+        assert!(!dto.permissions.can_resolve);
+    }
+
+    /// Under delegation the space is reported by the id the deployment
+    /// addresses it with and by its slug; Brain's derived id never appears.
+    #[test]
+    fn a_delegated_whoami_reports_the_deployment_space_id_and_slug() {
+        use brain_db_sdk::derive_space_id;
+
+        let space = "01a2535d-6c45-70e3-9625-720c51f0f3cd";
+        let dto = WhoamiDto::for_identity(
+            &delegated(space),
+            &sample_connection([0u8; 16]),
+            Some("notes".into()),
+        );
+
+        assert_eq!(dto.namespace, "acme");
+        assert_eq!(dto.space_id, space);
+        assert_eq!(dto.space, "notes");
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(
+            !json.contains(&UuidText::render(&derive_space_id("acme", space))),
+            "Brain's storage id leaked: {json}"
+        );
+        assert!(!json.contains("brain_space_id"), "{json}");
+    }
+
+    /// A key bound by name reports its space exactly as a delegated request
+    /// naming that space does, with `space` equal to `space_id` where the
+    /// deployment has no slug.
+    #[test]
+    fn a_key_bound_by_name_reports_the_name_it_shares_with_delegation() {
+        use brain_db_sdk::derive_space_id;
+
+        let space = "01a26961-64f5-7c00-bb01-0def32cfc36b";
+        let storage = derive_space_id("acme", space);
+        let dto = WhoamiDto::for_identity(&own_key(Some(space)), &sample_connection(storage), None);
+
+        assert_eq!(dto.namespace, "acme");
+        assert_eq!(dto.space_id, space);
+        assert_eq!(dto.space, space);
+        assert!(!dto.permissions.can_admin);
+        assert!(dto.permissions.can_encode);
+
+        let hosted =
+            WhoamiDto::for_identity(&delegated(space), &sample_connection([0u8; 16]), None);
+        assert_eq!(hosted.space_id, dto.space_id);
+        assert_eq!(hosted.space, dto.space);
     }
 
     #[test]

@@ -3,11 +3,11 @@
 pub mod extract;
 pub mod handlers;
 pub mod middleware;
-pub mod names;
+pub mod telemetry;
 
 use axum::Router;
-use axum::routing::get;
-use axum::routing::{delete, post};
+use axum::http::Method;
+use axum::routing::{get, post};
 
 use crate::state::EdgeState;
 
@@ -109,7 +109,10 @@ pub fn router_for(state: EdgeState, plane: Plane) -> Router {
     // This belongs on the data-plane router because hosted deployments merge it under their
     // own middleware stack and never call `harden`; an engine-level layer there would vanish
     // from the deployment carrying most traffic.
-    r.with_state(state)
+    // Every refusal names the route it was made on and the request id, so the
+    // context is scoped per route, inside whatever host middleware wraps it.
+    r.route_layer(axum::middleware::from_fn(crate::error::problem_context))
+        .with_state(state)
         .layer(axum::middleware::from_fn(crate::metrics::request::track))
 }
 
@@ -127,23 +130,74 @@ fn credential_router() -> Router<EdgeState> {
                 .get(handlers::llm_credential::get)
                 .delete(handlers::llm_credential::delete),
         )
-        // Checking a key: `test` probes one the caller supplies without
-        // storing it, `verify` re-probes the one already stored. A key that
-        // worked at registration can be revoked later, and without these the
-        // first sign is an opaque upstream 401 on a write.
-        .route(
-            "/v1/llm-credential/test",
-            post(handlers::llm_credential::test),
-        )
         .route(
             "/v1/llm-credential/verify",
             post(handlers::llm_credential::verify),
         )
+        .route(
+            "/v1/llm-credential/defaults",
+            get(handlers::llm_credential::defaults),
+        )
 }
 
-/// The memory verbs.
-fn data_router() -> Router<EdgeState> {
-    Router::new()
+macro_rules! inventory_method {
+    (get) => {
+        Method::GET
+    };
+    (post) => {
+        Method::POST
+    };
+    (put) => {
+        Method::PUT
+    };
+    (delete) => {
+        Method::DELETE
+    };
+    (patch) => {
+        Method::PATCH
+    };
+    (head) => {
+        Method::HEAD
+    };
+    (options) => {
+        Method::OPTIONS
+    };
+    (trace) => {
+        Method::TRACE
+    };
+    (connect) => {
+        Method::CONNECT
+    };
+}
+
+macro_rules! define_data_routes {
+    ($(
+        .$register:ident($path:literal, $first:ident($handler:path)
+            $(.$method:ident($next_handler:path))* $(,)?)
+    )+) => {
+        fn data_router() -> Router<EdgeState> {
+            Router::new()
+                $(.$register($path, axum::routing::$first($handler)$(.$method($next_handler))*))+
+        }
+
+        /// The explicitly registered data-plane methods and their route templates.
+        ///
+        /// Axum also serves HEAD through GET when a path has no explicit HEAD
+        /// handler. These implicit HEAD requests use the GET registration.
+        #[must_use]
+        pub fn data_route_inventory() -> &'static [(Method, &'static str)] {
+            static ROUTES: &[(Method, &str)] = &[
+                $(
+                    (inventory_method!($first), $path),
+                    $((inventory_method!($method), $path),)*
+                )+
+            ];
+            ROUTES
+        }
+    };
+}
+
+define_data_routes! {
         // identity
         .route("/v1/whoami", get(handlers::identity::whoami))
         .route("/v1/capabilities", get(handlers::identity::capabilities))
@@ -154,7 +208,20 @@ fn data_router() -> Router<EdgeState> {
                 .get(handlers::memory::list)
                 .delete(handlers::memory::forget),
         )
+        // Static segments under /v1/memories, matched before `{id}`.
+        .route("/v1/memories/feedback", post(handlers::memory::feedback))
+        .route("/v1/memories/speakers", get(handlers::memory::speakers))
+        .route("/v1/memories/{id}", get(handlers::memory::detail))
         .route("/v1/memories/{id}/inspect", get(handlers::memory::inspect))
+        .route("/v1/memories/{id}/history", get(handlers::memory::history))
+        .route("/v1/memories/{id}/similar", get(handlers::memory::similar))
+        .route("/v1/memories/{id}/related", get(handlers::memory::related))
+        .route("/v1/memories/{id}/supersede", post(handlers::memory::supersede))
+        .route("/v1/memories/{id}/restore", post(handlers::memory::restore))
+        .route(
+            "/v1/memories/{id}/reextract",
+            post(handlers::memory::reextract),
+        )
         .route("/v1/recall", post(handlers::memory::recall))
         // reasoning
         .route("/v1/plan", post(handlers::reasoning::plan))
@@ -260,16 +327,25 @@ fn data_router() -> Router<EdgeState> {
                 .get(handlers::space::list)
                 .delete(handlers::space::delete),
         )
-        // session lifecycle — SESSION_CREATE / SESSION_LIST / SESSION_DELETE
-        // (0x0073-0x0075). A session has an id, so create and delete name one.
+        .route("/v1/spaces/{space}/state", get(handlers::space::state))
+        .route("/v1/spaces/{space}/status", get(handlers::space::status))
+        // Sessions in the caller's effective space.
         .route(
             "/v1/sessions",
             post(handlers::session::create).get(handlers::session::list),
         )
-        .route("/v1/sessions/{id}", delete(handlers::session::delete))
+        .route(
+            "/v1/sessions/{id}",
+            get(handlers::session::get).delete(handlers::session::delete),
+        )
         // The change feed — SUBSCRIBE (0x0030) as Server-Sent Events.
         // Unsubscribe is the client closing the stream; see the handler.
         .route("/v1/subscribe", get(handlers::subscribe::subscribe))
+}
+
+#[cfg(test)]
+mod tests {
+    mod data_route_inventory;
 }
 
 #[cfg(test)]

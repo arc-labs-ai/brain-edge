@@ -14,18 +14,19 @@
 // one written below.
 #![allow(missing_docs)]
 
+use crate::dto::DecimalU64;
 use brain_db_sdk::wire::types::{
-    EvidenceRefWire, StatementCreateRequest, StatementCreateResponse, StatementGetRequest,
-    StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
+    ClaimStateWire, EvidenceRefWire, Polarity, StatementCreateRequest, StatementCreateResponse,
+    StatementGetRequest, StatementHistoryRequest, StatementHistoryResponseFrame, StatementKindWire,
     StatementListRequest, StatementListResponseFrame, StatementObjectWire, StatementRetractRequest,
     StatementRetractResponse, StatementSupersedeRequest, StatementSupersedeResponse,
     StatementTombstoneRequest, StatementTombstoneResponse, StatementValueWire, StatementView,
-    WireUuid,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
-use super::{hex_decode, hex_encode, mem_id_decimal, parse_memory_id, parse_uuid, uuid_string};
+use super::assertion_time::CitedAssertionTimeDto;
+use super::bounds::CountBound;
+use crate::wire_text::{Hex, MemoryIdText, UuidText};
 
 /// Default page size for `GET /v1/statements` when the client omits `limit`.
 const DEFAULT_LIST_LIMIT: u32 = 100;
@@ -51,10 +52,29 @@ fn statement_kind_str(kind: StatementKindWire) -> String {
     }
 }
 
+/// The snake_case label for a claim's stored state.
+///
+/// `unspecified` is what a server that carried no state decodes to, and a
+/// state this build cannot name reads the same way. **It is not
+/// `current`**: a response that says nothing about a claim's currency must
+/// not be read as asserting the claim is believed.
+fn claim_state_str(state: ClaimStateWire) -> &'static str {
+    match state {
+        ClaimStateWire::Current => "current",
+        ClaimStateWire::Superseded => "superseded",
+        ClaimStateWire::Contested => "contested",
+        ClaimStateWire::Stale => "stale",
+        ClaimStateWire::Unsupported => "unsupported",
+        ClaimStateWire::Retracted => "retracted",
+        ClaimStateWire::Voided => "voided",
+        ClaimStateWire::Unspecified => "unspecified",
+    }
+}
+
 /// The 1-based LIST filter byte for a kind name (`0` = "no filter"). Mirrors the
 /// storage byte + 1 (`fact = 1`, `preference = 2`, …).
 fn kind_list_filter_byte(raw: &str) -> Result<u8, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "fact" => 1,
         "preference" => 2,
         "event" => 3,
@@ -85,8 +105,14 @@ pub enum StatementValueDto {
     Bool { value: bool },
     /// A unix-nanos timestamp value.
     UnixNanos { value: u64 },
-    /// Opaque bytes (JSON array of byte values).
-    Blob { value: Vec<u8> },
+    /// Opaque bytes, as a lowercase hex string.
+    Blob { value: String },
+    /// A stated time in its single ISO 8601 / EDTF form: a time of day
+    /// (`"T09:30"`), a date (`"2026-12-21"`, `"XXXX-03-03"`), a date and time
+    /// or a period (`"T10:05/T10:19"`). A repeating time is its canonical
+    /// RFC 5545 recurrence rule (`"FREQ=MONTHLY;BYDAY=1MO"`), never one of its
+    /// occurrences.
+    Time { value: String },
 }
 
 impl From<StatementValueWire> for StatementValueDto {
@@ -97,7 +123,10 @@ impl From<StatementValueWire> for StatementValueDto {
             StatementValueWire::Float(f) => Self::Float { value: f },
             StatementValueWire::Bool(b) => Self::Bool { value: b },
             StatementValueWire::UnixNanos(n) => Self::UnixNanos { value: n },
-            StatementValueWire::Blob(b) => Self::Blob { value: b },
+            StatementValueWire::Blob(b) => Self::Blob {
+                value: Hex::encode(&b),
+            },
+            StatementValueWire::Time(t) => Self::Time { value: t },
         }
     }
 }
@@ -129,23 +158,23 @@ impl From<StatementObjectWire> for StatementObjectDto {
     fn from(o: StatementObjectWire) -> Self {
         match o {
             StatementObjectWire::EntityRef(id) => Self::Entity {
-                id: uuid_string(&id),
+                id: UuidText::render(&id),
             },
             StatementObjectWire::Value(v) => Self::Value {
                 value: StatementValueDto::from(v),
             },
-            // `mem_id_decimal`, NOT `uuid_string`. A memory id is 128-bit and
-            // decimal everywhere else in this contract — `parse_memory_id` is
+            // `MemoryIdText::render`, NOT `UuidText::render`. A memory id is 128-bit and
+            // decimal everywhere else in this contract — `MemoryIdText::parse` is
             // what every route that takes one uses — so rendering it here as a
             // UUID produced an id that looked fine and could not be fed back
             // into `GET /v1/memories/{id}/inspect`, `/v1/links`, or
             // `/v1/recall`'s memory refs. It was unusable rather than merely
             // inconsistent.
             StatementObjectWire::MemoryRef(id) => Self::Memory {
-                id: mem_id_decimal(&id),
+                id: MemoryIdText::render(&id),
             },
             StatementObjectWire::StatementRef(id) => Self::Statement {
-                id: uuid_string(&id),
+                id: UuidText::render(&id),
             },
         }
     }
@@ -160,18 +189,57 @@ pub struct StatementDetailDto {
     pub kind: String,
     /// The subject entity (UUID).
     pub subject: String,
+    /// The subject entity's canonical name, read with the statement; `null`
+    /// when the subject is not an entity or no readable mention names it.
+    pub subject_name: Option<String>,
+    /// The subject entity's open kind (`person`, `organization`, `place`,
+    /// `thing` or a detection label); `null` when it has none.
+    pub subject_kind: Option<String>,
     /// The predicate.
     pub predicate: String,
     /// The object.
     pub object: StatementObjectDto,
+    /// The object entity's canonical name, read with the statement; `null`
+    /// when the object is not an entity or no readable mention names it.
+    pub object_name: Option<String>,
+    /// The object entity's open kind; `null` when the object is not an
+    /// entity or the entity has none.
+    pub object_kind: Option<String>,
+    /// `positive` when the claim affirms its object; `negative` when it
+    /// denies it: a value the subject does not hold (a replaced or ruled-out
+    /// value), never to be read as the value the subject has.
+    pub polarity: Polarity,
+    /// Evidence memory IDs as decimal strings.
+    pub evidence: Vec<String>,
     /// Confidence in `[0,1]`.
     pub confidence: f32,
-    /// When the content happened (unix nanos; `0` = unset).
-    pub event_at_unix_nanos: u64,
-    /// Bi-temporal validity start (unix nanos).
-    pub valid_from_unix_nanos: u64,
-    /// Bi-temporal validity end (`0` = still valid).
-    pub valid_to_unix_nanos: u64,
+    /// The claim's stored state: `current`, `superseded`, `contested`,
+    /// `stale`, `unsupported`, `retracted`, `voided`, or `unspecified`.
+    ///
+    /// `contested` is the one that asks something of a caller: the cell's
+    /// value is disputed, no claim in it is current, and every contesting
+    /// claim carries it. Closing a contest means naming one of them as the
+    /// survivor — never a choice the engine makes for you.
+    ///
+    /// Distinct from `tombstoned`, which is whether the row is deleted, and
+    /// from `superseded_by`, which is one claim's link to its replacement.
+    /// Read `unspecified` as "this server said nothing", never as `current`.
+    pub state: &'static str,
+    /// When the content happened (unix nanos); `null` when the claim states
+    /// no instant.
+    pub event_at_unix_nanos: Option<u64>,
+    /// When an event happened as its source states it (`"T10:05"`,
+    /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
+    /// instant; `null` for a claim that is no event or states no time.
+    pub event_time: Option<String>,
+    /// Bi-temporal validity start (unix nanos); `null` when no start is
+    /// stated.
+    pub valid_from_unix_nanos: Option<u64>,
+    /// Bi-temporal validity end (unix nanos); `null` when no end is stated.
+    pub valid_to_unix_nanos: Option<u64>,
+    /// The time each supporting assertion states and where its memory cites
+    /// it; empty when no assertion projected the claim.
+    pub assertion_times: Vec<CitedAssertionTimeDto>,
     /// Whether the statement is tombstoned.
     pub tombstoned: bool,
 
@@ -203,76 +271,110 @@ pub struct StatementDetailDto {
     pub schema_version: u32,
     /// When it was tombstoned (unix nanos; `0` = not tombstoned).
     pub tombstoned_at_unix_nanos: u64,
-    /// The tombstone reason code (`0` = none).
-    pub tombstone_reason: u8,
-
-    // --- resolved display names -------------------------------------------
-    //
-    // The subject and object are entity ids. Returning only the ids made every
-    // consumer re-query each one just to print a label — a second call per id,
-    // on a read it already made. The hosted gateway has resolved these since
-    // the dashboard needed them; a self-hosted edge did not, so the same SDK
-    // field was populated against one and null against the other.
-    /// The subject's display name, when it resolves. `null` when the entity
-    /// is gone, unreadable, or past the resolve cap — a name is a convenience
-    /// on top of the id, never a reason to fail the read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject_name: Option<String>,
-    /// The object's display name, when the object IS an entity and it
-    /// resolves. Always `null` for a value, memory or statement object.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_name: Option<String>,
+    /// Why it was tombstoned; `none` while it is live.
+    pub tombstone_reason: TombstoneReasonDto,
 }
 
-impl StatementDetailDto {
-    /// The entity ids this statement references, for name resolution.
-    ///
-    /// The subject always; the object only when it is an entity reference —
-    /// a value, a memory or another statement has no entity name to carry.
-    pub fn entity_ids(view: &StatementView) -> impl Iterator<Item = WireUuid> + use<> {
-        let object = match view.object {
-            StatementObjectWire::EntityRef(id) => Some(id),
-            _ => None,
-        };
-        std::iter::once(view.subject).chain(object)
-    }
+/// Why Brain tombstoned a statement or relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TombstoneReasonDto {
+    /// Not tombstoned.
+    None,
+    /// The memory it was extracted from was forgotten.
+    SourceMemoryForgotten,
+    /// A caller retired it.
+    UserRequest,
+    /// A schema change invalidated it.
+    SchemaInvalidation,
+    /// Its extractor withdrew it.
+    ExtractorRetraction,
+    /// A caller retracted it; it is physically reclaimed after the grace period.
+    Retract,
+    /// It outlived its predicate's retention; it is physically reclaimed after
+    /// the grace period.
+    RetentionExpired,
+    /// A reason this edge does not recognise.
+    Unknown,
+}
 
-    /// Fill the display names from a resolved map, leaving unresolved ids
-    /// `null`.
-    pub fn apply_names(&mut self, view: &StatementView, names: &HashMap<WireUuid, String>) {
-        self.subject_name = names.get(&view.subject).cloned();
-        if let StatementObjectWire::EntityRef(id) = view.object {
-            self.object_name = names.get(&id).cloned();
+impl From<u8> for TombstoneReasonDto {
+    fn from(raw: u8) -> Self {
+        match raw {
+            0 => Self::None,
+            1 => Self::SourceMemoryForgotten,
+            2 => Self::UserRequest,
+            3 => Self::SchemaInvalidation,
+            4 => Self::ExtractorRetraction,
+            5 => Self::Retract,
+            6 => Self::RetentionExpired,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The audit reason a caller gives for retiring a statement or relation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireReasonDto {
+    /// The memory it was extracted from was forgotten.
+    SourceMemoryForgotten,
+    /// The caller is retiring it by hand.
+    #[default]
+    UserRequest,
+    /// A schema change invalidated it.
+    SchemaInvalidation,
+    /// Its extractor withdrew it.
+    ExtractorRetraction,
+}
+
+impl From<RetireReasonDto> for u8 {
+    fn from(reason: RetireReasonDto) -> Self {
+        match reason {
+            RetireReasonDto::SourceMemoryForgotten => 1,
+            RetireReasonDto::UserRequest => 2,
+            RetireReasonDto::SchemaInvalidation => 3,
+            RetireReasonDto::ExtractorRetraction => 4,
         }
     }
 }
 
 impl From<StatementView> for StatementDetailDto {
     fn from(v: StatementView) -> Self {
+        let EvidenceRefWire::Inline(evidence) = v.evidence;
         Self {
-            statement_id: uuid_string(&v.statement_id),
+            statement_id: UuidText::render(&v.statement_id),
             kind: statement_kind_str(v.kind),
-            subject: uuid_string(&v.subject),
+            subject: UuidText::render(&v.subject),
+            subject_name: v.subject_caption.name,
+            subject_kind: v.subject_caption.kind,
             predicate: v.predicate,
             object: StatementObjectDto::from(v.object),
+            object_name: v.object_caption.name,
+            object_kind: v.object_caption.kind,
+            polarity: v.polarity,
+            evidence: evidence.iter().map(MemoryIdText::render).collect(),
             confidence: v.confidence,
+            state: claim_state_str(v.state),
             event_at_unix_nanos: v.event_at_unix_nanos,
+            event_time: v.event_time,
             valid_from_unix_nanos: v.valid_from_unix_nanos,
             valid_to_unix_nanos: v.valid_to_unix_nanos,
+            assertion_times: v
+                .assertion_times
+                .into_iter()
+                .map(CitedAssertionTimeDto::from)
+                .collect(),
             tombstoned: v.tombstoned,
             version: v.version,
             superseded_by: optional_uuid(&v.superseded_by),
             supersedes: optional_uuid(&v.supersedes),
-            chain_root: uuid_string(&v.chain_root),
+            chain_root: UuidText::render(&v.chain_root),
             extractor_id: v.extractor_id,
             extracted_at_unix_nanos: v.extracted_at_unix_nanos,
             schema_version: v.schema_version,
             tombstoned_at_unix_nanos: v.tombstoned_at_unix_nanos,
-            tombstone_reason: v.tombstone_reason,
-            // Unresolved here: `From` has only the view, and resolving a name
-            // is an engine call. The handler fills these via `apply_names`.
-            subject_name: None,
-            object_name: None,
+            tombstone_reason: TombstoneReasonDto::from(v.tombstone_reason),
         }
     }
 }
@@ -280,11 +382,12 @@ impl From<StatementView> for StatementDetailDto {
 /// An all-zero 16-byte id means "unset" on the wire, not "the nil UUID".
 /// Rendering it as `00000000-...` would present absence as a real id.
 fn optional_uuid(b: &[u8; 16]) -> Option<String> {
-    (b != &[0u8; 16]).then(|| uuid_string(b))
+    (b != &[0u8; 16]).then(|| UuidText::render(b))
 }
 
 /// `GET /v1/statements/{id}` query parameters.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetStatementQuery {
     /// Follow supersession to the current chain head (default `true`).
     #[serde(default = "default_follow_supersession")]
@@ -297,7 +400,7 @@ pub fn get_request_from(
     query: &GetStatementQuery,
 ) -> Result<StatementGetRequest, String> {
     Ok(StatementGetRequest {
-        statement_id: parse_uuid(id)?,
+        statement_id: UuidText::parse(id)?.bytes(),
         follow_supersession: query.follow_supersession,
         act_as: None,
     })
@@ -305,6 +408,7 @@ pub fn get_request_from(
 
 /// `GET /v1/statements` query parameters. All optional.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListStatementsQuery {
     /// Subject entity id (UUID) filter; omitted → any subject.
     #[serde(default)]
@@ -338,14 +442,15 @@ impl ListStatementsQuery {
     /// sentinels (`[0;16]` subject, `0` kind byte).
     pub fn to_request(&self) -> Result<StatementListRequest, String> {
         let subject = match &self.subject {
-            Some(s) if !s.trim().is_empty() => parse_uuid(s)?,
+            Some(s) if !s.trim().is_empty() => UuidText::parse(s)?.bytes(),
             _ => [0u8; 16],
         };
         let kind = match &self.kind {
             Some(k) if !k.trim().is_empty() => kind_list_filter_byte(k)?,
             _ => 0,
         };
-        let limit = super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
+        let limit =
+            CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT).resolve(self.limit)?;
         Ok(StatementListRequest {
             subject,
             predicate: self.predicate.clone(),
@@ -357,7 +462,7 @@ impl ListStatementsQuery {
             include_tombstoned: self.include_tombstoned,
             limit,
             cursor: match self.cursor.as_deref() {
-                Some(c) if !c.is_empty() => hex_decode(c)?,
+                Some(c) if !c.is_empty() => Hex::decode(c)?,
                 _ => Vec::new(),
             },
             act_as: None,
@@ -378,7 +483,7 @@ pub fn split_list_frames(
     let next_cursor = frames
         .last()
         .filter(|f| !f.next_cursor.is_empty())
-        .map(|f| hex_encode(&f.next_cursor));
+        .map(|f| Hex::encode(&f.next_cursor));
     (
         frames.into_iter().flat_map(|f| f.items).collect(),
         next_cursor,
@@ -409,37 +514,26 @@ impl ListStatementsResponseDto {
             next_cursor,
         }
     }
-
-    /// Assemble and fill the resolved display names.
-    ///
-    /// Takes the views rather than mutating afterwards from the DTOs, because
-    /// the DTO renders ids as UUID strings and re-parsing them to look up a
-    /// name would be converting a value back into the thing it came from.
-    pub fn from_views_named(
-        views: Vec<StatementView>,
-        names: &HashMap<WireUuid, String>,
-        next_cursor: Option<String>,
-    ) -> Self {
-        let statements: Vec<StatementDetailDto> = views
-            .iter()
-            .map(|v| {
-                let mut dto = StatementDetailDto::from(v.clone());
-                dto.apply_names(v, names);
-                dto
-            })
-            .collect();
-        let count = statements.len();
-        Self {
-            statements,
-            count,
-            next_cursor,
-        }
-    }
 }
 
 #[cfg(test)]
 mod statement_tests {
     use super::*;
+
+    #[test]
+    fn a_repeating_time_value_is_its_rule_on_read_and_write() {
+        let rule = "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30";
+        let json = serde_json::to_value(StatementValueDto::from(StatementValueWire::Time(
+            rule.into(),
+        )))
+        .unwrap();
+        assert_eq!(json, serde_json::json!({"type": "time", "value": rule}));
+        let back: StatementValueDto = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            StatementValueWire::try_from(back).unwrap(),
+            StatementValueWire::Time(rule.into())
+        );
+    }
 
     #[test]
     fn list_query_maps_filters_and_sentinels() {
@@ -571,16 +665,22 @@ mod statement_tests {
     }
 }
 
-impl From<StatementValueDto> for StatementValueWire {
-    fn from(v: StatementValueDto) -> Self {
-        match v {
+impl TryFrom<StatementValueDto> for StatementValueWire {
+    type Error = String;
+
+    /// A blob value that is not hex is refused.
+    fn try_from(v: StatementValueDto) -> Result<Self, String> {
+        Ok(match v {
             StatementValueDto::Text { value } => Self::Text(value),
             StatementValueDto::Integer { value } => Self::Integer(value),
             StatementValueDto::Float { value } => Self::Float(value),
             StatementValueDto::Bool { value } => Self::Bool(value),
             StatementValueDto::UnixNanos { value } => Self::UnixNanos(value),
-            StatementValueDto::Blob { value } => Self::Blob(value),
-        }
+            StatementValueDto::Blob { value } => {
+                Self::Blob(Hex::decode(&value).map_err(|_| "a blob value must be hex".to_owned())?)
+            }
+            StatementValueDto::Time { value } => Self::Time(value),
+        })
     }
 }
 
@@ -592,13 +692,15 @@ impl StatementObjectDto {
     /// (memory).
     pub fn to_wire(self) -> Result<StatementObjectWire, String> {
         Ok(match self {
-            Self::Entity { id } => StatementObjectWire::EntityRef(parse_uuid(&id)?),
-            Self::Value { value } => StatementObjectWire::Value(value.into()),
+            Self::Entity { id } => StatementObjectWire::EntityRef(UuidText::parse(&id)?.bytes()),
+            Self::Value { value } => StatementObjectWire::Value(value.try_into()?),
             // Decimal in, matching what the read hands out.
             Self::Memory { id } => {
-                StatementObjectWire::MemoryRef(parse_memory_id(&id)?.to_be_bytes())
+                StatementObjectWire::MemoryRef(MemoryIdText::parse(&id)?.be_bytes())
             }
-            Self::Statement { id } => StatementObjectWire::StatementRef(parse_uuid(&id)?),
+            Self::Statement { id } => {
+                StatementObjectWire::StatementRef(UuidText::parse(&id)?.bytes())
+            }
         })
     }
 }
@@ -645,9 +747,10 @@ pub struct CreateStatementBody {
     /// Schema version to write against. `0` = current.
     #[serde(default)]
     pub schema_version: u32,
-    /// Session to attribute it to. `0` = the default session.
+    /// Session to attribute it to as a canonical decimal string.
+    /// `"0"` = the default session.
     #[serde(default)]
-    pub session_id: u64,
+    pub session_id: DecimalU64,
     /// Memory ids this claim rests on (128-bit decimal strings).
     #[serde(default)]
     pub evidence: Vec<String>,
@@ -659,7 +762,7 @@ const fn default_confidence() -> f32 {
 
 /// The 1-based storage byte for a statement kind.
 fn kind_byte(raw: &str) -> Result<StatementKindWire, String> {
-    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+    Ok(match raw {
         "fact" => StatementKindWire::Fact,
         "preference" => StatementKindWire::Preference,
         "event" => StatementKindWire::Event,
@@ -693,12 +796,12 @@ impl CreateStatementBody {
         let evidence = self
             .evidence
             .iter()
-            .map(|id| parse_memory_id(id).map(u128::to_be_bytes))
+            .map(|id| MemoryIdText::parse(id).map(MemoryIdText::be_bytes))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(StatementCreateRequest {
             kind: kind_byte(&self.kind)?,
-            subject: parse_uuid(&self.subject)?,
+            subject: UuidText::parse(&self.subject)?.bytes(),
             predicate,
             object: self.object.to_wire()?,
             confidence: self.confidence,
@@ -708,8 +811,8 @@ impl CreateStatementBody {
             valid_to_unix_nanos: self.valid_to_unix_nanos,
             event_at_unix_nanos: self.event_at_unix_nanos,
             schema_version: self.schema_version,
-            session_id: self.session_id,
-            request_id: brain_db_sdk::new_id(),
+            session_id: self.session_id.get(),
+
             act_as: None,
         })
     }
@@ -736,45 +839,24 @@ impl SupersedeStatementBody {
     /// The old id is not a UUID, or the replacement claim is invalid.
     pub fn to_request(self, old_id: &str) -> Result<StatementSupersedeRequest, String> {
         Ok(StatementSupersedeRequest {
-            old_statement_id: parse_uuid(old_id)?,
+            old_statement_id: UuidText::parse(old_id)?.bytes(),
             new_statement: self.statement.to_request()?,
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
 }
 
 /// `DELETE /v1/statements/{id}` and `POST /v1/statements/{id}/retract` query.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementRetireQuery {
-    /// Why the row was retired, from Brain's closed audit set:
-    /// `1=SourceMemoryForgotten / 2=UserRequest / 3=SchemaInvalidation /
-    /// 4=ExtractorRetraction`.
-    ///
-    /// Defaults to `UserRequest` rather than to `0`. Zero is not a member of
-    /// the set — Brain refuses it — so the old default made an omitted
-    /// `reason` fail the request outright, and a caller retiring a row by
-    /// hand is exactly what `UserRequest` describes.
-    #[serde(default = "user_request_reason")]
-    pub reason: u8,
+    /// Why the row was retired; `user_request` when omitted.
+    #[serde(default)]
+    pub reason: RetireReasonDto,
     /// A human note kept alongside it.
     #[serde(default)]
     pub message: Option<String>,
-}
-
-/// `TombstoneReason::UserRequest`, the audit code for a retirement a caller
-/// asked for.
-fn user_request_reason() -> u8 {
-    2
-}
-
-impl Default for StatementRetireQuery {
-    fn default() -> Self {
-        Self {
-            reason: user_request_reason(),
-            message: None,
-        }
-    }
 }
 
 impl StatementRetireQuery {
@@ -784,10 +866,10 @@ impl StatementRetireQuery {
     /// The id is not a UUID.
     pub fn to_tombstone(&self, id: &str) -> Result<StatementTombstoneRequest, String> {
         Ok(StatementTombstoneRequest {
-            statement_id: parse_uuid(id)?,
-            reason: self.reason,
+            statement_id: UuidText::parse(id)?.bytes(),
+            reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -798,10 +880,10 @@ impl StatementRetireQuery {
     /// The id is not a UUID.
     pub fn to_retract(&self, id: &str) -> Result<StatementRetractRequest, String> {
         Ok(StatementRetractRequest {
-            statement_id: parse_uuid(id)?,
-            reason: self.reason,
+            statement_id: UuidText::parse(id)?.bytes(),
+            reason: self.reason.into(),
             reason_message: self.message.clone().unwrap_or_default(),
-            request_id: brain_db_sdk::new_id(),
+
             act_as: None,
         })
     }
@@ -824,9 +906,9 @@ pub struct CreateStatementResponseDto {
 impl From<StatementCreateResponse> for CreateStatementResponseDto {
     fn from(r: StatementCreateResponse) -> Self {
         Self {
-            statement_id: uuid_string(&r.statement_id),
+            statement_id: UuidText::render(&r.statement_id),
             auto_superseded: optional_uuid(&r.auto_superseded),
-            chain_root: uuid_string(&r.chain_root),
+            chain_root: UuidText::render(&r.chain_root),
         }
     }
 }
@@ -845,8 +927,8 @@ pub struct SupersedeStatementResponseDto {
 impl From<StatementSupersedeResponse> for SupersedeStatementResponseDto {
     fn from(r: StatementSupersedeResponse) -> Self {
         Self {
-            new_statement_id: uuid_string(&r.new_statement_id),
-            chain_root: uuid_string(&r.chain_root),
+            new_statement_id: UuidText::render(&r.new_statement_id),
+            chain_root: UuidText::render(&r.chain_root),
             version: r.version,
         }
     }
@@ -891,6 +973,7 @@ impl From<StatementRetractResponse> for RetractStatementResponseDto {
 
 /// `GET /v1/statements/{id}/history` query.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementHistoryQuery {
     /// Include tombstoned versions. Off by default: the usual question is
     /// "how did this claim change", not "what was retired".
@@ -911,11 +994,12 @@ impl StatementHistoryQuery {
     /// The id is not a UUID, or the cursor is not hex.
     pub fn to_request(&self, id: &str) -> Result<StatementHistoryRequest, String> {
         Ok(StatementHistoryRequest {
-            anchor_id: parse_uuid(id)?,
+            anchor_id: UuidText::parse(id)?.bytes(),
             include_tombstoned: self.include_tombstoned,
-            limit: super::bounded("limit", self.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?,
+            limit: CountBound::new("limit", DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)
+                .resolve(self.limit)?,
             cursor: match self.cursor.as_deref() {
-                Some(c) => hex_decode(c)?,
+                Some(c) => Hex::decode(c)?,
                 None => Vec::new(),
             },
             act_as: None,
@@ -943,7 +1027,7 @@ impl StatementHistoryResponseDto {
     pub fn from_frames(frames: Vec<StatementHistoryResponseFrame>) -> Self {
         let chain_root = frames
             .first()
-            .map(|f| uuid_string(&f.chain_root))
+            .map(|f| UuidText::render(&f.chain_root))
             .unwrap_or_default();
         let total_versions = frames.first().map_or(0, |f| f.total_versions);
         // The cursor that matters is the LAST frame's: earlier frames carry
@@ -952,7 +1036,7 @@ impl StatementHistoryResponseDto {
         let next_cursor = frames
             .last()
             .filter(|f| !f.next_cursor.is_empty())
-            .map(|f| hex_encode(&f.next_cursor));
+            .map(|f| Hex::encode(&f.next_cursor));
         Self {
             items: frames
                 .into_iter()
@@ -969,6 +1053,33 @@ impl StatementHistoryResponseDto {
 #[cfg(test)]
 mod statement_authoring_tests {
     use super::*;
+
+    #[test]
+    fn create_maps_a_canonical_decimal_session_id() {
+        let body_json = |id: &str| {
+            format!(
+                r#"{{"kind":"fact","subject":"{SUBJ}","predicate":"works_at","object":{{"kind":"memory","id":"5"}},"session_id":{id}}}"#
+            )
+        };
+        let body: CreateStatementBody =
+            serde_json::from_str(&body_json(r#""9007199254740993""#)).unwrap();
+        let req = body.to_request().unwrap();
+        assert_eq!(req.session_id, 9_007_199_254_740_993);
+        assert!(req.act_as.is_none());
+    }
+
+    #[test]
+    fn create_refuses_invalid_session_ids() {
+        for id in ["7", r#""07""#] {
+            let json = format!(
+                r#"{{"kind":"fact","subject":"{SUBJ}","predicate":"works_at","object":{{"kind":"memory","id":"5"}},"session_id":{id}}}"#
+            );
+            assert!(
+                serde_json::from_str::<CreateStatementBody>(&json).is_err(),
+                "{json}"
+            );
+        }
+    }
 
     const SUBJ: &str = "019faf38-50c7-7820-9048-980d79a1aa27";
     const SID: &str = "019faf38-50f1-7202-a06f-fc1813453d61";
@@ -989,7 +1100,7 @@ mod statement_authoring_tests {
             valid_to_unix_nanos: 0,
             extractor_id: 0,
             schema_version: 0,
-            session_id: 0,
+            session_id: DecimalU64::default(),
             evidence: Vec::new(),
         }
     }
@@ -1033,8 +1144,20 @@ mod statement_authoring_tests {
             StatementValueWire::Blob(vec![1, 2]),
         ] {
             let dto = StatementValueDto::from(v.clone());
-            assert_eq!(StatementValueWire::from(dto), v);
+            assert_eq!(StatementValueWire::try_from(dto).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn a_blob_value_is_hex_both_ways() {
+        let dto = StatementValueDto::from(StatementValueWire::Blob(vec![0x01, 0xab]));
+        assert_eq!(
+            serde_json::to_value(&dto).unwrap(),
+            serde_json::json!({"type": "blob", "value": "01ab"})
+        );
+        assert!(
+            StatementValueWire::try_from(StatementValueDto::Blob { value: "zz".into() }).is_err()
+        );
     }
 
     #[test]
@@ -1047,9 +1170,8 @@ mod statement_authoring_tests {
         .to_request()
         .unwrap();
         assert_eq!(req.kind, StatementKindWire::Preference);
-        let EvidenceRefWire::Inline(ids) = req.evidence else {
-            panic!("inline evidence");
-        };
+        // One variant on the wire, so this binding is total.
+        let EvidenceRefWire::Inline(ids) = req.evidence;
         assert_eq!(ids.len(), 2);
         assert_eq!(u128::from_be_bytes(ids[0]), 7);
         assert!(req.act_as.is_none());
@@ -1120,7 +1242,7 @@ mod statement_authoring_tests {
     #[test]
     fn retire_carries_the_reason_to_both_verbs() {
         let q = StatementRetireQuery {
-            reason: 3,
+            reason: RetireReasonDto::SchemaInvalidation,
             message: Some("wrong".into()),
         };
         let t = q.to_tombstone(SID).unwrap();
@@ -1148,14 +1270,19 @@ mod statement_authoring_tests {
                     subject_pending_audit_id: [0u8; 16],
                     predicate: "p".into(),
                     object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+                    subject_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+                    object_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+                    polarity: Polarity::Positive,
                     confidence: 1.0,
                     evidence: EvidenceRefWire::Inline(vec![]),
                     extractor_id: 0,
                     extracted_at_unix_nanos: 0,
                     schema_version: 0,
-                    valid_from_unix_nanos: 0,
-                    valid_to_unix_nanos: 0,
-                    event_at_unix_nanos: 0,
+                    valid_from_unix_nanos: None,
+                    valid_to_unix_nanos: None,
+                    event_at_unix_nanos: None,
+                    assertion_times: Vec::new(),
+                    event_time: None,
                     version: 1,
                     superseded_by: [0u8; 16],
                     supersedes: [0u8; 16],
@@ -1165,6 +1292,7 @@ mod statement_authoring_tests {
                     tombstone_reason: 0,
                     flags: 0,
                     is_stateful: false,
+                    state: ClaimStateWire::Current,
                 })
                 .collect(),
             chain_root: [9u8; 16],
@@ -1189,23 +1317,27 @@ mod statement_authoring_tests {
         assert!(page.items.is_empty());
     }
 
-    #[test]
-    fn list_frames_split_into_views_and_the_tail_cursor() {
-        let view = StatementView {
+    fn statement_view(evidence: Vec<[u8; 16]>) -> StatementView {
+        StatementView {
             statement_id: [1u8; 16],
             kind: StatementKindWire::Fact,
             subject: [2u8; 16],
             subject_pending_audit_id: [0u8; 16],
             predicate: "p".into(),
             object: StatementObjectWire::Value(StatementValueWire::Bool(true)),
+            subject_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+            object_caption: brain_db_sdk::wire::types::EntityCaptionWire::default(),
+            polarity: Polarity::Positive,
             confidence: 1.0,
-            evidence: EvidenceRefWire::Inline(vec![]),
+            evidence: EvidenceRefWire::Inline(evidence),
             extractor_id: 0,
             extracted_at_unix_nanos: 0,
             schema_version: 0,
-            valid_from_unix_nanos: 0,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
+            valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
+            event_at_unix_nanos: None,
+            assertion_times: Vec::new(),
+            event_time: None,
             version: 1,
             superseded_by: [0u8; 16],
             supersedes: [0u8; 16],
@@ -1215,7 +1347,29 @@ mod statement_authoring_tests {
             tombstone_reason: 0,
             flags: 0,
             is_stateful: false,
-        };
+            state: ClaimStateWire::Current,
+        }
+    }
+
+    #[test]
+    fn statement_detail_carries_evidence() {
+        let empty = StatementDetailDto::from(statement_view(vec![]));
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["evidence"],
+            serde_json::json!([])
+        );
+
+        let populated =
+            StatementDetailDto::from(statement_view(vec![42u128.to_be_bytes(), [255; 16]]));
+        assert_eq!(
+            serde_json::to_value(populated).unwrap()["evidence"],
+            serde_json::json!(["42", "340282366920938463463374607431768211455"])
+        );
+    }
+
+    #[test]
+    fn list_frames_split_into_views_and_the_tail_cursor() {
+        let view = statement_view(vec![]);
         let frame = |cursor: Vec<u8>, is_final: bool| StatementListResponseFrame {
             items: vec![view.clone()],
             next_cursor: cursor,
