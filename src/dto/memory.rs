@@ -2517,9 +2517,10 @@ pub struct RecallResponseDto {
     ///
     /// False means *this is the answer and I could not show you all of it*:
     /// a filter, the result bound, the token budget or a declining retriever
-    /// lane removed evidence, or a set was listed short of its total. For a `passages` answer the returned set IS
-    /// the evidence, so any drop makes it false — most often because
-    /// `max_results` cut a longer list. It never changes the shape.
+    /// lane removed evidence, or a set was listed short of its total. For a
+    /// `passages` answer the returned set IS the evidence, so any drop makes
+    /// it false — most often because `max_results` cut a longer list. It
+    /// never changes the shape.
     pub evidence_complete: bool,
     /// Whether a `passages` answer found anything that answers the query.
     /// `no_match` returns no memories and tells that apart from an empty
