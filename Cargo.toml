@@ -69,7 +69,7 @@ async-trait = "0.1"
 arc-swap = "1"
 
 # The Brain SDK owns native framing, authentication, and typed payload decoding.
-brain-db-sdk = "0.4.6"
+brain-db-sdk = "0.4.7"
 
 # ---------------------------------------------------------------------------
 # Lints.
