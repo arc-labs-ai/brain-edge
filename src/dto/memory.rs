@@ -2517,9 +2517,10 @@ pub struct RecallResponseDto {
     ///
     /// False means *this is the answer and I could not show you all of it*:
     /// a filter, the result bound, the token budget or a declining retriever
-    /// lane removed evidence. For a `passages` answer the returned set IS
-    /// the evidence, so any drop makes it false — most often because
-    /// `max_results` cut a longer list. It never changes the shape.
+    /// lane removed evidence, or a set was listed short of its total. For a
+    /// `passages` answer the returned set IS the evidence, so any drop makes
+    /// it false — most often because `max_results` cut a longer list. It
+    /// never changes the shape.
     pub evidence_complete: bool,
     /// Whether a `passages` answer found anything that answers the query.
     /// `no_match` returns no memories and tells that apart from an empty
@@ -5903,6 +5904,9 @@ pub enum DropReasonDto {
     Budget,
     Diversity,
     LaneDeclined,
+    /// A set was listed short of its total; the gap's item is the set's
+    /// holder entity.
+    SetIncomplete,
 }
 
 fn drop_reason(r: RecallTraceDropReason) -> DropReasonDto {
@@ -5912,6 +5916,7 @@ fn drop_reason(r: RecallTraceDropReason) -> DropReasonDto {
         RecallTraceDropReason::Budget => DropReasonDto::Budget,
         RecallTraceDropReason::Diversity => DropReasonDto::Diversity,
         RecallTraceDropReason::LaneDeclined => DropReasonDto::LaneDeclined,
+        RecallTraceDropReason::SetIncomplete => DropReasonDto::SetIncomplete,
     }
 }
 
@@ -6030,6 +6035,26 @@ mod memory_tests {
             assert_eq!(
                 serde_json::to_value(answer).expect("checked stop"),
                 json!({"state":"incomplete","reason":tag})
+            );
+        }
+    }
+
+    #[test]
+    fn recall_gap_serializes_every_drop_reason() {
+        use RecallTraceDropReason::*;
+
+        let cases = [
+            (Filter, "filter"),
+            (Exclude, "exclude"),
+            (Budget, "budget"),
+            (Diversity, "diversity"),
+            (LaneDeclined, "lane_declined"),
+            (SetIncomplete, "set_incomplete"),
+        ];
+        for (reason, name) in cases {
+            assert_eq!(
+                serde_json::to_value(drop_reason(reason)).expect("drop reason"),
+                serde_json::json!(name)
             );
         }
     }
